@@ -34,6 +34,7 @@
         <button id="btn-connect" class="btn btn-primary btn-sm">Connect</button>
         <span id="chip-conn" class="status-chip"><span class="dot"></span>Disconnected</span>
         <span id="chip-mode" class="status-chip">PUBLIC + CONVOY</span>
+        <span id="chip-op" class="status-chip mono" style="display:none;"></span>
         <span id="chip-db" class="status-chip mono">0 pkts</span>
         <button id="btn-theme" class="btn btn-sm" title="Switch Night / Sahara Daylight Theme">Day Mode</button>
       </div>
@@ -281,8 +282,15 @@
             </div>
           </div>
 
-          <!-- Right: Guided Provisioning + Verification Audit + ATAK Checklist -->
+          <!-- Right: Readiness Strip + Guided Provisioning + Progress/Debug Console + Audit + ATAK Checklist -->
           <div style="display:flex;flex-direction:column;gap:14px;">
+            <div id="setup-target-strip" class="target-strip disconnected">
+              <div class="target-strip-info">
+                <span class="badge warn">DISCONNECTED</span>
+                <span class="target-strip-meta">Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.</span>
+              </div>
+            </div>
+
             <div class="panel">
               <div class="panel-title">
                 <span id="selected-profile-title">Selected Profile</span>
@@ -338,6 +346,42 @@
               </div>
 
               <ul id="profile-advisories" class="advisory-list"></ul>
+            </div>
+
+            <div id="ops-progress-panel" class="panel">
+              <div class="panel-title">
+                <span>Flasher Activity &amp; Debug Console</span>
+                <div class="inline-row">
+                  <span id="ops-elapsed" class="mono small text-muted">0.0s</span>
+                  <span id="ops-status-badge" class="badge">IDLE</span>
+                </div>
+              </div>
+              <div class="ops-bar-track">
+                <div id="ops-bar-fill" class="ops-bar-fill" style="width:0%"></div>
+              </div>
+              <div class="ops-stage-row">
+                <span id="ops-stage-text">Idle — ready for backup, reset, provision, or audit.</span>
+                <span id="ops-percent-text">0%</span>
+              </div>
+              <div id="ops-step-pills" class="step-pills"></div>
+              <div class="ops-toolbar">
+                <div class="ops-toolbar-group">
+                  <label class="check-row" style="margin:0;font-size:11.5px;">
+                    <input type="checkbox" id="chk-ops-verbose" /> Verbose / SDK &amp; Radio Debug
+                  </label>
+                  <label class="check-row" style="margin:0;font-size:11.5px;">
+                    <input type="checkbox" id="chk-ops-autoscroll" checked /> Auto-scroll
+                  </label>
+                </div>
+                <div class="ops-toolbar-group">
+                  <button id="btn-ops-copy" type="button" class="btn btn-sm">Copy Log</button>
+                  <a class="btn btn-sm" href="/api/ops/log.txt" style="text-decoration:none;">Download .log</a>
+                  <button id="btn-ops-clear" type="button" class="btn btn-sm">Clear</button>
+                </div>
+              </div>
+              <div id="ops-log-console" class="ops-console" role="log" aria-live="polite">
+                <div class="ops-line lvl-debug"><span class="ops-msg">Connect a radio and run any Fleet Setup action to stream live step progress &amp; debug logs here. Secrets (PSK, Wi-Fi password, private keys) are automatically redacted.</span></div>
+              </div>
             </div>
 
             <div class="panel">

@@ -4,10 +4,14 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import logging
+import re
 import threading
 import time
+import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 from google.protobuf.json_format import MessageToDict
@@ -20,6 +24,140 @@ from .profiles import audit_node_config, build_desired_config
 from .simulator import SaharaSimulator
 
 DEFAULT_LOGS_DIR = Path(__file__).resolve().parent.parent / "data" / "logs"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SECRET_KEY_TOKENS = ("psk", "private_key", "password", "secret")
+_INLINE_SECRET_RE = re.compile(
+    r'((?:wifi_psk|private_key|psk|password|secret)["\']?\s*[:=]\s*["\']?)([^"\'\s,}]+)',
+    re.IGNORECASE,
+)
+
+# Modules supported directly by meshtastic-2.7.11 Node.writeConfig()
+_SDK_WRITE_CONFIG_MODULES = {
+    "mqtt",
+    "serial",
+    "external_notification",
+    "store_forward",
+    "range_test",
+    "telemetry",
+    "canned_message",
+    "audio",
+    "remote_hardware",
+    "neighbor_info",
+    "detection_sensor",
+    "ambient_lighting",
+    "paxcounter",
+    "traffic_management",
+}
+
+
+def _scrub_inline_secrets(text: str) -> str:
+    return _INLINE_SECRET_RE.sub(r"\1***", text)
+
+
+def _redact_value(key: str, value: Any) -> str:
+    lk = key.lower()
+    if any(tok in lk for tok in _SECRET_KEY_TOKENS):
+        if value is None or value == "" or value == b"":
+            return "(empty)"
+        if isinstance(value, (bytes, bytearray)):
+            return f"*** ({len(value)}B)"
+        s = str(value)
+        if s.lower() == "default":
+            return "default"
+        try:
+            raw = base64.b64decode(s, validate=True)
+            if len(raw) in (1, 16, 32):
+                return f"*** ({len(raw)}B)"
+        except Exception:
+            pass
+        return "*** (set)"
+    if isinstance(value, list):
+        if any(tok in lk for tok in ("admin_key", "key")):
+            return f"[{len(value)} key(s)]"
+        return f"[{len(value)} item(s)]"
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)}B>"
+    return str(value)
+
+
+def _summarize_fields(mapping: Dict[str, Any]) -> str:
+    parts = [f"{k}={_redact_value(k, v)}" for k, v in mapping.items()]
+    return ", ".join(parts)
+
+
+def _write_module_config(node: Any, m_name: str) -> None:
+    """Write a moduleConfig section safely without hitting SDK our_exit() for 2.8 'tak'."""
+    if m_name in _SDK_WRITE_CONFIG_MODULES:
+        node.writeConfig(m_name)
+        return
+    from meshtastic.protobuf import admin_pb2
+
+    p = admin_pb2.AdminMessage()
+    if not hasattr(p.set_module_config, m_name):
+        raise ValueError(f"Module '{m_name}' is not supported by installed meshtastic protobuf wheel.")
+    if hasattr(node, "ensureSessionKey"):
+        node.ensureSessionKey()
+    getattr(p.set_module_config, m_name).CopyFrom(getattr(node.moduleConfig, m_name))
+    iface = getattr(node, "iface", None)
+    local_node = getattr(iface, "localNode", None) if iface else None
+    on_resp = None if (node is local_node or local_node is None) else getattr(node, "onAckNak", None)
+    node._sendAdmin(p, onResponse=on_resp)
+
+
+class _OpsLogStream:
+    """Line-buffered writable stream passed as debugOut to Meshtastic Serial/TCP interfaces."""
+
+    def __init__(self, log_fn: Callable[..., Any]) -> None:
+        self._log_fn = log_fn
+        self._buf = ""
+
+    def write(self, data: Any) -> int:
+        if not data:
+            return 0
+        text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+        self._buf += text
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            clean = _scrub_inline_secrets(_ANSI_RE.sub("", line).strip())
+            if clean:
+                self._log_fn("debug", "radio", clean, verbose=True)
+        return len(text)
+
+    def flush(self) -> None:
+        clean = _scrub_inline_secrets(_ANSI_RE.sub("", self._buf).strip())
+        self._buf = ""
+        if clean:
+            self._log_fn("debug", "radio", clean, verbose=True)
+
+    def isatty(self) -> bool:
+        return False
+
+
+class _MeshtasticLoggingHandler(logging.Handler):
+    """Forwards Meshtastic Python SDK log records to RadioManager's ops debug log."""
+
+    def __init__(self, log_fn: Callable[..., Any]) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._log_fn = log_fn
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = _scrub_inline_secrets(_ANSI_RE.sub("", record.getMessage()).strip())
+            if not msg:
+                return
+            if record.levelno >= logging.ERROR:
+                lvl = "error"
+            elif record.levelno >= logging.WARNING:
+                lvl = "warn"
+            elif record.levelno >= logging.INFO:
+                lvl = "info"
+            else:
+                lvl = "debug"
+            self._log_fn(lvl, "sdk", msg, verbose=(record.levelno < logging.INFO))
+        except Exception:
+            pass
+
 
 # USB VID heuristics for Sahara convoy radios
 _VID_HINTS = {
@@ -112,6 +250,39 @@ def _b64_bytes(val: Any) -> str:
     return str(val or "")
 
 
+def _idle_ops_state() -> Dict[str, Any]:
+    return {
+        "active": False,
+        "op_id": "",
+        "operation": "",
+        "title": "Idle — ready for radio operations",
+        "stage": "idle",
+        "step": 0,
+        "total_steps": 0,
+        "percent": 0,
+        "status": "idle",
+        "started_at": None,
+        "finished_at": None,
+        "duration_ms": 0,
+        "steps": [],
+    }
+
+
+def _connection_error_hint(transport: str, exc: Exception) -> str:
+    msg = str(exc).lower()
+    if transport == "serial":
+        if "permission" in msg or "access is denied" in msg or "busy" in msg or "resource" in msg:
+            return "Hint: COM port appears busy — close Meshtastic Web, PuTTY, Cura, or another serial monitor and retry."
+        if "could not open port" in msg or "no such file" in msg:
+            return "Hint: Check USB data cable (not charge-only) and press Scan to refresh COM ports."
+    elif transport == "tcp":
+        if "refused" in msg or "timed out" in msg or "unreachable" in msg or "4403" in msg:
+            return "Hint: Verify V4 is on the same 2.4 GHz network/Windows Hotspot, IP is correct, and no other TCP client holds port 4403."
+    elif transport == "ble":
+        return "Hint: Ensure Windows Bluetooth is ON, radio is nearby, and BLE isn't blocked by Wi-Fi being enabled on ESP32-S3."
+    return ""
+
+
 class RadioManager:
     """Manages active Meshtastic transport (Serial / TCP / BLE / Demo) and logging."""
 
@@ -125,6 +296,15 @@ class RadioManager:
         self.get_blueprint = blueprint_getter
         self._event_cb = event_cb or (lambda _evt: None)
         self._lock = threading.RLock()
+        self._ops_lock = threading.RLock()
+        self._ops_logs: Deque[Dict[str, Any]] = deque(maxlen=500)
+        self._ops_seq: int = 0
+        self._ops_state: Dict[str, Any] = _idle_ops_state()
+        self._ops_start_mono: float = 0.0
+        self._step_start_mono: Dict[str, float] = {}
+        self._sdk_handler: Optional[_MeshtasticLoggingHandler] = None
+        self._prev_sdk_log_level: Optional[int] = None
+        self._radio_debug_stream: Optional[_OpsLogStream] = None
         self.transport: str = "disconnected"
         self.connection_target: str = ""
         self.connected_at: Optional[str] = None
@@ -141,6 +321,176 @@ class RadioManager:
             self._event_cb(evt)
         except Exception:
             pass
+
+    # ---------- Live Operation Progress & Debug Log Buffer ----------
+
+    def log_op(
+        self,
+        level: str,
+        stage: str,
+        message: str,
+        detail: str = "",
+        verbose: bool = False,
+    ) -> Dict[str, Any]:
+        with self._ops_lock:
+            self._ops_seq += 1
+            entry = {
+                "seq": self._ops_seq,
+                "ts": utc_now_iso(),
+                "level": level,  # info | ok | warn | error | debug
+                "stage": stage,
+                "message": str(message)[:400],
+                "detail": str(detail)[:500] if detail else "",
+                "verbose": bool(verbose),
+            }
+            self._ops_logs.append(entry)
+        self._emit({"type": "ops_log", "entry": entry})
+        return entry
+
+    def get_ops_state(self) -> Dict[str, Any]:
+        with self._ops_lock:
+            st = dict(self._ops_state)
+            st["steps"] = [dict(s) for s in self._ops_state.get("steps", [])]
+            if st.get("active") and self._ops_start_mono > 0:
+                st["duration_ms"] = int((time.monotonic() - self._ops_start_mono) * 1000)
+            return st
+
+    def get_ops_log(self, limit: int = 250, include_verbose: bool = True) -> List[Dict[str, Any]]:
+        with self._ops_lock:
+            items = list(self._ops_logs)
+        if not include_verbose:
+            items = [e for e in items if not e.get("verbose")]
+        return items[-max(1, limit):]
+
+    def format_ops_log_text(self) -> str:
+        with self._ops_lock:
+            items = list(self._ops_logs)
+        lines = []
+        for e in items:
+            t = e.get("ts", "")
+            lvl = e.get("level", "info").upper().ljust(5)
+            stg = e.get("stage", "ops")
+            msg = e.get("message", "")
+            det = f" | {e['detail']}" if e.get("detail") else ""
+            lines.append(f"[{t}] {lvl} [{stg}] {msg}{det}")
+        return ("\n".join(lines) + "\n") if lines else "# No operations logged yet.\n"
+
+    def clear_ops_log(self) -> None:
+        with self._ops_lock:
+            self._ops_logs.clear()
+            if not self._ops_state.get("active"):
+                self._ops_state = _idle_ops_state()
+        self._emit({"type": "ops_progress", "progress": self.get_ops_state()})
+
+    def _begin_op(self, operation: str, title: str, step_defs: Sequence[Tuple[str, str]]) -> str:
+        op_id = uuid.uuid4().hex[:8]
+        self._ops_start_mono = time.monotonic()
+        self._step_start_mono.clear()
+        steps = [
+            {"key": k, "label": lbl, "status": "pending", "detail": "", "duration_ms": 0}
+            for k, lbl in step_defs
+        ]
+        with self._ops_lock:
+            self._ops_state = {
+                "active": True,
+                "op_id": op_id,
+                "operation": operation,
+                "title": title,
+                "stage": step_defs[0][0] if step_defs else "start",
+                "step": 0,
+                "total_steps": len(steps),
+                "percent": 2,
+                "status": "running",
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "duration_ms": 0,
+                "steps": steps,
+            }
+        self._emit({"type": "ops_progress", "progress": self.get_ops_state()})
+        self.log_op("info", operation, f"▶ {title} ({len(steps)} steps)")
+        return op_id
+
+    def _step_start(self, key: str, detail: str = "") -> None:
+        label = key
+        with self._ops_lock:
+            self._step_start_mono[key] = time.monotonic()
+            steps = self._ops_state.get("steps", [])
+            for idx, s in enumerate(steps):
+                if s["key"] == key:
+                    s["status"] = "running"
+                    if detail:
+                        s["detail"] = detail
+                    label = s["label"]
+                    self._ops_state["stage"] = key
+                    self._ops_state["step"] = idx + 1
+                    total = max(1, len(steps))
+                    done_cnt = sum(1 for x in steps if x["status"] in ("done", "warn", "error", "skipped"))
+                    self._ops_state["percent"] = min(98, max(2, int(((done_cnt + 0.35) / total) * 100)))
+                    break
+        self._emit({"type": "ops_progress", "progress": self.get_ops_state()})
+        self.log_op("info", key, label, detail=detail)
+
+    def _step_done(self, key: str, status: str = "done", detail: str = "") -> None:
+        label = key
+        dur = 0
+        with self._ops_lock:
+            t0 = self._step_start_mono.pop(key, None)
+            if t0 is not None:
+                dur = int((time.monotonic() - t0) * 1000)
+            steps = self._ops_state.get("steps", [])
+            for s in steps:
+                if s["key"] == key:
+                    s["status"] = status
+                    s["duration_ms"] = dur
+                    if detail:
+                        s["detail"] = detail
+                    label = s["label"]
+                    break
+            total = max(1, len(steps))
+            done_cnt = sum(1 for x in steps if x["status"] in ("done", "warn", "error", "skipped"))
+            self._ops_state["percent"] = min(100, int((done_cnt / total) * 100))
+        self._emit({"type": "ops_progress", "progress": self.get_ops_state()})
+        lvl = "ok" if status == "done" else ("warn" if status == "warn" else ("error" if status == "error" else "debug"))
+        suffix = f" ({dur} ms)" if dur > 0 else ""
+        self.log_op(lvl, key, f"{label} — {status.upper()}{suffix}", detail=detail, verbose=(status == "skipped"))
+
+    def _finish_op(self, status: str = "success", summary: str = "") -> None:
+        dur = int((time.monotonic() - self._ops_start_mono) * 1000) if self._ops_start_mono > 0 else 0
+        with self._ops_lock:
+            self._ops_state["active"] = False
+            self._ops_state["status"] = status
+            self._ops_state["finished_at"] = utc_now_iso()
+            self._ops_state["duration_ms"] = dur
+            if status in ("success", "warn"):
+                self._ops_state["percent"] = 100
+        self._emit({"type": "ops_progress", "progress": self.get_ops_state()})
+        lvl = "ok" if status == "success" else ("warn" if status == "warn" else "error")
+        msg = summary or f"Operation finished: {status.upper()}"
+        self.log_op(lvl, self._ops_state.get("operation") or "ops", f"{msg} ({dur / 1000.0:.2f}s)")
+
+    def _attach_sdk_logging(self) -> None:
+        if self._sdk_handler is not None:
+            return
+        logger = logging.getLogger("meshtastic")
+        self._prev_sdk_log_level = logger.level
+        handler = _MeshtasticLoggingHandler(self.log_op)
+        logger.addHandler(handler)
+        if logger.level == logging.NOTSET or logger.level > logging.DEBUG:
+            logger.setLevel(logging.DEBUG)
+        self._sdk_handler = handler
+
+    def _detach_sdk_logging(self) -> None:
+        if self._sdk_handler is None:
+            return
+        logger = logging.getLogger("meshtastic")
+        try:
+            logger.removeHandler(self._sdk_handler)
+        except Exception:
+            pass
+        if self._prev_sdk_log_level is not None:
+            logger.setLevel(self._prev_sdk_log_level)
+        self._sdk_handler = None
+        self._prev_sdk_log_level = None
 
     def _ensure_pubsub(self) -> None:
         if self._subscribed:
@@ -177,30 +527,56 @@ class RadioManager:
         ble_address: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            self.disconnect()
+            self.disconnect(silent=True)
             self._last_error = ""
+            target_label = (
+                "Sahara 5-Radio Simulator"
+                if transport == "demo"
+                else (port or "auto-serial" if transport == "serial" else (f"{host}:{tcp_port}" if transport == "tcp" else (ble_address or "auto-ble")))
+            )
+            self._begin_op(
+                "connect",
+                f"Connecting via {transport.upper()} ({target_label})",
+                [
+                    ("open", "Open Link"),
+                    ("handshake", "Handshake & NodeDB"),
+                    ("ready", "Ready"),
+                ],
+            )
             if transport == "demo":
+                self._step_start("open", "Starting 5-radio Sahara simulator")
                 self.simulator = SaharaSimulator(self.db, self.get_blueprint, self._emit)
                 self.simulator.start()
+                self._step_done("open", "done", "Simulator thread started")
+                self._step_start("handshake", "Seeding Merzouga → Erg Chigaga fleet")
                 self.transport = "demo"
-                self.connection_target = "Sahara 5-Radio Simulator"
+                self.connection_target = target_label
                 self.connected_at = utc_now_iso()
-                self._emit({"type": "connection", "status": self.status()})
-                return self.status()
+                self._step_done("handshake", "done", "5 demo radios online")
+                self._step_start("ready", "Reading local node metadata")
+                st = self.status()
+                local_id = (st.get("local_node") or {}).get("node_id") or ""
+                self._step_done("ready", "done", f"Local node {local_id}")
+                self._finish_op("success", f"Connected to {target_label}")
+                self._emit({"type": "connection", "status": st})
+                return st
 
             self._ensure_pubsub()
+            self._attach_sdk_logging()
+            self._radio_debug_stream = _OpsLogStream(self.log_op)
             try:
+                self._step_start("open", f"Opening {transport.upper()} target {target_label}")
                 if transport == "serial":
                     from meshtastic.serial_interface import SerialInterface
 
-                    self.iface = SerialInterface(devPath=port) if port else SerialInterface()
+                    self.iface = SerialInterface(devPath=port, debugOut=self._radio_debug_stream) if port else SerialInterface(debugOut=self._radio_debug_stream)
                     self.connection_target = port or "auto-serial"
                 elif transport == "tcp":
                     if not host:
                         raise ValueError("Host/IP required for TCP/Wi-Fi connection.")
                     from meshtastic.tcp_interface import TCPInterface
 
-                    self.iface = TCPInterface(hostname=host, portNumber=tcp_port)
+                    self.iface = TCPInterface(hostname=host, portNumber=tcp_port, debugOut=self._radio_debug_stream)
                     self.connection_target = f"{host}:{tcp_port}"
                 elif transport == "ble":
                     from meshtastic.ble_interface import BLEInterface
@@ -210,19 +586,44 @@ class RadioManager:
                 else:
                     raise ValueError(f"Unsupported transport: {transport}")
 
+                self._step_done("open", "done", f"Opened {self.connection_target}")
+                self._step_start("handshake", "Syncing NodeDB & device config from radio")
                 self.transport = transport
                 self.connected_at = utc_now_iso()
                 self._sync_nodedb_from_iface()
-                self._emit({"type": "connection", "status": self.status()})
-                return self.status()
+                node_cnt = len(getattr(self.iface, "nodes", None) or {})
+                self._step_done("handshake", "done", f"Synced {node_cnt} node(s)")
+
+                self._step_start("ready", "Reading local node identity")
+                st = self.status()
+                ln = st.get("local_node") or {}
+                self._step_done(
+                    "ready",
+                    "done",
+                    f"{ln.get('long_name') or ln.get('node_id') or 'connected'} • {ln.get('hw_model') or 'hw?'} • fw {ln.get('firmware') or '?'}",
+                )
+                self._finish_op("success", f"Connected to {self.connection_target}")
+                self._emit({"type": "connection", "status": st})
+                return st
             except Exception as exc:
                 self._last_error = str(exc)
+                hint = _connection_error_hint(transport, exc)
+                self._step_done("open", "error", str(exc))
+                if hint:
+                    self.log_op("warn", "connect", hint)
+                self._finish_op("error", f"Connect failed: {exc}")
+                if self._radio_debug_stream:
+                    self._radio_debug_stream.flush()
+                    self._radio_debug_stream = None
+                self._detach_sdk_logging()
                 self.iface = None
                 self.transport = "disconnected"
                 raise
 
-    def disconnect(self) -> None:
+    def disconnect(self, silent: bool = False) -> None:
         with self._lock:
+            was_connected = self.transport != "disconnected"
+            old_target = self.connection_target
             if self.simulator:
                 self.simulator.stop()
                 self.simulator = None
@@ -232,19 +633,30 @@ class RadioManager:
                 except Exception:
                     pass
                 self.iface = None
+            if self._radio_debug_stream:
+                try:
+                    self._radio_debug_stream.flush()
+                except Exception:
+                    pass
+                self._radio_debug_stream = None
+            self._detach_sdk_logging()
             self.transport = "disconnected"
             self.connection_target = ""
             self.connected_at = None
+            if was_connected and not silent:
+                self.log_op("info", "disconnect", f"Disconnected from {old_target or 'radio'}")
             self._emit({"type": "connection", "status": self.status()})
 
     # ---------- PubSub callbacks (hardware mode) ----------
 
     def _on_conn_established(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
+        self.log_op("ok", "radio", "Meshtastic connection.established event received")
         self._sync_nodedb_from_iface()
         self._emit({"type": "connection", "status": self.status()})
 
     def _on_conn_lost(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
         self._last_error = "Radio connection lost"
+        self.log_op("warn", "radio", "Meshtastic connection.lost event received (radio may be rebooting or unplugged)")
         self._emit({"type": "connection", "status": self.status()})
 
     def _on_node_updated(self, node: Dict[str, Any], interface: Any = None) -> None:
@@ -574,96 +986,269 @@ class RadioManager:
                 "modules": modules,
             }
 
-    def _apply_config_to_node(self, node: Any, cfg: Dict[str, Any], notes: List[str], favorite_ids: Optional[List[str]] = None) -> None:
+    def _apply_config_to_node(
+        self,
+        node: Any,
+        cfg: Dict[str, Any],
+        notes: List[str],
+        favorite_ids: Optional[List[str]] = None,
+        emit_steps: bool = False,
+        simulated: bool = False,
+    ) -> None:
         from meshtastic.protobuf import channel_pb2
 
         in_tx = False
-        if hasattr(node, "beginSettingsTransaction"):
+        if emit_steps:
+            self._step_start("tx_open", "Opening settings transaction")
+        if not simulated and hasattr(node, "beginSettingsTransaction"):
             try:
                 node.beginSettingsTransaction()
                 in_tx = True
-            except Exception:
+                if emit_steps:
+                    self._step_done("tx_open", "done", "Transaction opened")
+            except (Exception, SystemExit) as exc:
                 in_tx = False
+                notes.append(f"Transaction begin note: {exc}")
+                if emit_steps:
+                    self._step_done("tx_open", "warn", f"Non-transactional write ({exc})")
+        elif emit_steps:
+            self._step_done("tx_open", "done", "Simulator transaction opened" if simulated else "Direct write mode")
 
         try:
+            # Owner
             if cfg.get("owner") or cfg.get("owner_short"):
-                try:
-                    node.setOwner(long_name=cfg.get("owner"), short_name=cfg.get("owner_short"))
-                except Exception as exc:
-                    notes.append(f"Owner write note: {exc}")
+                if emit_steps:
+                    self._step_start("owner", f"{cfg.get('owner') or ''} ({cfg.get('owner_short') or ''})")
+                if simulated:
+                    if emit_steps:
+                        self._step_done("owner", "done", f"Set owner {cfg.get('owner')} / {cfg.get('owner_short')}")
+                else:
+                    try:
+                        node.setOwner(long_name=cfg.get("owner"), short_name=cfg.get("owner_short"))
+                        if emit_steps:
+                            self._step_done("owner", "done", f"Owner written: {cfg.get('owner')} / {cfg.get('owner_short')}")
+                    except (Exception, SystemExit) as exc:
+                        notes.append(f"Owner write note: {exc}")
+                        if emit_steps:
+                            self._step_done("owner", "warn", str(exc))
+            elif emit_steps:
+                self._step_done("owner", "skipped", "No owner change")
 
-            lc = node.localConfig
-            for section in ("lora", "device", "position", "display", "bluetooth", "network", "security"):
-                sec_data = cfg.get(section)
-                if not isinstance(sec_data, dict) or not hasattr(lc, section):
-                    continue
-                target_msg = getattr(lc, section)
-                changed = False
-                for fk, fv in sec_data.items():
-                    proto_key = "admin_key" if (section == "security" and fk == "admin_keys") else fk
-                    if _safe_set_proto_field(target_msg, proto_key, fv):
-                        changed = True
-                if changed:
-                    node.writeConfig(section)
+            # Local config sections grouped into clear progress steps
+            lc = getattr(node, "localConfig", None) if not simulated else None
+            section_groups = [
+                ("cfg_lora", ("lora",)),
+                ("cfg_device", ("device",)),
+                ("cfg_position", ("position",)),
+                ("cfg_system", ("display", "bluetooth", "network", "security")),
+            ]
+            for step_key, sec_names in section_groups:
+                present = [s for s in sec_names if isinstance(cfg.get(s), dict) and (simulated or (lc is not None and hasattr(lc, s)))]
+                if emit_steps:
+                    if not present:
+                        self._step_done(step_key, "skipped", "No changes")
+                        continue
+                    self._step_start(step_key, ", ".join(present))
 
-            mc = node.moduleConfig
+                step_warn = ""
+                written_secs: List[str] = []
+                for section in present:
+                    sec_data = cfg[section]
+                    self.log_op(
+                        "debug",
+                        section,
+                        f"Applying {section} config",
+                        detail=_summarize_fields(sec_data),
+                        verbose=True,
+                    )
+                    if simulated:
+                        written_secs.append(f"{section}({len(sec_data)})")
+                        continue
+                    target_msg = getattr(lc, section)
+                    changed = False
+                    for fk, fv in sec_data.items():
+                        proto_key = "admin_key" if (section == "security" and fk == "admin_keys") else fk
+                        if _safe_set_proto_field(target_msg, proto_key, fv):
+                            changed = True
+                        else:
+                            self.log_op(
+                                "debug",
+                                section,
+                                f"Skipped field {section}.{proto_key} (absent or None in installed protobuf)",
+                                verbose=True,
+                            )
+                    if changed:
+                        try:
+                            node.writeConfig(section)
+                            written_secs.append(section)
+                        except (Exception, SystemExit) as exc:
+                            msg = f"Config '{section}' write note: {exc}"
+                            notes.append(msg)
+                            step_warn = step_warn or str(exc)
+                            self.log_op("warn", section, msg)
+
+                if emit_steps:
+                    if step_warn:
+                        self._step_done(step_key, "warn", step_warn)
+                    else:
+                        self._step_done(step_key, "done", f"Wrote {', '.join(written_secs)}" if written_secs else "Unchanged")
+
+            # Module config sections (uses _write_module_config to avoid SDK our_exit on 'tak')
+            mc = getattr(node, "moduleConfig", None) if not simulated else None
             mods = cfg.get("modules") or {}
-            for m_name, m_data in mods.items():
-                if not isinstance(m_data, dict) or not hasattr(mc, m_name):
+            mod_names = [m for m, d in mods.items() if isinstance(d, dict) and (simulated or (mc is not None and hasattr(mc, m)))]
+            if emit_steps:
+                if mod_names:
+                    self._step_start("cfg_modules", ", ".join(mod_names))
+                else:
+                    self._step_done("cfg_modules", "skipped", "No module changes")
+            mod_warn = ""
+            mod_written: List[str] = []
+            for m_name in mod_names:
+                m_data = mods[m_name]
+                self.log_op(
+                    "debug",
+                    f"mod:{m_name}",
+                    f"Applying module {m_name}",
+                    detail=_summarize_fields(m_data),
+                    verbose=True,
+                )
+                if simulated:
+                    mod_written.append(m_name)
                     continue
                 target_msg = getattr(mc, m_name)
                 changed = False
                 for fk, fv in m_data.items():
                     if _safe_set_proto_field(target_msg, fk, fv):
                         changed = True
+                    else:
+                        self.log_op("debug", f"mod:{m_name}", f"Skipped field {m_name}.{fk}", verbose=True)
                 if changed:
                     try:
-                        node.writeConfig(m_name)
-                    except Exception as exc:
+                        _write_module_config(node, m_name)
+                        mod_written.append(m_name)
+                    except (Exception, SystemExit) as exc:
                         notes.append(f"Module '{m_name}' write note: {exc}")
+                        mod_warn = mod_warn or f"{m_name}: {exc}"
+                        self.log_op("warn", f"mod:{m_name}", f"Module '{m_name}' write failed: {exc}")
+            if emit_steps and mod_names:
+                if mod_warn:
+                    self._step_done("cfg_modules", "warn", mod_warn)
+                else:
+                    self._step_done("cfg_modules", "done", f"Wrote {', '.join(mod_written)}" if mod_written else "Unchanged")
 
-            for ch_cfg in (cfg.get("channels") or []):
+            # Channels
+            ch_list = cfg.get("channels") or []
+            if emit_steps:
+                if ch_list:
+                    self._step_start("channels", f"{len(ch_list)} channel(s)")
+                else:
+                    self._step_done("channels", "skipped", "No channel changes")
+            ch_warn = ""
+            ch_written: List[str] = []
+            for ch_cfg in ch_list:
                 idx = int(ch_cfg.get("index", 0))
+                role_str = ch_cfg.get("role", "DISABLED")
+                s_data = ch_cfg.get("settings") or {}
+                self.log_op(
+                    "debug",
+                    f"ch{idx}",
+                    f"Channel {idx} ({role_str})",
+                    detail=_summarize_fields(s_data),
+                    verbose=True,
+                )
+                if simulated:
+                    ch_written.append(f"Ch{idx}:{role_str}")
+                    continue
                 if idx >= len(node.channels):
                     continue
                 ch_obj = node.channels[idx]
-                role_str = ch_cfg.get("role", "DISABLED")
                 if role_str in channel_pb2.Channel.Role.keys():
                     ch_obj.role = channel_pb2.Channel.Role.Value(role_str)
-                s_data = ch_cfg.get("settings") or {}
                 for fk in ("name", "psk", "uplink_enabled", "downlink_enabled", "use_aead"):
                     if fk in s_data:
                         applied = _safe_set_proto_field(ch_obj.settings, fk, s_data[fk])
                         if fk == "use_aead" and s_data[fk] and not applied:
-                            notes.append("use_aead not exposed in installed meshtastic Python protobuf wheel; set AEAD in Android/Web 2.8 app if needed.")
+                            note = "use_aead not exposed in installed meshtastic Python protobuf wheel; set AEAD in Android/Web 2.8 app if needed."
+                            notes.append(note)
+                            ch_warn = ch_warn or note
+                            self.log_op("warn", f"ch{idx}", note)
                 ms_data = s_data.get("module_settings") or {}
                 for fk in ("position_precision", "is_muted"):
                     if fk in ms_data:
                         _safe_set_proto_field(ch_obj.settings.module_settings, fk, ms_data[fk])
-                node.writeChannel(idx)
+                try:
+                    node.writeChannel(idx)
+                    ch_written.append(f"Ch{idx}:{role_str}")
+                except (Exception, SystemExit) as exc:
+                    notes.append(f"Channel {idx} write note: {exc}")
+                    ch_warn = ch_warn or str(exc)
+                    self.log_op("warn", f"ch{idx}", f"Channel {idx} write failed: {exc}")
+            if emit_steps and ch_list:
+                if ch_warn:
+                    self._step_done("channels", "warn", ch_warn)
+                else:
+                    self._step_done("channels", "done", ", ".join(ch_written) if ch_written else "Unchanged")
 
+            # Favorites (Lead V4 CLIENT_BASE priority)
             if favorite_ids:
-                for fid in favorite_ids:
-                    if hasattr(node, "setFavorite"):
-                        try:
-                            node.setFavorite(fid)
-                        except Exception as exc:
-                            notes.append(f"Favorite {fid} note: {exc}")
+                if emit_steps:
+                    self._step_start("favorites", f"{len(favorite_ids)} convoy node(s)")
+                fav_warn = ""
+                if simulated:
+                    self.log_op("debug", "favorites", f"Marked favorites: {', '.join(favorite_ids)}", verbose=True)
+                else:
+                    for fid in favorite_ids:
+                        if hasattr(node, "setFavorite"):
+                            try:
+                                node.setFavorite(fid)
+                                self.log_op("debug", "favorites", f"Favorited {fid}", verbose=True)
+                            except (Exception, SystemExit) as exc:
+                                notes.append(f"Favorite {fid} note: {exc}")
+                                fav_warn = fav_warn or str(exc)
+                if emit_steps:
+                    self._step_done("favorites", "warn" if fav_warn else "done", fav_warn or f"Marked {len(favorite_ids)} favorite(s)")
         finally:
-            if in_tx and hasattr(node, "commitSettingsTransaction"):
+            if emit_steps:
+                self._step_start("tx_commit", "Committing settings to radio flash")
+            if in_tx and not simulated and hasattr(node, "commitSettingsTransaction"):
                 try:
                     node.commitSettingsTransaction()
-                except Exception:
-                    pass
+                    if emit_steps:
+                        self._step_done("tx_commit", "done", "Committed — radio may reboot briefly")
+                except (Exception, SystemExit) as exc:
+                    notes.append(f"Commit note: {exc}")
+                    if emit_steps:
+                        self._step_done("tx_commit", "warn", str(exc))
+            elif emit_steps:
+                self._step_done("tx_commit", "done", "Simulator settings committed" if simulated else "Writes committed individually")
 
     # ---------- High-Level Operations ----------
 
-    def create_backup(self, label: str = "manual") -> Dict[str, Any]:
-        cfg = self.export_current_config()
-        info = self.status().get("local_node") or {}
-        return save_backup(cfg, info, label=label)
+    def create_backup(self, label: str = "manual", emit_op: bool = True) -> Dict[str, Any]:
+        if emit_op:
+            self._begin_op("backup", f"Backing up connected radio ({label})", [("read", "Read Config"), ("save", "Save YAML")])
+            self._step_start("read", "Exporting live config & node metadata")
+        try:
+            cfg = self.export_current_config()
+            info = self.status().get("local_node") or {}
+            if emit_op:
+                self._step_done("read", "done", f"Node {info.get('node_id') or '?'}")
+                self._step_start("save", "Writing Key-Guard YAML snapshot")
+            meta = save_backup(cfg, info, label=label)
+            if emit_op:
+                self._step_done("save", "done", f"{meta['filename']} ({meta['size_bytes']} B)")
+                self._finish_op("success", f"Backup saved: {meta['filename']}")
+            return meta
+        except (Exception, SystemExit) as exc:
+            if emit_op:
+                self._step_done("save" if self._ops_state.get("stage") == "save" else "read", "error", str(exc))
+                self._finish_op("error", f"Backup failed: {exc}")
+            raise
 
     def restore_backup(self, filename: str, mode: str, confirm_key_overwrite: bool) -> Dict[str, Any]:
+        self._begin_op("restore", f"Restoring backup {filename} ({mode})", [("guard", "Key-Guard Check"), ("apply", "Write Snapshot")])
+        self._step_start("guard", "Checking public key SHA-256 fingerprint")
         info = self.status().get("local_node") or {}
         allowed, msg, sanitized_cfg, guard = prepare_restore(
             filename=filename,
@@ -672,16 +1257,24 @@ class RadioManager:
             confirm_key_overwrite=confirm_key_overwrite,
         )
         if not allowed or sanitized_cfg is None:
+            self._step_done("guard", "warn", "Blocked by Key-Guard")
+            self._finish_op("warn", msg)
             return {"ok": False, "blocked": True, "message": msg, "guard": guard}
 
+        self._step_done("guard", "done", f"Match={guard.get('identity_match')} • mode={mode}")
+        self._step_start("apply", "Applying snapshot to radio")
         notes: List[str] = []
         if self.transport == "demo" and self.simulator:
             self.simulator.apply_config(sanitized_cfg)
         elif self.iface:
             self._apply_config_to_node(self.iface.localNode, sanitized_cfg, notes)
         else:
+            self._step_done("apply", "error", "No radio connected")
+            self._finish_op("error", "No radio connected.")
             return {"ok": False, "message": "No radio connected.", "guard": guard}
 
+        self._step_done("apply", "warn" if notes else "done", f"{len(notes)} note(s)" if notes else "Snapshot applied")
+        self._finish_op("warn" if notes else "success", f"Restore completed: {filename}")
         return {"ok": True, "blocked": False, "message": msg, "guard": guard, "notes": notes}
 
     def provision(
@@ -702,65 +1295,128 @@ class RadioManager:
         if self.transport == "tcp" and profile_key == "lead_v4":
             effective_wifi = bp.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
             if not effective_wifi:
-                raise ValueError(
+                err_msg = (
                     "Connected over Wi-Fi/TCP — refusing to disable V4 Wi-Fi and drop your session. "
                     "Tick 'Enable / Keep V4 Wi-Fi ON' in Fleet Setup, or switch to USB Serial to turn Wi-Fi off."
                 )
+                self.log_op("error", "preflight", err_msg)
+                raise ValueError(err_msg)
 
-        backup_meta = None
-        if auto_backup:
-            try:
-                backup_meta = self.create_backup(label=f"pre_{profile_key}")
-            except Exception:
-                backup_meta = None
+        step_defs: List[Tuple[str, str]] = [
+            ("preflight", "Preflight"),
+            ("backup", "Backup"),
+            ("tx_open", "Open TX"),
+            ("owner", "Owner Name"),
+            ("cfg_lora", "LoRa"),
+            ("cfg_device", "Device Role"),
+            ("cfg_position", "GNSS / Pos"),
+            ("cfg_system", "BLE / Wi-Fi / Keys"),
+            ("cfg_modules", "Modules"),
+            ("channels", "Channels"),
+        ]
+        if favorite_node_ids:
+            step_defs.append(("favorites", "Favorites"))
+        step_defs.extend([("tx_commit", "Commit"), ("verify", "2.8 Audit")])
 
-        desired = build_desired_config(
-            bp,
-            profile_key,
-            mode=mode,
-            override_long_name=override_long_name,
-            override_short_name=override_short_name,
-            apply_v4_gps_pins=apply_v4_gps_pins,
-            v4_wifi_enabled=v4_wifi_enabled,
-            v4_wifi_ssid=v4_wifi_ssid,
-            v4_wifi_psk=v4_wifi_psk,
-        )
-        if not set_admin_key:
-            desired["security"]["admin_keys"] = []
+        self._begin_op("provision", f"Provisioning {profile_key} ({mode or bp.mode})", step_defs)
+        try:
+            self._step_start("preflight", f"Target={self.transport.upper()} ({self.connection_target or 'none'})")
+            if self.transport == "disconnected" or (not self.iface and not self.simulator):
+                raise RuntimeError("No radio connected.")
+            desired = build_desired_config(
+                bp,
+                profile_key,
+                mode=mode,
+                override_long_name=override_long_name,
+                override_short_name=override_short_name,
+                apply_v4_gps_pins=apply_v4_gps_pins,
+                v4_wifi_enabled=v4_wifi_enabled,
+                v4_wifi_ssid=v4_wifi_ssid,
+                v4_wifi_psk=v4_wifi_psk,
+            )
+            if not set_admin_key:
+                desired["security"]["admin_keys"] = []
+            self._step_done("preflight", "done", f"Blueprint ready • {desired['lora']['region']} / {desired['lora']['modem_preset']}")
 
-        notes: List[str] = []
-        if self.transport == "demo" and self.simulator:
-            self.simulator.apply_config(desired)
-        elif self.iface:
-            self._apply_config_to_node(self.iface.localNode, desired, notes, favorite_ids=favorite_node_ids)
-        else:
-            raise RuntimeError("No radio connected.")
+            backup_meta = None
+            if auto_backup:
+                self._step_start("backup", f"Snapshotting pre_{profile_key}.yaml")
+                try:
+                    backup_meta = self.create_backup(label=f"pre_{profile_key}", emit_op=False)
+                    self._step_done("backup", "done", backup_meta["filename"])
+                except Exception as exc:
+                    backup_meta = None
+                    self._step_done("backup", "warn", f"Skipped after error: {exc}")
+            else:
+                self._step_done("backup", "skipped", "Auto-backup disabled")
 
-        if self.transport == "tcp" and profile_key == "lead_v4":
-            notes.append("Provisioned over Wi-Fi/TCP: Heltec V4 may reboot briefly after committing settings.")
+            notes: List[str] = []
+            if self.transport == "demo" and self.simulator:
+                self._apply_config_to_node(None, desired, notes, favorite_ids=favorite_node_ids, emit_steps=True, simulated=True)
+                self.simulator.apply_config(desired)
+            elif self.iface:
+                self._apply_config_to_node(self.iface.localNode, desired, notes, favorite_ids=favorite_node_ids, emit_steps=True, simulated=False)
+            else:
+                raise RuntimeError("No radio connected.")
 
-        audit_bp = bp.model_copy(deep=True)
-        if profile_key == "lead_v4":
-            if v4_wifi_enabled is not None:
-                audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
-            if v4_wifi_ssid and v4_wifi_ssid.strip():
-                audit_bp.v4_wifi_ssid = v4_wifi_ssid.strip()
+            if self.transport == "tcp" and profile_key == "lead_v4":
+                note = "Provisioned over Wi-Fi/TCP: Heltec V4 may reboot briefly after committing settings."
+                notes.append(note)
+                self.log_op("info", "provision", note)
 
-        actual = self.export_current_config()
-        audit = audit_node_config(actual, audit_bp, profile_key, mode=mode)
-        return {
-            "ok": True,
-            "profile_key": profile_key,
-            "mode": mode or bp.mode,
-            "backup": backup_meta,
-            "notes": notes,
-            "audit": audit,
-        }
+            audit_bp = bp.model_copy(deep=True)
+            if profile_key == "lead_v4":
+                if v4_wifi_enabled is not None:
+                    audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
+                if v4_wifi_ssid and v4_wifi_ssid.strip():
+                    audit_bp.v4_wifi_ssid = v4_wifi_ssid.strip()
+
+            self._step_start("verify", "Reading back config & running Meshtastic 2.8 Audit")
+            actual = self.export_current_config()
+            audit = audit_node_config(actual, audit_bp, profile_key, mode=mode)
+            summary = f"{audit['passed']}/{audit['total']} PASS"
+            if audit["warned"]:
+                summary += f", {audit['warned']} WARN"
+            if audit["failed"]:
+                summary += f", {audit['failed']} FAIL"
+            self._step_done("verify", "error" if audit["failed"] else ("warn" if audit["warned"] else "done"), summary)
+
+            final_status = "error" if audit["failed"] else ("warn" if (audit["warned"] or notes) else "success")
+            self._finish_op(final_status, f"Provisioned {profile_key}: {summary}")
+            return {
+                "ok": True,
+                "profile_key": profile_key,
+                "mode": mode or bp.mode,
+                "backup": backup_meta,
+                "notes": notes,
+                "audit": audit,
+            }
+        except (Exception, SystemExit) as exc:
+            self.log_op("error", "provision", f"Provisioning aborted: {exc}")
+            self._finish_op("error", f"Provision failed: {exc}")
+            raise
 
     def audit(self, profile_key: str, mode: Optional[OperatingMode] = None) -> Dict[str, Any]:
         bp = self.get_blueprint()
-        actual = self.export_current_config()
-        return audit_node_config(actual, bp, profile_key, mode=mode)
+        self._begin_op("audit", f"Running 2.8 Audit ({profile_key})", [("read", "Read Live Config"), ("check", "Verify Checks")])
+        try:
+            self._step_start("read", "Exporting non-hanging config snapshot")
+            actual = self.export_current_config()
+            self._step_done("read", "done", f"Owner: {actual.get('owner') or '(unset)'}")
+            self._step_start("check", "Evaluating Meshtastic 2.8 rules")
+            audit = audit_node_config(actual, bp, profile_key, mode=mode)
+            summary = f"{audit['passed']}/{audit['total']} PASS"
+            if audit["warned"]:
+                summary += f", {audit['warned']} WARN"
+            if audit["failed"]:
+                summary += f", {audit['failed']} FAIL"
+            self._step_done("check", "error" if audit["failed"] else ("warn" if audit["warned"] else "done"), summary)
+            self._finish_op("error" if audit["failed"] else ("warn" if audit["warned"] else "success"), f"Audit complete: {summary}")
+            return audit
+        except (Exception, SystemExit) as exc:
+            self._step_done(self._ops_state.get("stage") or "read", "error", str(exc))
+            self._finish_op("error", f"Audit failed: {exc}")
+            raise
 
     def mode_switch(
         self,
@@ -781,12 +1437,19 @@ class RadioManager:
         if use_aead is not None:
             temp_bp.use_aead = use_aead
 
+        self._begin_op("mode_switch", f"Mode switch ({target}) → {mode}", [("apply", "Push Mode Patch")])
+        self._step_start("apply", f"target={target}, preset={temp_bp.secure_preset if mode == 'offgrid_secure' else temp_bp.public_preset}")
+
         if self.transport == "demo" and self.simulator:
             targets = [self.simulator.local_node_id] if target == "local" else (node_ids or self.simulator.list_fleet_ids())
             results = [self.simulator.switch_node_mode(nid, mode, temp_bp, preset=preset, use_aead=use_aead) for nid in targets]
+            self._step_done("apply", "done", f"Switched {len(results)} node(s)")
+            self._finish_op("success", f"Mode switched to {mode} ({len(results)} node(s))")
             return {"ok": True, "target": target, "mode": mode, "results": results}
 
         if not self.iface:
+            self._step_done("apply", "error", "No radio connected")
+            self._finish_op("error", "No radio connected.")
             raise RuntimeError("No radio connected.")
 
         results = []
@@ -818,35 +1481,54 @@ class RadioManager:
                         }
                     ],
                 }
-                if dest == "^local":
-                    self._apply_config_to_node(node, patch, notes)
-                else:
-                    if not temp_bp.admin_public_key:
-                        notes.append("No admin public key set in Blueprint — remote admin may fail without PKI admin key.")
-                    self._apply_config_to_node(node, patch, notes)
+                if dest != "^local" and not temp_bp.admin_public_key:
+                    notes.append("No admin public key set in Blueprint — remote admin may fail without PKI admin key.")
+                self._apply_config_to_node(node, patch, notes)
+                self.log_op("ok", "mode_switch", f"Switched {dest} → {mode} ({active_preset})")
                 results.append({"node_id": dest, "ok": True, "mode": mode, "preset": active_preset, "notes": notes})
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:
+                self.log_op("error", "mode_switch", f"Failed switching {dest}: {exc}")
                 results.append({"node_id": dest, "ok": False, "error": str(exc)})
-        return {"ok": any(r["ok"] for r in results), "target": target, "mode": mode, "results": results}
+        ok_cnt = sum(1 for r in results if r["ok"])
+        status = "success" if ok_cnt == len(results) else ("warn" if ok_cnt > 0 else "error")
+        self._step_done("apply", "done" if status == "success" else status, f"{ok_cnt}/{len(results)} succeeded")
+        self._finish_op(status, f"Mode switch complete ({ok_cnt}/{len(results)})")
+        return {"ok": ok_cnt > 0, "target": target, "mode": mode, "results": results}
 
     def factory_reset(self, wipe_keys: bool = False) -> Dict[str, Any]:
+        self._begin_op(
+            "reset",
+            f"Factory reset ({'FULL + wipe keys' if wipe_keys else 'config only'})",
+            [("send", "Send Reset Command"), ("done", "Reboot Guidance")],
+        )
+        self._step_start("send", f"wipe_keys={wipe_keys}")
         if self.transport == "demo" and self.simulator:
             res = self.simulator.reset_device(wipe_keys=wipe_keys)
+            self._step_done("send", "done", "Simulator reset executed")
+            self._step_done("done", "done", "Keys regenerated" if wipe_keys else "Keys kept")
+            self._finish_op("success", "Simulated factory reset completed.")
             return {
                 "ok": True,
                 "message": "Simulated factory reset completed." + (" Keys regenerated." if wipe_keys else " Keys kept."),
                 "data": res,
             }
         if not self.iface:
+            self._step_done("send", "error", "No radio connected")
+            self._finish_op("error", "No radio connected.")
             raise RuntimeError("No radio connected.")
         try:
             self.iface.localNode.factoryReset(full=wipe_keys)
+            self._step_done("send", "done", "Command dispatched to radio")
+            self._step_done("done", "done", "Reconnect after reboot & set EU_868 first")
+            self._finish_op("success", "Factory reset command sent.")
             return {
                 "ok": True,
                 "message": "Factory reset command sent. Reconnect after reboot and set EU_868 first.",
                 "data": {"wipe_keys": wipe_keys},
             }
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
+            self._step_done("send", "error", str(exc))
+            self._finish_op("error", f"Factory reset failed: {exc}")
             return {
                 "ok": False,
                 "message": f"Factory reset failed: {exc}. If using protobuf 7.x or nRF52, use flasher.meshtastic.org erase UF2 / Full Erase.",

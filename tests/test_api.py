@@ -125,3 +125,74 @@ def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
     finally:
         db.close()
 
+
+def test_ops_progress_debug_logs_redaction_and_tak_write(tmp_path: Path):
+    from unittest.mock import MagicMock
+
+    from meshtastic.protobuf import module_config_pb2
+
+    from app.mesh_service import _write_module_config
+
+    app = create_app(start_demo=True, data_dir=tmp_path)
+    with TestClient(app) as client:
+        bp = client.get("/api/blueprint").json()["blueprint"]
+        convoy_psk = bp["convoy_psk"]
+        wifi_secret = "SuperSecretWifi99!"
+
+        prov = client.post(
+            "/api/provision",
+            json={
+                "profile_key": "lead_v4",
+                "auto_backup": False,
+                "v4_wifi_enabled": True,
+                "v4_wifi_ssid": "SaharaDebugNet",
+                "v4_wifi_psk": wifi_secret,
+            },
+        )
+        assert prov.status_code == 200
+        assert prov.json()["audit"]["failed"] == 0
+
+        ops = client.get("/api/ops/status")
+        assert ops.status_code == 200
+        data = ops.json()
+        prog = data["progress"]
+        assert prog["status"] == "success"
+        assert prog["percent"] == 100
+        step_keys = {s["key"] for s in prog["steps"]}
+        assert {
+            "preflight",
+            "tx_open",
+            "owner",
+            "cfg_lora",
+            "cfg_modules",
+            "channels",
+            "tx_commit",
+            "verify",
+        }.issubset(step_keys)
+        assert len(data["logs"]) > 0
+
+        log_txt = client.get("/api/ops/log.txt")
+        assert log_txt.status_code == 200
+        assert wifi_secret not in log_txt.text
+        assert convoy_psk not in log_txt.text
+        assert "***" in log_txt.text
+
+        clr = client.post("/api/ops/clear")
+        assert clr.status_code == 200
+        assert client.get("/api/ops/status").json()["logs"] == []
+
+    # Verify _write_module_config('tak') uses _sendAdmin instead of node.writeConfig('tak')
+    mock_node = MagicMock()
+    mock_node.moduleConfig = module_config_pb2.ModuleConfig()
+    mock_iface = MagicMock()
+    mock_iface.localNode = mock_node
+    mock_node.iface = mock_iface
+
+    _write_module_config(mock_node, "tak")
+    mock_node.writeConfig.assert_not_called()
+    mock_node._sendAdmin.assert_called_once()
+    sent_admin = mock_node._sendAdmin.call_args.args[0]
+    assert sent_admin.WhichOneof("payload_variant") == "set_module_config"
+    assert sent_admin.set_module_config.WhichOneof("payload_variant") == "tak"
+
+

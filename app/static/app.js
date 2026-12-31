@@ -26,6 +26,12 @@ const state = {
   docCache: {},
   otmPollTimer: null,
   pendingRestoreFile: null,
+  opsProgress: null,
+  opsLogs: [],
+  opsBusy: false,
+  opsElapsedTimer: null,
+  opsStartMs: 0,
+  btnOrigHtml: {},
   ws: null,
   refreshTimer: null,
 };
@@ -181,16 +187,25 @@ function renderStatus() {
 
   const pkts = st.db_stats ? st.db_stats.packets : 0;
   $('chip-db').textContent = `${pkts} pkts`;
+  renderTargetStrip();
 }
 
 async function handleConnectToggle() {
+  const btn = $('btn-connect');
   if (state.status && state.status.connected) {
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>Disconnecting…';
     try {
       state.status = await api('/api/disconnect', { method: 'POST' });
       renderStatus();
+      syncV4WifiUi();
       toast('Disconnected from radio.', 'warn');
     } catch (err) {
       toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      renderStatus();
+      refreshOpsStatus();
     }
     return;
   }
@@ -198,6 +213,8 @@ async function handleConnectToggle() {
   const body = { transport };
   if (transport === 'serial') body.port = $('conn-port').value || null;
   if (transport === 'tcp') body.host = $('conn-host').value.trim();
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span>Connecting…`;
   try {
     state.status = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
     renderStatus();
@@ -213,6 +230,10 @@ async function handleConnectToggle() {
     await refreshAllData();
   } catch (err) {
     toast(`Connect failed: ${err.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    renderStatus();
+    refreshOpsStatus();
   }
 }
 
@@ -224,9 +245,27 @@ function connectWebSocket() {
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.type === 'connection' && msg.status) {
+      if (msg.type === 'hello') {
+        if (msg.status) {
+          state.status = msg.status;
+          renderStatus();
+        }
+        if (msg.ops_progress) {
+          state.opsProgress = msg.ops_progress;
+          renderOpsProgress();
+        }
+        if (Array.isArray(msg.ops_logs)) {
+          state.opsLogs = msg.ops_logs;
+          renderOpsConsole();
+        }
+      } else if (msg.type === 'connection' && msg.status) {
         state.status = msg.status;
         renderStatus();
+      } else if (msg.type === 'ops_progress' && msg.progress) {
+        state.opsProgress = msg.progress;
+        renderOpsProgress();
+      } else if (msg.type === 'ops_log' && msg.entry) {
+        appendOpsLog(msg.entry);
       } else if (msg.type === 'packet' || msg.type === 'nodes_updated' || msg.type === 'traceroute' || msg.type === 'range_points_updated') {
         scheduleRefresh();
       }
@@ -247,16 +286,19 @@ function scheduleRefresh() {
 
 /* ---------- Data Loading ---------- */
 async function refreshAllData() {
-  const [st, bpRes, tileRes, trkRes] = await Promise.all([
+  const [st, bpRes, tileRes, trkRes, opsRes] = await Promise.all([
     api('/api/status'),
     api('/api/blueprint'),
     api('/api/tiles/sources'),
     api('/api/tracks'),
+    api('/api/ops/status'),
   ]);
   state.status = st;
   state.blueprint = bpRes.blueprint;
   state.channelUrls = { public: bpRes.channel_url_public, secure: bpRes.channel_url_secure };
   state.tracks = trkRes.tracks || [];
+  state.opsProgress = opsRes.progress || null;
+  state.opsLogs = opsRes.logs || [];
   for (const t of state.tracks) {
     if (state.routeVisible[t.id] === undefined) {
       state.routeVisible[t.id] = Boolean(t.default_visible);
@@ -267,6 +309,8 @@ async function refreshAllData() {
   renderProfilePicker();
   renderProfileDetail();
   renderChannelQR();
+  renderOpsProgress();
+  renderOpsConsole();
   const preferred = convoyMap.registerTileSources(tileRes.sources, $('map-base-select'));
   if (preferred && !state.preferredBase) {
     state.preferredBase = preferred;
@@ -746,6 +790,239 @@ async function openDoc(slug) {
   }
 }
 
+/* ---------- Flasher UX: Readiness Strip, Progress Bar, Step Pills & Debug Console ---------- */
+function guessProfileForHw(hwModel) {
+  const hw = String(hwModel || '').toUpperCase();
+  if (!hw) return null;
+  if (hw.includes('HELTEC_V4') || hw.includes('V4')) return 'lead_v4';
+  if (hw.includes('POCKET')) return 'nav_pocket';
+  if (hw.includes('WISMESH_TAG') || hw.includes('TAG')) return 'scout_tag';
+  if (hw.includes('T114')) return state.selectedProfile === 'veh3_t114' ? 'veh3_t114' : 'veh2_t114';
+  return null;
+}
+
+function renderTargetStrip() {
+  const el = $('setup-target-strip');
+  if (!el) return;
+  const st = state.status;
+  if (!st || !st.connected) {
+    el.className = 'target-strip disconnected';
+    el.innerHTML = `
+      <div class="target-strip-info">
+        <span class="badge warn">DISCONNECTED</span>
+        <span class="target-strip-meta">Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.</span>
+      </div>
+    `;
+    return;
+  }
+  const ln = st.local_node || {};
+  const tLabel = st.transport === 'demo' ? 'DEMO SIM' : `${st.transport.toUpperCase()} (${st.target})`;
+  const matchedProfile = guessProfileForHw(ln.hw_model);
+  const mismatch = matchedProfile && (
+    (matchedProfile === 'veh2_t114' && !['veh2_t114', 'veh3_t114'].includes(state.selectedProfile))
+    || (matchedProfile === 'veh3_t114' && !['veh2_t114', 'veh3_t114'].includes(state.selectedProfile))
+    || (!['veh2_t114', 'veh3_t114'].includes(matchedProfile) && matchedProfile !== state.selectedProfile)
+  );
+  const targetLabel = (state.blueprint && state.blueprint.profiles && state.blueprint.profiles[matchedProfile])
+    ? state.blueprint.profiles[matchedProfile].label
+    : matchedProfile;
+
+  if (mismatch) {
+    el.className = 'target-strip mismatch';
+    el.innerHTML = `
+      <div class="target-strip-info">
+        <span class="badge err">HW MISMATCH</span>
+        <span><strong>${esc(ln.long_name || ln.node_id || 'Radio')}</strong></span>
+        <span class="target-strip-meta">${esc(ln.hw_model || '?')} detected • fw ${esc(ln.firmware || '?')} • ${esc(tLabel)}</span>
+      </div>
+      <div class="inline-row">
+        <span class="small">Looks like <strong>${esc(targetLabel)}</strong></span>
+        <button id="btn-automatch-profile" type="button" class="btn btn-sm btn-primary" data-match-profile="${esc(matchedProfile)}">Auto-Match Profile</button>
+      </div>
+    `;
+    const autoBtn = $('btn-automatch-profile');
+    if (autoBtn) {
+      autoBtn.addEventListener('click', () => {
+        state.selectedProfile = autoBtn.dataset.matchProfile;
+        renderProfilePicker();
+        renderProfileDetail();
+        toast(`Switched profile to ${state.selectedProfile}.`, 'ok');
+      });
+    }
+    return;
+  }
+
+  el.className = 'target-strip';
+  el.innerHTML = `
+    <div class="target-strip-info">
+      <span class="badge ok">READY</span>
+      <strong>${esc(ln.long_name || ln.node_id || 'Connected Radio')}</strong>
+      <span class="target-strip-meta">${esc(ln.node_id || '')} • ${esc(ln.hw_model || 'hw?')} • fw ${esc(ln.firmware || '?')} • ${esc(tLabel)}</span>
+    </div>
+    <span class="badge accent">${esc(ln.role || 'CLIENT')}</span>
+  `;
+}
+
+function setWizardBusy(activeBtnId, busyLabel) {
+  state.opsBusy = true;
+  const ids = ['btn-step-backup', 'btn-step-reset', 'btn-step-provision', 'btn-step-audit'];
+  for (const id of ids) {
+    const b = $(id);
+    if (!b) continue;
+    if (!state.btnOrigHtml[id]) state.btnOrigHtml[id] = b.innerHTML;
+    b.disabled = true;
+    if (id === activeBtnId) {
+      b.innerHTML = `<span class="spinner"></span>${esc(busyLabel)}`;
+    }
+  }
+  state.opsStartMs = Date.now();
+  if (!state.opsElapsedTimer) {
+    state.opsElapsedTimer = setInterval(() => {
+      const el = $('ops-elapsed');
+      if (el && state.opsStartMs > 0) {
+        el.textContent = `${((Date.now() - state.opsStartMs) / 1000).toFixed(1)}s`;
+      }
+    }, 100);
+  }
+}
+
+function clearWizardBusy() {
+  state.opsBusy = false;
+  const ids = ['btn-step-backup', 'btn-step-reset', 'btn-step-provision', 'btn-step-audit'];
+  for (const id of ids) {
+    const b = $(id);
+    if (!b) continue;
+    b.disabled = false;
+    if (state.btnOrigHtml[id]) b.innerHTML = state.btnOrigHtml[id];
+  }
+  if (state.opsElapsedTimer) {
+    clearInterval(state.opsElapsedTimer);
+    state.opsElapsedTimer = null;
+  }
+}
+
+async function refreshOpsStatus() {
+  try {
+    const res = await api('/api/ops/status');
+    state.opsProgress = res.progress || null;
+    state.opsLogs = res.logs || [];
+    renderOpsProgress();
+    renderOpsConsole();
+  } catch {}
+}
+
+function renderOpsProgress() {
+  const p = state.opsProgress;
+  const badge = $('ops-status-badge');
+  const bar = $('ops-bar-fill');
+  const stageEl = $('ops-stage-text');
+  const pctEl = $('ops-percent-text');
+  const pillsEl = $('ops-step-pills');
+  const elapsedEl = $('ops-elapsed');
+  const chipOp = $('chip-op');
+  if (!badge || !bar || !stageEl || !pctEl || !pillsEl) return;
+
+  if (!p || p.status === 'idle') {
+    badge.textContent = 'IDLE';
+    badge.className = 'badge';
+    bar.className = 'ops-bar-fill';
+    bar.style.width = '0%';
+    stageEl.textContent = 'Idle — ready for backup, reset, provision, or audit.';
+    pctEl.textContent = '0%';
+    pillsEl.innerHTML = '';
+    if (elapsedEl && !state.opsBusy) elapsedEl.textContent = '0.0s';
+    if (chipOp) chipOp.style.display = 'none';
+    return;
+  }
+
+  const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+  const st = p.status || 'idle';
+  bar.style.width = `${pct}%`;
+  bar.className = `ops-bar-fill ${st}`;
+  pctEl.textContent = `${pct}%`;
+
+  const badgeText = st === 'running' ? `RUNNING • ${pct}%` : (st === 'success' ? 'COMPLETE' : st.toUpperCase());
+  badge.textContent = badgeText;
+  badge.className = `badge ${st === 'success' ? 'ok' : (st === 'warn' ? 'warn' : (st === 'error' ? 'err' : 'accent'))}`;
+
+  if (elapsedEl) {
+    elapsedEl.textContent = `${(Number(p.duration_ms || 0) / 1000).toFixed(1)}s`;
+  }
+
+  if (chipOp) {
+    if (st === 'running') {
+      chipOp.style.display = '';
+      chipOp.className = 'status-chip busy mono';
+      chipOp.textContent = `${(p.operation || 'OPS').toUpperCase()} ${pct}%`;
+    } else {
+      chipOp.style.display = 'none';
+    }
+  }
+
+  const activeStep = (p.steps || []).find((s) => s.status === 'running') || (p.steps || []).find((s) => s.key === p.stage);
+  if (st === 'running' && activeStep) {
+    stageEl.textContent = `Step ${p.step || 0}/${p.total_steps || 0} — ${activeStep.label}${activeStep.detail ? ` (${activeStep.detail})` : ''}`;
+  } else {
+    stageEl.textContent = p.title || st.toUpperCase();
+  }
+
+  const icons = { pending: '○', running: '', done: '✓', warn: '!', error: '✕', skipped: '–' };
+  pillsEl.innerHTML = (p.steps || []).map((s) => {
+    const ic = s.status === 'running' ? '<span class="pill-icon"></span>' : `<span>${icons[s.status] || '○'}</span>`;
+    const tip = [s.label, s.detail, s.duration_ms ? `${s.duration_ms} ms` : ''].filter(Boolean).join(' — ');
+    return `<span class="step-pill ${esc(s.status)}" title="${esc(tip)}">${ic}${esc(s.label)}</span>`;
+  }).join('');
+}
+
+function _opsLineHtml(e) {
+  const t = (e.ts || '').slice(11, 19) || '--:--:--';
+  const lvl = (e.level || 'info').toLowerCase();
+  const lvlTag = (lvl === 'debug' ? 'DBG' : (lvl === 'error' ? 'ERR' : lvl.toUpperCase())).padEnd(4, ' ');
+  const det = e.detail ? ` <span class="ops-detail">— ${esc(e.detail)}</span>` : '';
+  return `<div class="ops-line lvl-${esc(lvl)}"><span class="ops-ts">${esc(t)}</span><span class="ops-lvl">${esc(lvlTag)}</span><span class="ops-stage">${esc(e.stage || 'ops')}</span><span class="ops-msg">${esc(e.message || '')}${det}</span></div>`;
+}
+
+function renderOpsConsole() {
+  const el = $('ops-log-console');
+  if (!el) return;
+  const showVerbose = $('chk-ops-verbose') ? $('chk-ops-verbose').checked : false;
+  const visible = state.opsLogs.filter((e) => showVerbose || !e.verbose);
+  if (!visible.length) {
+    el.innerHTML = '<div class="ops-line lvl-debug"><span class="ops-msg">Connect a radio and run any Fleet Setup action to stream live step progress &amp; debug logs here. Secrets (PSK, Wi-Fi password, private keys) are automatically redacted.</span></div>';
+    return;
+  }
+  el.innerHTML = visible.slice(-300).map(_opsLineHtml).join('');
+  if (!$('chk-ops-autoscroll') || $('chk-ops-autoscroll').checked) {
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+function appendOpsLog(entry) {
+  if (state.opsLogs.length && state.opsLogs[state.opsLogs.length - 1].seq === entry.seq) return;
+  state.opsLogs.push(entry);
+  if (state.opsLogs.length > 500) state.opsLogs.shift();
+  const el = $('ops-log-console');
+  if (!el) return;
+  const showVerbose = $('chk-ops-verbose') ? $('chk-ops-verbose').checked : false;
+  if (entry.verbose && !showVerbose) return;
+  if (el.children.length === 1 && el.textContent.includes('Connect a radio and run any Fleet Setup action')) {
+    el.innerHTML = '';
+  }
+  el.insertAdjacentHTML('beforeend', _opsLineHtml(entry));
+  while (el.children.length > 300) el.removeChild(el.firstChild);
+  if (!$('chk-ops-autoscroll') || $('chk-ops-autoscroll').checked) {
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+function formatOpsLogPlain() {
+  const showVerbose = $('chk-ops-verbose') ? $('chk-ops-verbose').checked : true;
+  return state.opsLogs
+    .filter((e) => showVerbose || !e.verbose)
+    .map((e) => `[${e.ts}] ${(e.level || 'info').toUpperCase().padEnd(5)} [${e.stage}] ${e.message}${e.detail ? ` | ${e.detail}` : ''}`)
+    .join('\n');
+}
+
 function syncV4WifiUi() {
   const panel = $('v4-wifi-panel');
   const creds = $('v4-wifi-creds');
@@ -845,6 +1122,7 @@ function renderProfileDetail() {
     $('prov-v4-wifi-psk').value = bp.v4_wifi_psk || '';
   }
   syncV4WifiUi();
+  renderTargetStrip();
 }
 
 function renderAudit(audit) {
@@ -1163,11 +1441,17 @@ function wireEvents() {
 
   // Guided Provisioning Buttons
   $('btn-step-backup').addEventListener('click', async () => {
+    setWizardBusy('btn-step-backup', 'Backing up…');
     try {
       const res = await api('/api/backups/create', { method: 'POST', body: JSON.stringify({ label: `pre_${state.selectedProfile}` }) });
       toast(`Backup saved: ${res.backup.filename}`, 'ok');
       await refreshBackups();
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      clearWizardBusy();
+      await refreshOpsStatus();
+    }
   });
   $('btn-step-reset').addEventListener('click', () => {
     $('reset-phrase').value = '';
@@ -1175,6 +1459,7 @@ function wireEvents() {
     $('modal-reset').classList.add('open');
   });
   $('btn-step-provision').addEventListener('click', async () => {
+    setWizardBusy('btn-step-provision', 'Provisioning…');
     try {
       const favIds = state.selectedProfile === 'lead_v4'
         ? state.nodes.filter((n) => n.node_id !== (state.status.local_node && state.status.local_node.node_id)).map((n) => n.node_id)
@@ -1207,14 +1492,51 @@ function wireEvents() {
       }
       await refreshBackups();
       await refreshLiveData();
-    } catch (e) { toast(`Provision failed: ${e.message}`, 'err'); }
+    } catch (e) {
+      toast(`Provision failed: ${e.message}`, 'err');
+    } finally {
+      clearWizardBusy();
+      await refreshOpsStatus();
+    }
   });
   $('btn-step-audit').addEventListener('click', async () => {
+    setWizardBusy('btn-step-audit', 'Auditing…');
     try {
       const audit = await api('/api/audit', { method: 'POST', body: JSON.stringify({ profile_key: state.selectedProfile }) });
       renderAudit(audit);
       toast(`Audit complete: ${audit.passed}/${audit.total} PASS`, audit.failed ? 'warn' : 'ok');
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      clearWizardBusy();
+      await refreshOpsStatus();
+    }
+  });
+
+  // Flasher Debug Console toolbar
+  $('chk-ops-verbose').addEventListener('change', renderOpsConsole);
+  $('btn-ops-copy').addEventListener('click', async () => {
+    const txt = formatOpsLogPlain();
+    if (!txt) {
+      toast('No log lines to copy.', 'warn');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast('Copied debug log to clipboard.', 'ok');
+    } catch {
+      toast('Clipboard unavailable — use Download .log instead.', 'warn');
+    }
+  });
+  $('btn-ops-clear').addEventListener('click', async () => {
+    try {
+      await api('/api/ops/clear', { method: 'POST' });
+      state.opsLogs = [];
+      await refreshOpsStatus();
+      toast('Debug console cleared.', 'info');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
   });
 
   // Backups & Mode Switch
@@ -1293,6 +1615,7 @@ function wireEvents() {
   // Reset Modal
   $('btn-reset-cancel').addEventListener('click', () => $('modal-reset').classList.remove('open'));
   $('btn-reset-confirm').addEventListener('click', async () => {
+    setWizardBusy('btn-step-reset', 'Resetting…');
     try {
       const res = await api('/api/reset', {
         method: 'POST',
@@ -1304,7 +1627,12 @@ function wireEvents() {
       $('modal-reset').classList.remove('open');
       toast(res.message, res.ok ? 'ok' : 'err');
       await refreshLiveData();
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      clearWizardBusy();
+      await refreshOpsStatus();
+    }
   });
 
   // Chat & Field Tools

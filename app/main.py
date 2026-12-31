@@ -603,13 +603,45 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         meta = next((m for m in DOC_META if m[0] == clean), (clean, clean, ""))
         return {"slug": clean, "title": meta[1], "summary": meta[2], "markdown": p.read_text(encoding="utf-8")}
 
+    # ---------------- Live Flasher Progress & Debug Logs ----------------
+
+    @app.get("/api/ops/status")
+    def api_ops_status(limit: int = Query(250, ge=1, le=500)) -> Dict[str, Any]:
+        return {
+            "progress": radio.get_ops_state(),
+            "logs": radio.get_ops_log(limit=limit, include_verbose=True),
+        }
+
+    @app.post("/api/ops/clear")
+    def api_ops_clear() -> Dict[str, Any]:
+        radio.clear_ops_log()
+        return {"ok": True}
+
+    @app.get("/api/ops/log.txt")
+    def api_ops_log_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            radio.format_ops_log_text(),
+            media_type="text/plain",
+            headers={"Content-Disposition": 'attachment; filename="sahara_ops_debug.log"'},
+        )
+
     # ---------------- WebSocket Live Stream ----------------
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
         await ws_hub.register(ws)
         try:
-            await ws.send_text(json.dumps({"type": "hello", "status": radio.status()}, default=str))
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "status": radio.status(),
+                        "ops_progress": radio.get_ops_state(),
+                        "ops_logs": radio.get_ops_log(limit=150, include_verbose=True),
+                    },
+                    default=str,
+                )
+            )
             while True:
                 await ws.receive_text()
         except WebSocketDisconnect:
