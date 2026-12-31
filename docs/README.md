@@ -6,8 +6,9 @@ Welcome to the offline field documentation bundled directly inside **Sahara Mesh
 
 | Page | What It Covers |
 | :--- | :--- |
+| **[`JOINING_THE_CONVOY.md`](JOINING_THE_CONVOY.md)** | **Start here if joining the convoy:** flashing Meshtastic `2.8.4`, importing `sahara_secrets_bundle.json`, provisioning/verifying `14/14 PASS`, and pairing ATAK-CIV 2.8. |
 | **[`RADIO_ARCHITECTURE.md`](RADIO_ARCHITECTURE.md)** | Meshtastic 2.8 breaking changes, `EU_868` Slot `1` RF design, why **Private Ch 0 + Public Ch 1** beats the reverse, Mode A vs Mode B switching, EU 10% duty-cycle budget, and PKI/BLE security. |
-| **[`DEVICE_SETTINGS.md`](DEVICE_SETTINGS.md)** | Master 5-radio side-by-side matrix (`LEAD-V4`, `VEH2-T114`, `VEH3-T114`, `NAV-PKT`, `SCOUT-TAG`), deep rationale for every single hardware setting, desert heat/antenna warnings, and manual Android / CLI fallback commands. |
+| **[`DEVICE_SETTINGS.md`](DEVICE_SETTINGS.md)** | Master 5-radio side-by-side matrix (`SCV4`, `SCT1`, `SCT2`, `SCPK`, `SCTK`), deep rationale for every single hardware setting, desert heat/antenna warnings, and manual Android / CLI fallback commands. |
 | **[`ATAK_AND_OFFLINE_MAPS.md`](ATAK_AND_OFFLINE_MAPS.md)** | Native Meshtastic 2.8 **Local TAK Server** (`127.0.0.1:8089`, no legacy plugin), telemetry & RF signal logging, all 5 imported **Morocco 2027** expedition routes (including the MO4 F6 KM218 warning), and **Offline OpenTopoMap** pack extension. |
 
 ---
@@ -16,11 +17,11 @@ Welcome to the offline field documentation bundled directly inside **Sahara Mesh
 
 | Node | Long / Short | Hardware | Role | Rebroadcast (A / B) | GPS | TX Power | RX Boost |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Lead Base** | `LEAD-V4` / `LEAD` | Heltec V4 (ESP32-S3, PSRAM, PA) | `CLIENT_BASE` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `22 dBm` *(cap)* | `ON` |
-| **Vehicle 2** | `VEH2-T114` / `VEH2` | Heltec T114 (nRF52840) | `TAK` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `0` *(22 dBm max)* | `ON` |
-| **Vehicle 3** | `VEH3-T114` / `VEH3` | Heltec T114 (nRF52840) | `TAK` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `0` *(22 dBm max)* | `ON` |
-| **Navigator** | `NAV-PKT` / `PKT` | Heltec MeshPocket (nRF52840) | `CLIENT_MUTE` | N/A *(muted)* | **Phone GPS** (`NOT_PRESENT`) | `0` *(22 dBm max)* | `ON` |
-| **Scout Beacon** | `SCOUT-TAG` / `TAG` | RAK WisMesh Tag (nRF52840, IP66) | `TAK_TRACKER` | `NONE` / `NONE` | Onboard AT6558R | `0` *(22 dBm max)* | `OFF` |
+| **Lead Base** | `SC Excess Thermal Margin` / `SCV4` | Heltec V4 (ESP32-S3, PSRAM, PA) | `CLIENT_BASE` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `22 dBm` *(cap)* | `ON` |
+| **Vehicle 2** | `SC Minimal Current Draw` / `SCT1` | Heltec T114 (nRF52840) | `CLIENT` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `0` *(22 dBm max)* | `ON` |
+| **Vehicle 3** | `SC Last Over The Dune` / `SCT2` | Heltec T114 (nRF52840) | `CLIENT` | `ALL` / `LOCAL_ONLY` | Onboard L76K | `0` *(22 dBm max)* | `ON` |
+| **Navigator** | `SC No Fixed Coordinates` / `SCPK` | Heltec MeshPocket (nRF52840) | `CLIENT_MUTE` | N/A *(muted)* | **Phone GPS** (`NOT_PRESENT`) | `0` *(22 dBm max)* | `ON` |
+| **Scout Beacon** | `SC Quietly Confident` / `SCTK` | RAK WisMesh Tag (nRF52840, IP66) | `CLIENT_MUTE` | `NONE` / `NONE` | Onboard AT6558R | `0` *(22 dBm max)* | `OFF` |
 
 **Shared Fleet Radio Values:**
 - Region: **`EU_868`** (`869.40 – 869.65 MHz`, **Slot `1` = `869.525 MHz`**)
@@ -40,4 +41,4 @@ Welcome to the offline field documentation bundled directly inside **Sahara Mesh
 2. **Position & Telemetry default to OFF** — Upgrading or factory-resetting to 2.8 disables `device_telemetry_enabled` and public position broadcasts. Sahara Mesh Ops explicitly turns telemetry back ON and audits for it.
 3. **Node IDs come from the PKI Public Key** — Wiping private keys generates a brand-new Node ID (`!xxxxxxxx`). Never restore Radio A's raw YAML backup onto Radio B (Key-Guard prevents accidental identity cloning).
 4. **Legacy Meshtastic ATAK Plugin is dead on App 2.8** — App 2.8 removed the cross-process AIDL API. Use the built-in **Local TAK Server (`127.0.0.1:8089`)** with stock **ATAK-CIV** instead.
-5. **Long Names capped at 24 UTF-8 bytes** — Longer names are silently truncated. Keep callsigns crisp (`LEAD-V4`, `VEH2-T114`, `VEH3-T114`, `NAV-PKT`, `SCOUT-TAG`).
+5. **Long Names capped at 24 UTF-8 bytes** — Longer names are silently truncated. Keep callsigns crisp (`SCV4`, `SCT1`, `SCT2`, `SCPK`, `SCTK`).

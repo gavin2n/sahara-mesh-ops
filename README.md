@@ -2,12 +2,14 @@
 
 Offline-first Windows laptop console for provisioning, backing up, mode-switching, monitoring, and logging a **5-radio Meshtastic 2.8 + ATAK** Sahara convoy fleet:
 
-- **Heltec WiFi LoRa 32 V4** (`LEAD-V4`, `CLIENT_BASE`, Store & Forward server, GC1109 PA capped at 22 dBm for desert heat/ERP, L76K GPS, Wi-Fi `rangetest.csv`)
-- **2× Heltec Mesh Node T114** (`VEH2-T114`, `VEH3-T114`, `TAK` role paired to Android ATAK-CIV, L76K GPS)
-- **Heltec MeshPocket** (`NAV-PKT`, `CLIENT_MUTE`, **no GPS** — uses paired phone location, Qi2 heat advisory)
-- **RAK WisMesh Tag** (`SCOUT-TAG`, `TAK_TRACKER`, `rebroadcast_mode=NONE`, RX boost OFF for 2–3 day battery, mandatory non-default BLE PIN)
+- **Heltec WiFi LoRa 32 V4** (`SCV4` / `SC Excess Thermal Margin`, `CLIENT_BASE`, Store & Forward server, GC1109 PA capped at 22 dBm for desert heat/ERP, L76K GPS, Wi-Fi `rangetest.csv`)
+- **2× Heltec Mesh Node T114** (`SCT1` / `SCT2`, `CLIENT` role — full `NodeInfo` + GPS + ATAK-CIV 2.8 via Local TAK Server)
+- **Heltec MeshPocket** (`SCPK` / `SC No Fixed Coordinates`, `CLIENT_MUTE`, **no GPS** — uses paired phone location, Qi2 heat advisory)
+- **RAK WisMesh Tag** (`SCTK` / `SC Quietly Confident`, `CLIENT_MUTE`, `rebroadcast_mode=NONE`, RX boost OFF for 2–3 day battery, mandatory non-default BLE PIN)
 
 Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies** and automatic **SQLite WAL + daily JSONL** logging.
+
+> **Joining the convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the private **`sahara_secrets_bundle.json`** in **Backups & Mode → Import Secrets JSON…**, **(C)** provision & verify `14/14 PASS`, and **(D)** pair ATAK-CIV 2.8.
 
 ---
 
@@ -39,6 +41,7 @@ To build a standalone folder you can copy straight onto a USB stick or another W
 Every setting and trade-off is documented offline in **`docs/`** (readable on GitHub **and** inside the app's **Field Docs** tab):
 
 - [`docs/README.md`](docs/README.md) — 60-second fleet cheat sheet & top Meshtastic 2.8 gotchas
+- [`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md) — onboarding guide for new convoy members (firmware `2.8.4`, importing `sahara_secrets_bundle.json`, provisioning & ATAK setup)
 - [`docs/RADIO_ARCHITECTURE.md`](docs/RADIO_ARCHITECTURE.md) — `EU_868` slot `1`, Private Ch 0 vs Public Ch 1, Mode A/B, EU 10% duty-cycle budget & AEAD notes
 - [`docs/DEVICE_SETTINGS.md`](docs/DEVICE_SETTINGS.md) — 5-radio master table & hardware rationale (V4, T114×2, MeshPocket, RAK Tag) + manual CLI fallback
 - [`docs/ATAK_AND_OFFLINE_MAPS.md`](docs/ATAK_AND_OFFLINE_MAPS.md) — ATAK-CIV 2.8 Local TAK Server (`127.0.0.1:8089`), Morocco 2027 route index (incl. MO4 F6 `KM218` safety note), and offline map guide
