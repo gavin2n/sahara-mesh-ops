@@ -30,6 +30,7 @@ from .models import (
     MessageSendRequest,
     ModeSwitchRequest,
     NodeInfoRequest,
+    NodeProfile,
     ProvisionRequest,
     RangeTestControlRequest,
     ResetRequest,
@@ -474,6 +475,118 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 content=json.dumps(bundle, indent=2),
                 media_type="application/json",
                 headers={"Content-Disposition": 'attachment; filename="sahara_secrets_bundle.json"'},
+            )
+        return bundle
+
+    @app.get("/api/secrets/export-guest")
+    def api_secrets_export_guest(long_name: str = "", short_name: str = "", download: bool = False) -> Any:
+        src = blueprint_holder["bp"]
+        guest_profiles = {
+            "guest_gps": NodeProfile(
+                key="guest_gps",
+                label="Convoy Guest (with GPS — T-Beam / T-Echo / T114)",
+                hw_summary="GPS-equipped radio (LilyGO T-Beam, T-Echo, T-Deck Plus, Heltec T114)",
+                vehicle_role="Guest Vehicle / Convoy Member • CLIENT + ATAK",
+                long_name=(long_name.strip()[:24] or "SC Guest Vehicle"),
+                short_name=(short_name.strip()[:4] or "SCG1"),
+                role="CLIENT",
+                rebroadcast_mode="ALL",
+                secure_rebroadcast_mode="LOCAL_ONLY",
+                tx_power=0,
+                rx_boosted_gain=True,
+                has_gps=True,
+                gps_mode="ENABLED",
+                gps_update_interval=30,
+                smart_min_dist=100,
+                smart_min_interval=30,
+                position_broadcast_secs=900,
+                device_telemetry_interval=1800,
+                neighbor_info_lora=True,
+                neighbor_info_interval=14400,
+                store_forward_server=False,
+                tak_role="TeamMember",
+                tak_team="Blue",
+                screen_on_secs=60,
+                wifi_enabled_default=False,
+                range_test_supported=False,
+                advisories=[
+                    "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+                    "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
+                    "After provisioning, send your !xxxxxxxx Node ID to the convoy lead so you can be added as a Favorite on the lead relay node.",
+                ],
+            ),
+            "guest_nogps": NodeProfile(
+                key="guest_nogps",
+                label="Convoy Guest (no GPS — LoRa32 / MeshPocket)",
+                hw_summary="No onboard GPS (LilyGO TTGO LoRa32 / T3-S3, base T-Deck, Heltec MeshPocket)",
+                vehicle_role="Guest Pocket / Phone-GPS Node • CLIENT_MUTE",
+                long_name=(long_name.strip()[:24] or "SC Guest Pocket"),
+                short_name=(short_name.strip()[:4] or "SCG2"),
+                role="CLIENT_MUTE",
+                rebroadcast_mode="ALL",
+                secure_rebroadcast_mode="LOCAL_ONLY",
+                tx_power=0,
+                rx_boosted_gain=True,
+                has_gps=False,
+                gps_mode="NOT_PRESENT",
+                gps_update_interval=0,
+                smart_min_dist=100,
+                smart_min_interval=30,
+                position_broadcast_secs=900,
+                device_telemetry_interval=1800,
+                neighbor_info_lora=False,
+                neighbor_info_interval=14400,
+                store_forward_server=False,
+                tak_role="TeamMember",
+                tak_team="Cyan",
+                screen_on_secs=60,
+                wifi_enabled_default=False,
+                range_test_supported=False,
+                advisories=[
+                    "Enable 'Provide phone location to mesh' in the Meshtastic app (Precise + Allow all the time).",
+                    "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+                    "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
+                ],
+            ),
+        }
+        guest_bp = FleetBlueprint(
+            region=src.region,
+            mode=src.mode,
+            convoy_channel_name=src.convoy_channel_name,
+            convoy_psk=src.convoy_psk,
+            public_channel_name=src.public_channel_name,
+            public_psk=src.public_psk,
+            channel_num=src.channel_num,
+            hop_limit=src.hop_limit,
+            public_preset=src.public_preset,
+            secure_preset=src.secure_preset,
+            use_aead=src.use_aead,
+            fixed_ble_pin=src.fixed_ble_pin,
+            admin_public_key=src.admin_public_key,
+            ignore_mqtt=src.ignore_mqtt,
+            config_ok_to_mqtt=src.config_ok_to_mqtt,
+            override_duty_cycle=src.override_duty_cycle,
+            v4_wifi_enabled=False,
+            v4_wifi_ssid="",
+            v4_wifi_psk="",
+            profiles=guest_profiles,
+        )
+        bundle = {
+            "schema_version": 1,
+            "bundle_type": "guest_invite",
+            "exported_at": utc_now_iso(),
+            "note": (
+                "CONVOY GUEST INVITE (shared Ch 0 PSK + Fixed BLE PIN only; contains NO other vehicles' "
+                "private keys or callsigns). Never commit to Git."
+            ),
+            "blueprint": guest_bp.model_dump(),
+            "backups": {},
+        }
+        if download:
+            return Response(
+                content=json.dumps(bundle, indent=2),
+                media_type="application/json",
+                headers={"Content-Disposition": 'attachment; filename="sahara_guest_invite.json"'},
             )
         return bundle
 

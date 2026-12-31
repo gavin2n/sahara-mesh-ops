@@ -1130,8 +1130,15 @@ function renderProfilePicker() {
   const bp = state.blueprint;
   if (!bp || !bp.profiles) return;
   const order = ['lead_v4', 'veh2_t114', 'veh3_t114', 'nav_pocket', 'scout_tag'];
+  const keys = [
+    ...order.filter((k) => bp.profiles[k]),
+    ...Object.keys(bp.profiles).filter((k) => !order.includes(k)),
+  ];
+  if (keys.length && !bp.profiles[state.selectedProfile]) {
+    state.selectedProfile = keys[0];
+  }
   const wrap = $('profile-picker');
-  wrap.innerHTML = order.filter((k) => bp.profiles[k]).map((k) => {
+  wrap.innerHTML = keys.map((k) => {
     const p = bp.profiles[k];
     const sel = k === state.selectedProfile ? 'selected' : '';
     const boundBadge = p.bound_node_id

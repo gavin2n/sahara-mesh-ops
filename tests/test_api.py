@@ -382,3 +382,76 @@ def test_secrets_bundle_export_and_import(tmp_path: Path):
         assert raw_imp.status_code == 200
         assert raw_imp.json()["backups_imported"] == 0
         assert raw_imp.json()["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
+
+
+def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
+    from app.backups import save_backup
+
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+
+    app1 = create_app(start_demo=True, data_dir=src_dir)
+    with TestClient(app1) as c1:
+        # Seed personal node binding, Wi-Fi creds, and a private-key YAML backup
+        bp1 = c1.get("/api/blueprint").json()["blueprint"]
+        bp1["v4_wifi_enabled"] = True
+        bp1["v4_wifi_ssid"] = "OwnerHotspot"
+        bp1["v4_wifi_psk"] = "OwnerWifiSecret!"
+        bp1["profiles"]["veh2_t114"]["bound_node_id"] = "!11223344"
+        bp1["profiles"]["veh2_t114"]["bound_public_key_sha256"] = "deadbeef12345678"
+        saved = c1.put("/api/blueprint", json=bp1)
+        assert saved.status_code == 200
+
+        save_backup(
+            {"owner": "SC Lead", "security": {"private_key": "OWNER_PRIV==", "public_key": "OWNER_PUB=="}},
+            {"node_id": "!11223344", "short_name": "SCT1", "public_key": "OWNER_PUB=="},
+            label="golden",
+            backups_dir=src_dir / "backups",
+        )
+
+        exp = c1.get("/api/secrets/export-guest")
+        assert exp.status_code == 200
+        guest = exp.json()
+        assert guest["schema_version"] == 1
+        assert guest["bundle_type"] == "guest_invite"
+        assert guest["backups"] == {}
+
+        gbp = guest["blueprint"]
+        assert gbp["convoy_psk"] == bp1["convoy_psk"]
+        assert gbp["fixed_ble_pin"] == bp1["fixed_ble_pin"]
+        assert gbp["v4_wifi_enabled"] is False
+        assert gbp["v4_wifi_ssid"] == ""
+        assert gbp["v4_wifi_psk"] == ""
+
+        # Strictly guest_gps + guest_nogps, with zero owner node names, IDs, or secrets
+        assert set(gbp["profiles"].keys()) == {"guest_gps", "guest_nogps"}
+        serialized = exp.text
+        for forbidden in ("lead_v4", "veh2_t114", "veh3_t114", "nav_pocket", "scout_tag", "SCV4", "SCT1", "SCT2", "SCPK", "SCTK", "!11223344", "OwnerHotspot", "OwnerWifiSecret!", "OWNER_PRIV=="):
+            assert forbidden not in serialized
+
+        dl = c1.get("/api/secrets/export-guest?download=true")
+        assert dl.status_code == 200
+        assert "sahara_guest_invite.json" in dl.headers.get("content-disposition", "")
+
+        # Optional custom callsign prefill
+        custom = c1.get("/api/secrets/export-guest?long_name=SC+Desert+Fox&short_name=SCFX")
+        assert custom.status_code == 200
+        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["long_name"] == "SC Desert Fox"
+        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["short_name"] == "SCFX"
+
+    # Import into a fresh app and confirm both guest profiles provision & pass audit
+    app2 = create_app(start_demo=True, data_dir=dst_dir)
+    with TestClient(app2) as c2:
+        imp = c2.post("/api/secrets/import", json=guest)
+        assert imp.status_code == 200
+        body = imp.json()
+        assert body["ok"] is True
+        assert body["backups_imported"] == 0
+        assert set(body["blueprint"]["profiles"].keys()) == {"guest_gps", "guest_nogps"}
+        assert body["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
+        assert body["blueprint"]["fixed_ble_pin"] == bp1["fixed_ble_pin"]
+
+        for gkey in ("guest_gps", "guest_nogps"):
+            prov = c2.post("/api/provision", json={"profile_key": gkey, "auto_backup": False})
+            assert prov.status_code == 200
+            assert prov.json()["audit"]["failed"] == 0

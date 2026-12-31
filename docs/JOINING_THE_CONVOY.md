@@ -1,6 +1,8 @@
 # Joining the Convoy — Onboarding Guide
 
-Follow this guide if you were sent this repository (**public**) plus the convoy's private **`sahara_secrets_bundle.json`** file (shared separately via 1Password or encrypted transfer — **never commit it to Git**).
+Follow this guide if you were sent this repository (**public**) plus the convoy's sanitized **`sahara_guest_invite.json`** file (shared separately via 1Password or encrypted transfer — **never commit it to Git**).
+
+> **`sahara_guest_invite.json` is safe for guests:** It includes **only** the shared convoy RF settings, encrypted `Ch 0` PSK, custom Fixed BLE PIN, and two isolated guest profiles (`guest_gps` / `guest_nogps`). It strips out all existing vehicles' callsigns, bound Node IDs, Wi-Fi credentials, and YAML private-key backups so you can't accidentally overwrite someone else's name or identity.
 
 By the end, your radio will be running the exact matching **Meshtastic `2.8.4` firmware**, **private encrypted `Ch 0` (`Convoy`)**, **safe public `Ch 1` (`LongFast`, `precision=0`)**, and ready for **ATAK-CIV 2.8**.
 
@@ -15,7 +17,7 @@ By the end, your radio will be running the exact matching **Meshtastic `2.8.4` f
 - **Windows drivers** (usually only needed for ESP32-S3 / Heltec V4 if Windows doesn't auto-detect):
   - **Silicon Labs CP210x** or **WCH CH340 / CH9102**
   - nRF52840 boards (*Heltec T114, Heltec MeshPocket, RAK WisMesh Tag*) use native Windows USB CDC — no driver needed.
-- **Private file ready**: `sahara_secrets_bundle.json` (contains the fleet AES-256 `convoy_psk`, `fixed_ble_pin`, optional V4 Wi-Fi creds, and existing radio backups).
+- **Private file ready**: `sahara_guest_invite.json` (contains the shared AES-256 `convoy_psk`, `fixed_ble_pin`, optional admin public key, and isolated guest profiles — no other vehicles' names, Wi-Fi passwords, or private keys).
 
 ---
 
@@ -47,7 +49,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 
 ---
 
-## Part B — Launch Sahara Mesh Ops & Import `sahara_secrets_bundle.json`
+## Part B — Launch Sahara Mesh Ops & Import `sahara_guest_invite.json`
 
 ### 1. Start the Console (Pick One)
 
@@ -58,11 +60,11 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
   2. Clone or download this repository.
   3. Double-click **`setup.bat`** once, then double-click **`start.bat`**.
 
-### 2. Import the Private Secrets Bundle
+### 2. Import the Guest Invite JSON
 
 1. Open the **Backups & Mode** tab at `http://127.0.0.1:8765`.
 2. Click **Import Secrets JSON…**.
-3. Either select **`sahara_secrets_bundle.json`** with the file picker **or** paste its JSON directly from 1Password *(raw `fleet_blueprint.json` is also accepted)*.
+3. Either select **`sahara_guest_invite.json`** with the file picker **or** paste its JSON directly *(full owner `sahara_secrets_bundle.json` / raw `fleet_blueprint.json` are also accepted)*.
 4. Click **Import Settings & Backups**.
 5. Switch to **Fleet Setup** and verify the shared fields populated cleanly:
    - **Region:** `EU_868`
@@ -71,9 +73,8 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
    - **Ch 1 Public Name:** `LongFast`
    - **Fleet Fixed BLE PIN:** custom 6-digit PIN *(not `123456`)*
 
-> [!CAUTION]
-> **NEVER restore another radio's YAML backup with "Full Identity Recovery"!**
-> Importing `sahara_secrets_bundle.json` puts the fleet's backups in your vault for safe keeping, **not** for cloning onto your device. Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`), otherwise two radios collide on the mesh and break DMs/ACKs.
+> [!NOTE]
+> The convoy owner can generate a fresh guest invite anytime from **Backups & Mode → Export Guest Invite JSON**. Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`) — never clone another radio's YAML backup with "Full Identity Recovery".
 
 ---
 
@@ -81,13 +82,11 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 
 1. **Connect over USB:** In the top bar, choose **`USB Serial` → `Scan` → select your radio's COM port → `Connect`**.
    - Check the **Ops / Status strip** confirms your expected hardware model and firmware **`2.8.4.x`**.
-2. **Pick the matching hardware profile** in **Fleet Setup**:
-   - **`veh2_t114` / `veh3_t114`** — Heltec T114 with GPS (`CLIENT`, `rebroadcast=ALL`)
-   - **`nav_pocket`** — Heltec MeshPocket, **no GPS** (`CLIENT_MUTE`, uses paired phone GPS)
-   - **`scout_tag`** — RAK WisMesh Tag standalone beacon (`CLIENT_MUTE`, `rebroadcast=NONE`, RX boost OFF)
-   - **`lead_v4`** — Heltec V4 base relay (`CLIENT_BASE`, Store & Forward server, `tx_power=22`)
-3. **Adding an extra radio (6th+ convoy member)?**
-   - Change **Long Name** (≤ 24 UTF-8 bytes, e.g. `SC <Ship Name>`) and **Short Name** (≤ 4 chars, e.g. `SCT3`) before clicking Provision so you don't overwrite an existing vehicle's callsign.
+2. **Pick the matching guest profile** in **Fleet Setup** (you'll see only these two isolated profiles):
+   - **`guest_gps`** — Radios **with onboard GPS**: LilyGO **T-Beam**, **T-Echo**, **T-Deck Plus**, or Heltec **T114** (`CLIENT`, `rebroadcast=ALL`)
+   - **`guest_nogps`** — Radios **without onboard GPS**: LilyGO **TTGO LoRa32 / T3-S3**, base **T-Deck**, or Heltec **MeshPocket** (`CLIENT_MUTE`, uses paired phone GPS)
+3. **Set your own unique callsign** before clicking Provision:
+   - Change **Long Name** (≤ 24 UTF-8 bytes, e.g. `SC Desert Fox`) and **Short Name** (≤ 4 chars, e.g. `SCG1` / `SCFX`) so everyone can tell your vehicle apart on Meshtastic and ATAK.
 4. **Provision:** Click **`3. Provision Profile`**.
    - Takes ~30–40 seconds: snapshots a pre-provision backup, writes all configs/modules/channels, waits for the radio to reboot, **re-opens USB to read real flash**, automatically retries anything the radio dropped, and runs the **2.8 Audit**.
 5. **Confirm `14/14 PASS`** (or full green PASS for your profile) in the **Meshtastic 2.8 Configuration Audit** table:
@@ -98,7 +97,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
    - `2.8 Device Telemetry Opt-In = True`
    - `Bluetooth Security PIN = FIXED_PIN` (matching the fleet PIN)
 6. **Back up your new radio & share your Node ID:**
-   - In **Backups & Mode**, click **Backup Connected** (label it e.g. `golden_<SHORT>`) and save your exported YAML (or re-exported `sahara_secrets_bundle.json`) into 1Password / encrypted USB.
+   - In **Backups & Mode**, click **Backup Connected** (label it e.g. `golden_<SHORT>`) and save your exported YAML (or your own `sahara_secrets_bundle.json`) into 1Password / encrypted USB.
    - Send your **`!xxxxxxxx` Node ID** to the convoy lead so they can mark you as a **Favorite** on **`SCV4`** (gives you priority relaying through the lead roof antenna) and confirm `SCV4`'s Admin Public Key is written to your radio if you want OTA Fleet Mode Switching.
 
 ---

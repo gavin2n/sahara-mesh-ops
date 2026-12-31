@@ -426,7 +426,8 @@
         <div class="section-header">
           <h2>Backup Vault (Key-Guard) &amp; Fleet Mode Switch</h2>
           <div class="inline-row" style="flex-wrap:wrap;">
-            <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export Secrets JSON</a>
+            <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export 1Password JSON</a>
+            <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Guest Invite JSON</a>
             <button id="btn-copy-secrets" class="btn btn-sm">Copy for 1Password</button>
             <button id="btn-import-secrets" class="btn btn-sm">Import Secrets JSON…</button>
             <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
@@ -625,7 +626,7 @@
     <div class="modal">
       <h3 id="secrets-modal-title">Import 1Password / Secrets JSON</h3>
       <p class="small text-muted">
-        Choose a saved <code>sahara_secrets_bundle.json</code> (blueprint + YAML backups) or paste JSON from 1Password directly below. Raw <code>fleet_blueprint.json</code> is also supported.
+        Choose a saved <code>sahara_guest_invite.json</code> (shared convoy keys + guest profiles only), <code>sahara_secrets_bundle.json</code> (full blueprint + YAML backups), or paste JSON from 1Password directly below. Raw <code>fleet_blueprint.json</code> is also supported.
       </p>
       <div class="form-row">
         <label for="secrets-file-input">Load JSON File</label>
@@ -633,7 +634,7 @@
       </div>
       <div class="form-row">
         <label for="secrets-json-input">Or Paste JSON</label>
-        <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste sahara_secrets_bundle.json or fleet_blueprint.json from 1Password…"></textarea>
+        <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste sahara_guest_invite.json, sahara_secrets_bundle.json, or fleet_blueprint.json…"></textarea>
       </div>
       <div class="inline-row" style="justify-content:flex-end;">
         <button id="btn-secrets-cancel" class="btn btn-sm">Cancel</button>

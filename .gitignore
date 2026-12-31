@@ -26,6 +26,7 @@ data/*.db-wal
 data/*.db-shm
 data/fleet_blueprint.json
 *secrets_bundle*.json
+*guest_invite*.json
 
 # OS / Editor
 .DS_Store
