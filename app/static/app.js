@@ -201,7 +201,15 @@ async function handleConnectToggle() {
   try {
     state.status = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
     renderStatus();
-    toast(`Connected via ${transport.toUpperCase()}`, 'ok');
+    if (transport === 'tcp') {
+      const chk = $('prov-v4-wifi-enabled');
+      if (chk) chk.checked = true;
+      syncV4WifiUi();
+      toast("Connected over Wi-Fi/TCP — 'Enable / Keep V4 Wi-Fi ON' enabled in Fleet Setup.", 'ok');
+    } else {
+      syncV4WifiUi();
+      toast(`Connected via ${transport.toUpperCase()}`, 'ok');
+    }
     await refreshAllData();
   } catch (err) {
     toast(`Connect failed: ${err.message}`, 'err');
@@ -738,6 +746,24 @@ async function openDoc(slug) {
   }
 }
 
+function syncV4WifiUi() {
+  const panel = $('v4-wifi-panel');
+  const creds = $('v4-wifi-creds');
+  const chk = $('prov-v4-wifi-enabled');
+  const hint = $('v4-wifi-hint');
+  if (!panel || !creds || !chk) return;
+  const isV4 = state.selectedProfile === 'lead_v4';
+  panel.style.display = isV4 ? '' : 'none';
+  creds.style.display = chk.checked ? '' : 'none';
+  if (hint) {
+    const isTcp = Boolean(state.status && state.status.connected && state.status.transport === 'tcp');
+    hint.style.color = isTcp ? 'var(--warn)' : '';
+    hint.textContent = isTcp
+      ? 'Connected via Wi-Fi/TCP — keep this enabled while provisioning so the V4 stays reachable. Leave SSID/password blank to keep saved credentials.'
+      : '2.4 GHz only (e.g. Windows Mobile Hotspot). Wi-Fi disables BLE on ESP32-S3; leave SSID/password blank to keep credentials already saved on the V4.';
+  }
+}
+
 /* ---------- Tab 3: Fleet Setup & Provisioning ---------- */
 function renderBlueprintForm() {
   const bp = state.blueprint;
@@ -752,6 +778,11 @@ function renderBlueprintForm() {
   $('bp-pin').value = bp.fixed_ble_pin;
   $('bp-admin-key').value = bp.admin_public_key || '';
   $('bp-aead').checked = Boolean(bp.use_aead);
+  const isTcp = Boolean(state.status && state.status.connected && state.status.transport === 'tcp');
+  if ($('prov-v4-wifi-enabled')) $('prov-v4-wifi-enabled').checked = Boolean(bp.v4_wifi_enabled) || isTcp;
+  if ($('prov-v4-wifi-ssid')) $('prov-v4-wifi-ssid').value = bp.v4_wifi_ssid || '';
+  if ($('prov-v4-wifi-psk')) $('prov-v4-wifi-psk').value = bp.v4_wifi_psk || '';
+  syncV4WifiUi();
 }
 
 function renderChannelQR() {
@@ -807,6 +838,13 @@ function renderProfileDetail() {
   $('prov-short').value = p.short_name;
   $('prov-v4-pins').parentElement.style.display = p.key === 'lead_v4' ? 'flex' : 'none';
   $('profile-advisories').innerHTML = (p.advisories || []).map((a) => `<li>${esc(a)}</li>`).join('');
+  if (p.key === 'lead_v4') {
+    const isTcp = Boolean(state.status && state.status.connected && state.status.transport === 'tcp');
+    $('prov-v4-wifi-enabled').checked = Boolean(bp.v4_wifi_enabled) || isTcp;
+    $('prov-v4-wifi-ssid').value = bp.v4_wifi_ssid || '';
+    $('prov-v4-wifi-psk').value = bp.v4_wifi_psk || '';
+  }
+  syncV4WifiUi();
 }
 
 function renderAudit(audit) {
@@ -838,6 +876,9 @@ async function saveBlueprintFromForm() {
   bp.fixed_ble_pin = Number($('bp-pin').value);
   bp.admin_public_key = $('bp-admin-key').value.trim();
   bp.use_aead = $('bp-aead').checked;
+  if ($('prov-v4-wifi-enabled')) bp.v4_wifi_enabled = $('prov-v4-wifi-enabled').checked;
+  if ($('prov-v4-wifi-ssid')) bp.v4_wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
+  if ($('prov-v4-wifi-psk')) bp.v4_wifi_psk = $('prov-v4-wifi-psk').value;
   try {
     const res = await api('/api/blueprint', { method: 'PUT', body: JSON.stringify(bp) });
     state.blueprint = res.blueprint;
@@ -1111,6 +1152,15 @@ function wireEvents() {
     navigator.clipboard.writeText($('channel-url-text').value).then(() => toast('Channel URL copied.', 'ok')).catch(() => {});
   });
 
+  // V4 Wi-Fi / TCP panel controls
+  $('prov-v4-wifi-enabled').addEventListener('change', syncV4WifiUi);
+  $('btn-toggle-wifi-psk').addEventListener('click', () => {
+    const inp = $('prov-v4-wifi-psk');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    $('btn-toggle-wifi-psk').textContent = show ? 'Hide' : 'Show';
+  });
+
   // Guided Provisioning Buttons
   $('btn-step-backup').addEventListener('click', async () => {
     try {
@@ -1129,20 +1179,32 @@ function wireEvents() {
       const favIds = state.selectedProfile === 'lead_v4'
         ? state.nodes.filter((n) => n.node_id !== (state.status.local_node && state.status.local_node.node_id)).map((n) => n.node_id)
         : [];
+      const payload = {
+        profile_key: state.selectedProfile,
+        override_long_name: $('prov-long').value.trim(),
+        override_short_name: $('prov-short').value.trim(),
+        auto_backup: $('prov-auto-backup').checked,
+        set_admin_key: $('prov-admin-key').checked,
+        apply_v4_gps_pins: $('prov-v4-pins').checked,
+        favorite_node_ids: favIds,
+      };
+      if (state.selectedProfile === 'lead_v4') {
+        payload.v4_wifi_enabled = $('prov-v4-wifi-enabled').checked;
+        payload.v4_wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
+        payload.v4_wifi_psk = $('prov-v4-wifi-psk').value;
+      }
       const res = await api('/api/provision', {
         method: 'POST',
-        body: JSON.stringify({
-          profile_key: state.selectedProfile,
-          override_long_name: $('prov-long').value.trim(),
-          override_short_name: $('prov-short').value.trim(),
-          auto_backup: $('prov-auto-backup').checked,
-          set_admin_key: $('prov-admin-key').checked,
-          apply_v4_gps_pins: $('prov-v4-pins').checked,
-          favorite_node_ids: favIds,
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res.blueprint) {
+        state.blueprint = res.blueprint;
+      }
       renderAudit(res.audit);
       toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      if (res.notes && res.notes.length) {
+        toast(res.notes[0], 'info');
+      }
       await refreshBackups();
       await refreshLiveData();
     } catch (e) { toast(`Provision failed: ${e.message}`, 'err'); }

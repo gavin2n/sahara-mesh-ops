@@ -268,6 +268,9 @@ def build_desired_config(
     override_long_name: Optional[str] = None,
     override_short_name: Optional[str] = None,
     apply_v4_gps_pins: bool = False,
+    v4_wifi_enabled: Optional[bool] = None,
+    v4_wifi_ssid: Optional[str] = None,
+    v4_wifi_psk: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build structured Meshtastic 2.8 configuration dict for a given hardware profile & mode."""
     if profile_key not in blueprint.profiles:
@@ -350,6 +353,18 @@ def build_desired_config(
         pos_cfg["tx_gpio"] = p.gps_pins.tx_gpio
         pos_cfg["gps_en_gpio"] = p.gps_pins.gps_en_gpio
 
+    if profile_key == "lead_v4":
+        wifi_en = blueprint.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
+        wifi_ssid = (blueprint.v4_wifi_ssid if v4_wifi_ssid is None else v4_wifi_ssid).strip()
+        wifi_psk = blueprint.v4_wifi_psk if v4_wifi_psk is None else v4_wifi_psk
+        net_cfg: Dict[str, Any] = {"wifi_enabled": wifi_en}
+        if wifi_ssid:
+            net_cfg["wifi_ssid"] = wifi_ssid
+        if wifi_psk:
+            net_cfg["wifi_psk"] = wifi_psk
+    else:
+        net_cfg = {"wifi_enabled": p.wifi_enabled_default}
+
     cfg: Dict[str, Any] = {
         "profile_key": profile_key,
         "mode": active_mode,
@@ -381,9 +396,7 @@ def build_desired_config(
             "mode": "FIXED_PIN",
             "fixed_pin": int(blueprint.fixed_ble_pin),
         },
-        "network": {
-            "wifi_enabled": p.wifi_enabled_default,
-        },
+        "network": net_cfg,
         "security": {
             "admin_channel_enabled": False,
             "admin_keys": [blueprint.admin_public_key] if blueprint.admin_public_key else [],
@@ -720,6 +733,41 @@ def audit_node_config(
                 f"{txp} dBm",
                 tx_status,
                 "Limits GC1109 PA heat inside hot 4x4 cab & keeps roof-antenna ERP ≤27 dBm.",
+            )
+        )
+        net = actual.get("network") or {}
+        act_wifi = bool(net.get("wifi_enabled", False))
+        act_ssid = str(net.get("wifi_ssid") or "")
+        exp_wifi = bool(blueprint.v4_wifi_enabled)
+        exp_ssid = (blueprint.v4_wifi_ssid or "").strip()
+        if exp_wifi:
+            if not act_wifi:
+                wifi_status = "fail"
+                wifi_note = "Blueprint expects V4 Wi-Fi ON for TCP access / rangetest.csv pull."
+            elif exp_ssid and act_ssid and act_ssid != exp_ssid:
+                wifi_status = "warn"
+                wifi_note = f"Wi-Fi is ON, but saved SSID '{act_ssid}' differs from blueprint '{exp_ssid}'."
+            else:
+                wifi_status = "pass"
+                wifi_note = "Wi-Fi is ON (note: disables BLE on ESP32-S3)."
+            exp_label = f"ON ({exp_ssid})" if exp_ssid else "ON"
+        else:
+            if not act_wifi:
+                wifi_status = "pass"
+                wifi_note = "Wi-Fi OFF saves cab heat & keeps BLE active while driving."
+            else:
+                wifi_status = "warn"
+                wifi_note = "Wi-Fi is ON (disables BLE on ESP32-S3). Tick 'Enable / Keep V4 Wi-Fi ON' in Fleet Setup to opt in."
+            exp_label = "OFF"
+        act_label = f"ON ({act_ssid})" if (act_wifi and act_ssid) else ("ON" if act_wifi else "OFF")
+        checks.append(
+            _chk(
+                "v4_wifi",
+                "V4 Wi-Fi / TCP Access",
+                exp_label,
+                act_label,
+                wifi_status,
+                wifi_note,
             )
         )
 

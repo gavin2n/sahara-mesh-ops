@@ -63,3 +63,65 @@ def test_api_end_to_end_demo(tmp_path: Path):
         idx = client.get("/")
         assert idx.status_code == 200
         assert "Sahara Mesh Ops" in idx.text
+
+
+def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
+    import pytest
+
+    from app.database import MeshDatabase
+    from app.mesh_service import RadioManager
+    from app.profiles import create_default_blueprint
+
+    # 1. API round-trip: save SSID/PSK, then re-provision with blank creds and confirm preservation
+    app = create_app(start_demo=True, data_dir=tmp_path)
+    with TestClient(app) as client:
+        p1 = client.post(
+            "/api/provision",
+            json={
+                "profile_key": "lead_v4",
+                "auto_backup": False,
+                "v4_wifi_enabled": True,
+                "v4_wifi_ssid": "SaharaCamp",
+                "v4_wifi_psk": "pass1234",
+            },
+        )
+        assert p1.status_code == 200
+        body1 = p1.json()
+        assert body1["audit"]["failed"] == 0
+        wifi_chk1 = next(c for c in body1["audit"]["checks"] if c["key"] == "v4_wifi")
+        assert wifi_chk1["status"] == "pass"
+        assert body1["blueprint"]["v4_wifi_enabled"] is True
+        assert body1["blueprint"]["v4_wifi_ssid"] == "SaharaCamp"
+
+        # Re-provision with blank SSID/PSK -> MUST preserve saved credentials on radio & blueprint
+        p2 = client.post(
+            "/api/provision",
+            json={
+                "profile_key": "lead_v4",
+                "auto_backup": False,
+                "v4_wifi_enabled": True,
+                "v4_wifi_ssid": "",
+                "v4_wifi_psk": "",
+            },
+        )
+        assert p2.status_code == 200
+        body2 = p2.json()
+        assert body2["audit"]["failed"] == 0
+        assert body2["blueprint"]["v4_wifi_ssid"] == "SaharaCamp"
+
+        live_cfg = client.get("/api/config/live").json()["config"]
+        assert live_cfg["network"]["wifi_enabled"] is True
+        assert live_cfg["network"]["wifi_ssid"] == "SaharaCamp"
+        assert live_cfg["network"]["wifi_psk"] == "pass1234"
+
+    # 2. TCP lockout guard unit check
+    db = MeshDatabase(db_path=tmp_path / "guard.db", logs_dir=tmp_path / "logs")
+    try:
+        bp = create_default_blueprint()
+        rm = RadioManager(db=db, blueprint_getter=lambda: bp)
+        rm.transport = "tcp"
+        with pytest.raises(ValueError, match="refusing to disable V4 Wi-Fi"):
+            rm.provision("lead_v4", auto_backup=False, v4_wifi_enabled=False)
+    finally:
+        db.close()
+

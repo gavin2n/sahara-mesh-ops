@@ -307,6 +307,29 @@
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-v4-pins" /> Apply Heltec V4 L76K pins (39/38/34)</label>
               </div>
 
+              <div id="v4-wifi-panel" class="mb-2" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);">
+                <label class="check-row" style="margin:0 0 6px 0;">
+                  <input type="checkbox" id="prov-v4-wifi-enabled" />
+                  <strong>Enable / Keep V4 Wi-Fi ON (2.4 GHz — required for Wi-Fi/TCP)</strong>
+                </label>
+                <div id="v4-wifi-creds" class="form-grid" style="display:none;margin-top:6px;">
+                  <div class="form-row" style="margin-bottom:0;">
+                    <label for="prov-v4-wifi-ssid">2.4 GHz Wi-Fi SSID (optional)</label>
+                    <input id="prov-v4-wifi-ssid" type="text" maxlength="32" placeholder="Leave blank to keep saved SSID" />
+                  </div>
+                  <div class="form-row" style="margin-bottom:0;">
+                    <label for="prov-v4-wifi-psk">Wi-Fi Password (optional)</label>
+                    <div class="inline-row">
+                      <input id="prov-v4-wifi-psk" type="password" maxlength="64" placeholder="Leave blank to keep saved password" />
+                      <button id="btn-toggle-wifi-psk" type="button" class="btn btn-sm">Show</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="v4-wifi-hint" class="small text-muted" style="margin-top:6px;">
+                  2.4 GHz only (e.g. Windows Mobile Hotspot). Wi-Fi disables BLE on ESP32-S3; leave SSID/password blank to keep credentials already saved on the V4.
+                </div>
+              </div>
+
               <div class="step-bar">
                 <button id="btn-step-backup" class="btn">1. Backup Current</button>
                 <button id="btn-step-reset" class="btn btn-danger">2. Reset Radio…</button>

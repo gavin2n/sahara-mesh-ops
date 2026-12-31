@@ -45,8 +45,8 @@ Every value in this table matches [`app/profiles.py`](../app/profiles.py) and is
   The V4 has an external **GC1109 PA** capable of ~28 dBm. Paired with a roof-mounted 3–5 dBi whip antenna, full 28 dBm can push **ERP above the 27 dBm (500 mW) legal ceiling** *and* generates significant heat inside a 50°C+ Sahara 4x4 cab. Capping at `22 dBm` stays cleanly legal with a 3–5 dBi omni while keeping PA thermals reliable on continuous 12V USB.
 - **Why Store & Forward Server?**
   Unlike nRF52840 boards and standard ESP32 V3s, the Heltec V4 has **2 MB PSRAM**. Configuring `store_forward.enabled=true`, `is_server=true`, `records=200`, `history_return_max=25`, `history_return_window=240`, and `heartbeat=false` lets any vehicle that drops behind a dune ridge automatically catch up missed convoy texts without wasting airtime on heartbeat pings.
-- **Why Wi-Fi OFF while driving?**
-  Cuts heat, RF floor noise, and current draw. Turn Wi-Fi ON only at camp to pull `http://meshtastic.local/rangetest.csv` into Sahara Mesh Ops (or connect over TCP port `4403`).
+- **Why Wi-Fi OFF while driving (and optional Wi-Fi/TCP provisioning)?**
+  Keeping Wi-Fi OFF while driving cuts heat, RF floor noise, and current draw (and keeps BLE available on ESP32-S3, since Wi-Fi disables BLE). At camp — or if you connect over **Wi-Fi / TCP (`4403`)** using a 2.4 GHz router or Windows Mobile Hotspot — tick **Enable / Keep V4 Wi-Fi ON** in **Fleet Setup** (optionally enter SSID/password; leaving either blank preserves credentials already saved on the V4). Provisioning refuses to turn Wi-Fi OFF while connected over TCP so you cannot accidentally lock yourself out.
 - **GPS pin fallback:** If a fresh wipe shows `"No GPS present"`, tick *Apply Heltec V4 L76K pins* in Fleet Setup (`rx_gpio=39`, `tx_gpio=38`, `gps_en_gpio=34`).
 - **Safety:** **Never power on a V4 without an 868 MHz antenna attached** — transmitting into an open SMA can damage the GC1109 PA.
 

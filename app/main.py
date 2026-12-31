@@ -287,7 +287,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     @app.post("/api/provision")
     def api_provision(req: ProvisionRequest) -> Dict[str, Any]:
         try:
-            return radio.provision(
+            res = radio.provision(
                 profile_key=req.profile_key,
                 mode=req.mode,
                 override_long_name=req.override_long_name,
@@ -296,7 +296,20 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 favorite_node_ids=req.favorite_node_ids,
                 set_admin_key=req.set_admin_key,
                 apply_v4_gps_pins=req.apply_v4_gps_pins,
+                v4_wifi_enabled=req.v4_wifi_enabled,
+                v4_wifi_ssid=req.v4_wifi_ssid,
+                v4_wifi_psk=req.v4_wifi_psk,
             )
+            if req.profile_key == "lead_v4" and req.v4_wifi_enabled is not None:
+                bp = blueprint_holder["bp"].model_copy(deep=True)
+                bp.v4_wifi_enabled = bool(req.v4_wifi_enabled)
+                if req.v4_wifi_ssid and req.v4_wifi_ssid.strip():
+                    bp.v4_wifi_ssid = req.v4_wifi_ssid.strip()
+                if req.v4_wifi_psk:
+                    bp.v4_wifi_psk = req.v4_wifi_psk
+                blueprint_holder["bp"] = save_blueprint(bp, bp_path)
+                res["blueprint"] = blueprint_holder["bp"].model_dump()
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

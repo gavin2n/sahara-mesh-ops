@@ -561,6 +561,8 @@ class RadioManager:
                 },
                 "network": {
                     "wifi_enabled": bool(lc.network.wifi_enabled),
+                    "wifi_ssid": str(lc.network.wifi_ssid or ""),
+                    "wifi_psk": str(lc.network.wifi_psk or ""),
                 },
                 "security": {
                     "public_key": _b64_bytes(lc.security.public_key),
@@ -692,8 +694,19 @@ class RadioManager:
         favorite_node_ids: Optional[List[str]] = None,
         set_admin_key: bool = True,
         apply_v4_gps_pins: bool = False,
+        v4_wifi_enabled: Optional[bool] = None,
+        v4_wifi_ssid: Optional[str] = None,
+        v4_wifi_psk: Optional[str] = None,
     ) -> Dict[str, Any]:
         bp = self.get_blueprint()
+        if self.transport == "tcp" and profile_key == "lead_v4":
+            effective_wifi = bp.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
+            if not effective_wifi:
+                raise ValueError(
+                    "Connected over Wi-Fi/TCP — refusing to disable V4 Wi-Fi and drop your session. "
+                    "Tick 'Enable / Keep V4 Wi-Fi ON' in Fleet Setup, or switch to USB Serial to turn Wi-Fi off."
+                )
+
         backup_meta = None
         if auto_backup:
             try:
@@ -708,6 +721,9 @@ class RadioManager:
             override_long_name=override_long_name,
             override_short_name=override_short_name,
             apply_v4_gps_pins=apply_v4_gps_pins,
+            v4_wifi_enabled=v4_wifi_enabled,
+            v4_wifi_ssid=v4_wifi_ssid,
+            v4_wifi_psk=v4_wifi_psk,
         )
         if not set_admin_key:
             desired["security"]["admin_keys"] = []
@@ -720,8 +736,18 @@ class RadioManager:
         else:
             raise RuntimeError("No radio connected.")
 
+        if self.transport == "tcp" and profile_key == "lead_v4":
+            notes.append("Provisioned over Wi-Fi/TCP: Heltec V4 may reboot briefly after committing settings.")
+
+        audit_bp = bp.model_copy(deep=True)
+        if profile_key == "lead_v4":
+            if v4_wifi_enabled is not None:
+                audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
+            if v4_wifi_ssid and v4_wifi_ssid.strip():
+                audit_bp.v4_wifi_ssid = v4_wifi_ssid.strip()
+
         actual = self.export_current_config()
-        audit = audit_node_config(actual, bp, profile_key, mode=mode)
+        audit = audit_node_config(actual, audit_bp, profile_key, mode=mode)
         return {
             "ok": True,
             "profile_key": profile_key,

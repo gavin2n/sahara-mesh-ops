@@ -77,6 +77,9 @@ class FleetBlueprint(BaseModel):
     ignore_mqtt: bool = True
     config_ok_to_mqtt: bool = False
     override_duty_cycle: bool = False
+    v4_wifi_enabled: bool = False
+    v4_wifi_ssid: str = Field(default="", max_length=32)
+    v4_wifi_psk: str = Field(default="", max_length=64)
     profiles: Dict[str, NodeProfile] = Field(default_factory=dict)
 
 
@@ -97,6 +100,9 @@ class ProvisionRequest(BaseModel):
     favorite_node_ids: List[str] = Field(default_factory=list)
     set_admin_key: bool = True
     apply_v4_gps_pins: bool = False
+    v4_wifi_enabled: Optional[bool] = None
+    v4_wifi_ssid: Optional[str] = None
+    v4_wifi_psk: Optional[str] = None
 
 
 class AuditRequest(BaseModel):

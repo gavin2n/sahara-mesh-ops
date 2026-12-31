@@ -76,6 +76,7 @@ Before leaving internet:
    - On **Lead V4** first: click **Grab Connected** next to *Remote Admin Public Key* and **Save Blueprint** so OTA Fleet Mode Switching works later.
    - Click **1. Backup Current** → **3. Provision Profile** → confirm all rows show **PASS** in the **2.8 Configuration Audit** table.
    - *(On Heltec V4, tick `Apply Heltec V4 L76K pins (39/38/34)` only if your V4 reports `No GPS present`.)*
+   - *(If connecting to the Heltec V4 over **Wi-Fi / TCP**, tick **Enable / Keep V4 Wi-Fi ON** in Fleet Setup; leave SSID/password blank to preserve credentials already saved on the V4. Provisioning refuses to disable Wi-Fi while connected over TCP.)*
 4. **Never clone backups across radios**:
    - Backups live in `data/backups/` (ignored by git so secrets never leak).
    - The **Key-Guard** modal defaults to **Settings Only** (stripping `private_key`, `public_key`, and owner names) and blocks cross-node private key overwrites unless explicitly overridden.

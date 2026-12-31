@@ -534,6 +534,10 @@ class SaharaSimulator:
                     current["security"] = merged_sec
                     if v.get("public_key"):
                         self._node_meta[nid]["public_key"] = v["public_key"]
+                elif k == "network" and isinstance(v, dict):
+                    merged_net = dict(current.get("network") or {})
+                    merged_net.update(v)
+                    current["network"] = merged_net
                 else:
                     current[k] = copy.deepcopy(v)
             self.db.upsert_node({

@@ -69,3 +69,59 @@ def test_channel_url_roundtrip():
     cs_sec = apponly_pb2.ChannelSet()
     cs_sec.ParseFromString(base64.urlsafe_b64decode(raw_sec + "=" * (-len(raw_sec) % 4)))
     assert len(cs_sec.settings) == 1
+
+
+def test_v4_wifi_config_and_audit():
+    bp = create_default_blueprint()
+
+    # Default: Wi-Fi OFF, credentials omitted
+    v4_off = build_desired_config(bp, "lead_v4")
+    assert v4_off["network"] == {"wifi_enabled": False}
+    assert "wifi_ssid" not in v4_off["network"]
+    assert "wifi_psk" not in v4_off["network"]
+
+    # Wi-Fi ON with blank creds: MUST omit wifi_ssid and wifi_psk
+    v4_on_blank = build_desired_config(bp, "lead_v4", v4_wifi_enabled=True, v4_wifi_ssid="  ", v4_wifi_psk="")
+    assert v4_on_blank["network"] == {"wifi_enabled": True}
+    assert "wifi_ssid" not in v4_on_blank["network"]
+    assert "wifi_psk" not in v4_on_blank["network"]
+
+    # Wi-Fi ON with explicit creds: includes both
+    v4_on_creds = build_desired_config(bp, "lead_v4", v4_wifi_enabled=True, v4_wifi_ssid="SaharaCamp", v4_wifi_psk="dune2027")
+    assert v4_on_creds["network"] == {
+        "wifi_enabled": True,
+        "wifi_ssid": "SaharaCamp",
+        "wifi_psk": "dune2027",
+    }
+
+    # Non-V4 profile ignores V4 Wi-Fi overrides
+    t114 = build_desired_config(bp, "veh2_t114", v4_wifi_enabled=True, v4_wifi_ssid="SaharaCamp", v4_wifi_psk="dune2027")
+    assert t114["network"] == {"wifi_enabled": False}
+
+    # Audit state 1: exp OFF, act OFF -> pass
+    a1 = audit_node_config(v4_off, bp, "lead_v4")
+    c1 = next(c for c in a1["checks"] if c["key"] == "v4_wifi")
+    assert c1["status"] == "pass"
+
+    # Audit state 2: exp OFF, act ON -> warn
+    a2 = audit_node_config(v4_on_creds, bp, "lead_v4")
+    c2 = next(c for c in a2["checks"] if c["key"] == "v4_wifi")
+    assert c2["status"] == "warn"
+
+    # Audit state 3: exp ON (SaharaCamp) -> fail when OFF, warn when SSID mismatch, pass when match/blank
+    bp.v4_wifi_enabled = True
+    bp.v4_wifi_ssid = "SaharaCamp"
+    a3 = audit_node_config(v4_off, bp, "lead_v4")
+    assert next(c for c in a3["checks"] if c["key"] == "v4_wifi")["status"] == "fail"
+
+    wrong_ssid = build_desired_config(bp, "lead_v4", v4_wifi_enabled=True, v4_wifi_ssid="OtherNet", v4_wifi_psk="x")
+    a4 = audit_node_config(wrong_ssid, bp, "lead_v4")
+    assert next(c for c in a4["checks"] if c["key"] == "v4_wifi")["status"] == "warn"
+
+    a5 = audit_node_config(v4_on_creds, bp, "lead_v4")
+    assert next(c for c in a5["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
+
+    # Actual SSID empty while blueprint has SSID -> still pass (keeps saved credential / non-exported)
+    a6 = audit_node_config(v4_on_blank, bp, "lead_v4")
+    assert next(c for c in a6["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
+
