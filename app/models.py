@@ -29,6 +29,9 @@ class NodeProfile(BaseModel):
     label: str
     hw_summary: str
     vehicle_role: str
+    hardware_class: str = ""
+    role_preset: str = ""
+    cadence: str = "normal"
     long_name: str = Field(..., min_length=1, max_length=24)
     short_name: str = Field(..., min_length=1, max_length=4)
     role: str = "CLIENT"
@@ -107,6 +110,44 @@ class ProvisionRequest(BaseModel):
     v4_wifi_enabled: Optional[bool] = None
     v4_wifi_ssid: Optional[str] = None
     v4_wifi_psk: Optional[str] = None
+    hardware_class: Optional[str] = None
+    role_preset: Optional[str] = None
+    role: Optional[str] = None
+    rebroadcast_mode: Optional[str] = None
+    tx_power: Optional[int] = Field(default=None, ge=0, le=30)
+    rx_boosted_gain: Optional[bool] = None
+    has_gps: Optional[bool] = None
+    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    store_forward_server: Optional[bool] = None
+
+
+class ProfileCreateRequest(BaseModel):
+    key: Optional[str] = None
+    label: Optional[str] = None
+    hardware_class: str = "gps_handheld"
+    role_preset: Optional[str] = None
+    long_name: Optional[str] = Field(default=None, max_length=24)
+    short_name: Optional[str] = Field(default=None, max_length=4)
+    tx_power: Optional[int] = Field(default=None, ge=0, le=30)
+    rx_boosted_gain: Optional[bool] = None
+    has_gps: Optional[bool] = None
+    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    rebroadcast_mode: Optional[Literal["ALL", "LOCAL_ONLY", "NONE"]] = None
+    store_forward_server: Optional[bool] = None
+
+
+class ProfileUpdateRequest(BaseModel):
+    label: Optional[str] = None
+    hardware_class: Optional[str] = None
+    role_preset: Optional[str] = None
+    long_name: Optional[str] = Field(default=None, max_length=24)
+    short_name: Optional[str] = Field(default=None, max_length=4)
+    tx_power: Optional[int] = Field(default=None, ge=0, le=30)
+    rx_boosted_gain: Optional[bool] = None
+    has_gps: Optional[bool] = None
+    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    rebroadcast_mode: Optional[Literal["ALL", "LOCAL_ONLY", "NONE"]] = None
+    store_forward_server: Optional[bool] = None
 
 
 class AuditRequest(BaseModel):

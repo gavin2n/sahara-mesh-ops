@@ -992,4 +992,115 @@ tr.clickable:hover td { background: var(--surface-hover); }
 .ops-line.lvl-error .ops-lvl, .ops-line.lvl-error .ops-msg { color: var(--err); }
 .ops-line.lvl-debug .ops-lvl, .ops-line.lvl-debug .ops-msg { color: var(--text-muted); }
 
+/* ---------- Generic Closed-Group Device Setup UX ---------- */
+.role-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.role-pill {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.role-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.role-pill.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.role-pill.advanced {
+  border-style: dashed;
+}
+.role-pill.advanced.selected {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-style: solid;
+}
+
+.role-warning-banner {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.hw-detect-banner {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--info);
+  background: var(--info-soft);
+  color: var(--info);
+  font-size: 12px;
+}
+
+.tuning-drawer {
+  margin: 8px 0 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.tuning-drawer > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 8px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  user-select: none;
+}
+.tuning-drawer > summary::-webkit-details-marker { display: none; }
+.tuning-drawer > summary:hover { color: var(--text); background: var(--surface-hover); }
+.tuning-drawer[open] > summary {
+  border-bottom: 1px solid var(--border);
+  color: var(--accent);
+}
+.tuning-drawer-body {
+  padding: 10px 12px;
+}
+
+.profile-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.profile-del-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.profile-del-btn:hover {
+  color: var(--err);
+  background: var(--err-soft);
+  border-color: var(--err);
+}
+
+
 

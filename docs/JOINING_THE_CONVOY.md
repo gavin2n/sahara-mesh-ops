@@ -82,9 +82,18 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 
 1. **Connect over USB:** In the top bar, choose **`USB Serial` → `Scan` → select your radio's COM port → `Connect`**.
    - Check the **Ops / Status strip** confirms your expected hardware model and firmware **`2.8.4.x`**.
-2. **Pick the matching guest profile** in **Fleet Setup** (you'll see only these two isolated profiles):
-   - **`guest_gps`** — Radios **with onboard GPS**: LilyGO **T-Beam**, **T-Echo**, **T-Deck Plus**, or Heltec **T114** (`CLIENT`, `rebroadcast=ALL`)
-   - **`guest_nogps`** — Radios **without onboard GPS**: LilyGO **TTGO LoRa32 / T3-S3**, base **T-Deck**, or Heltec **MeshPocket** (`CLIENT_MUTE`, uses paired phone GPS)
+2. **Select or add your radio profile** in **Fleet Setup**:
+   - **Using the standard guest invite (`sahara_guest_invite.json`)?** Pick:
+     - **`guest_gps`** — Radios **with onboard GPS**: LilyGO **T-Beam**, **T-Echo**, **T-Deck Plus**, Heltec **T114**, RAK4631 w/ GPS (`CLIENT`, `rebroadcast=ALL`)
+     - **`guest_nogps`** — Radios **without onboard GPS**: LilyGO **TTGO LoRa32 / T3-S3**, base **T-Deck**, Heltec **MeshPocket**, Heltec V3 no-GPS (`CLIENT_MUTE`, uses paired phone GPS)
+   - **Tailored invite?** Your single pre-tuned `guest_device` profile is already selected.
+   - **Adding any other 2.8.4 radio directly?** Click **`+ Add Connected Radio`** (or **`+ Add Device`**) — Sahara Mesh Ops auto-detects the hardware class (`Standard GPS Radio`, `High-Power PA Base`, `No-GPS / Phone-Paired`, `Ultra-Compact / Screenless Tracker`, or `Fixed Solar / Camp Hilltop Relay`) and lets you pick a **Role Sub-Profile**:
+     - **Vehicle / Standard (`CLIENT`)** — mobile node with smart rebroadcast + live NodeInfo/GPS
+     - **Pocket / Handheld (`CLIENT_MUTE`)** — avoids competing with roof antennas
+     - **Low-Power Tracker (`CLIENT_MUTE`, `rebroadcast=NONE`)** — RX boost OFF + slower cadence for 2–3+ day tags (RAK WisMesh Tag, Seeed T1000-E)
+     - **Base / Roof Relay (`CLIENT_BASE`)** — 1–2 per group, prioritizes favorited members; optional Store & Forward on PSRAM boards
+     - **Camp Hilltop Relay (`ROUTER_LATE`)** — *stationary high-elevation solar relay ONLY (never inside a moving vehicle)*
+   - Open the collapsible **RF, GPS & Power Tuning** drawer if you need to override TX power cap (`0` = safe region max; `22 dBm` for external-PA bases like Heltec V4 / Station G2), RX boost, GPS mode, or cadence.
 3. **Set your own unique callsign** before clicking Provision:
    - Change **Long Name** (≤ 24 UTF-8 bytes, e.g. `SC Desert Fox`) and **Short Name** (≤ 4 chars, e.g. `SCG1` / `SCFX`) so everyone can tell your vehicle apart on Meshtastic and ATAK.
 4. **Provision:** Click **`3. Provision Profile`**.

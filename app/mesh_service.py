@@ -553,6 +553,10 @@ class RadioManager:
                 local_info = self.simulator.get_local_info()
             elif self.iface is not None:
                 local_info = self._read_local_info_from_iface()
+            if local_info:
+                from .device_catalog import detect_hardware_class
+
+                local_info["detected_hardware_class"] = detect_hardware_class(local_info.get("hw_model") or "")
             return {
                 "connected": self.transport != "disconnected",
                 "transport": self.transport,
@@ -1471,7 +1475,10 @@ class RadioManager:
         v4_wifi_psk: Optional[str] = None,
     ) -> Dict[str, Any]:
         bp = self.get_blueprint()
-        if self.transport == "tcp" and profile_key == "lead_v4":
+        is_pa_base = profile_key == "lead_v4" or (
+            profile_key in bp.profiles and bp.profiles[profile_key].hardware_class == "pa_base"
+        )
+        if self.transport == "tcp" and is_pa_base:
             effective_wifi = bp.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
             if not effective_wifi:
                 err_msg = (
@@ -1552,13 +1559,13 @@ class RadioManager:
                 else:
                     self._step_done("reboot", "done", "Config re-read from the radio matches")
 
-            if self.transport == "tcp" and profile_key == "lead_v4":
-                note = "Provisioned over Wi-Fi/TCP: Heltec V4 may reboot briefly after committing settings."
+            if self.transport == "tcp" and is_pa_base:
+                note = "Provisioned over Wi-Fi/TCP: device may reboot briefly after committing settings."
                 notes.append(note)
                 self.log_op("info", "provision", note)
 
             audit_bp = bp.model_copy(deep=True)
-            if profile_key == "lead_v4":
+            if is_pa_base:
                 if v4_wifi_enabled is not None:
                     audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
                 if v4_wifi_ssid and v4_wifi_ssid.strip():

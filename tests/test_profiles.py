@@ -169,3 +169,64 @@ def test_psk_fingerprints_and_diff_config_for_rewrite():
     patch = diff_config_for_rewrite(desired, actual_partial)
     assert set(patch.keys()) == {"device", "bluetooth", "channels"}
     assert [c["index"] for c in patch["channels"]] == [1]
+
+
+def test_device_catalog_detection_and_all_hw_role_combinations_audit():
+    from app.device_catalog import (
+        HARDWARE_PRESETS,
+        ROLE_PRESETS,
+        compose_node_profile,
+        detect_hardware_class,
+    )
+
+    cases = [
+        ("HELTEC_V4", "pa_base", True),
+        ("STATION_G2", "pa_base", True),
+        ("TBEAM", "gps_handheld", True),
+        ("T_ECHO", "gps_handheld", True),
+        ("HELTEC_MESH_NODE_T114", "gps_handheld", True),
+        ("WISMESH_POCKET", "gps_handheld", True),
+        ("HELTEC_MESH_POCKET", "no_gps", True),
+        ("TLORA_V2_1_1P6", "no_gps", True),
+        ("T3S3", "no_gps", True),
+        ("WISMESH_TAG", "compact_tracker", True),
+        ("TRACKER_T1000_E", "compact_tracker", True),
+        ("UNKNOWN_BOARD", "gps_handheld", False),
+    ]
+    for hw_model, want_class, want_detected in cases:
+        res = detect_hardware_class(hw_model)
+        assert res["hardware_class"] == want_class, f"{hw_model} -> {res}"
+        assert res["detected"] is want_detected, f"{hw_model} -> {res}"
+
+    bp = create_default_blueprint()
+    for hw_key in HARDWARE_PRESETS:
+        for rp_key in ROLE_PRESETS:
+            pkey = f"{hw_key}__{rp_key}"
+            prof = compose_node_profile(key=pkey, hardware_class=hw_key, role_preset=rp_key)
+            bp.profiles[pkey] = prof
+            for mode in ("public_convoy", "offgrid_secure"):
+                cfg = build_desired_config(bp, pkey, mode=mode)
+                audit = audit_node_config(cfg, bp, pkey, mode=mode)
+                assert audit["failed"] == 0, f"{pkey} failed in {mode}: {audit['checks']}"
+                assert audit["ready"] is True
+
+    # Spot-check key tuning defaults
+    pa = compose_node_profile("pa_test", "pa_base")
+    assert pa.tx_power == 22 and pa.store_forward_server is True
+    gps = compose_node_profile("gps_test", "gps_handheld")
+    assert gps.tx_power == 0 and gps.has_gps is True and gps.gps_mode == "ENABLED"
+    nogps = compose_node_profile("nogps_test", "no_gps")
+    assert nogps.has_gps is False and nogps.gps_mode == "NOT_PRESENT" and nogps.role == "CLIENT_MUTE"
+    tag = compose_node_profile("tag_test", "compact_tracker")
+    assert tag.rx_boosted_gain is False and tag.rebroadcast_mode == "NONE" and tag.screen_on_secs == 0
+    rl = compose_node_profile("rl_test", "solar_relay", "router_late")
+    assert rl.role == "ROUTER_LATE"
+
+    # Strict BLE PIN fail on compact_tracker and solar_relay
+    for strict_key in ("tag_test", "rl_test"):
+        p_strict = compose_node_profile(strict_key, "compact_tracker" if strict_key == "tag_test" else "solar_relay")
+        bp.profiles[strict_key] = p_strict
+        bad_pin_cfg = build_desired_config(bp, strict_key, mode="public_convoy")
+        bad_pin_cfg["bluetooth"]["fixed_pin"] = 123456
+        a = audit_node_config(bad_pin_cfg, bp, strict_key, mode="public_convoy")
+        assert next(c for c in a["checks"] if c["key"] == "ble_pin")["status"] == "fail"

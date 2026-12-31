@@ -185,7 +185,7 @@
       <!-- ==================== TAB 3: FLEET SETUP ==================== -->
       <section id="tab-setup" class="tab-panel">
         <div class="section-header">
-          <h2>5-Radio Provisioning &amp; 2.8 Verification Wizard</h2>
+          <h2>Closed-Group Device Setup &amp; 2.8 Provisioning Wizard</h2>
           <div class="inline-row">
             <button id="btn-save-blueprint" class="btn btn-primary btn-sm">Save Blueprint</button>
           </div>
@@ -282,7 +282,10 @@
             </div>
 
             <div class="panel">
-              <div class="panel-title">Select Radio Hardware Profile</div>
+              <div class="panel-title">
+                <span>Group Devices</span>
+                <button id="btn-open-add-device" type="button" class="btn btn-primary btn-sm">+ Add Device</button>
+              </div>
               <div id="profile-picker" class="profile-list"></div>
             </div>
           </div>
@@ -313,6 +316,67 @@
                   <input id="prov-short" type="text" maxlength="4" />
                 </div>
               </div>
+
+              <div class="form-row">
+                <label>Role Sub-Profile</label>
+                <div id="role-pill-bar" class="role-pills"></div>
+                <div id="role-subprofile-desc" class="small text-muted" style="margin-top:4px;"></div>
+                <div id="role-warning-banner" class="role-warning-banner" style="display:none;"></div>
+              </div>
+
+              <details id="rf-tuning-drawer" class="tuning-drawer">
+                <summary>
+                  <span>RF, GPS &amp; Power Tuning</span>
+                  <span id="rf-tuning-summary" class="mono small">TX Auto • RX Boost ON • GPS ON • Normal</span>
+                </summary>
+                <div class="tuning-drawer-body">
+                  <div class="form-grid">
+                    <div class="form-row">
+                      <label for="prov-hw-class">Hardware Class</label>
+                      <select id="prov-hw-class"></select>
+                    </div>
+                    <div class="form-row">
+                      <label for="prov-tx-power">TX Power Limit</label>
+                      <select id="prov-tx-power">
+                        <option value="0">0 — Auto / Region Max (Recommended)</option>
+                        <option value="17">17 dBm (Low / Short Range)</option>
+                        <option value="20">20 dBm (SX1276 Standard)</option>
+                        <option value="22">22 dBm (External PA Thermal/ERP Cap)</option>
+                        <option value="24">24 dBm (High PA Cap)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label for="prov-gps-mode">GPS Mode</label>
+                      <select id="prov-gps-mode">
+                        <option value="ENABLED">ENABLED (Onboard GNSS)</option>
+                        <option value="NOT_PRESENT">NOT_PRESENT (Phone GPS)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label for="prov-cadence">Position &amp; Telemetry Cadence</label>
+                      <select id="prov-cadence">
+                        <option value="normal">Normal Convoy (30s smart / 15m pos)</option>
+                        <option value="battery_saver">Battery Saver (120s smart / 30m pos)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label for="prov-rebroadcast">Rebroadcast Mode (Public Mode)</label>
+                      <select id="prov-rebroadcast">
+                        <option value="ALL">ALL (Normal relay)</option>
+                        <option value="LOCAL_ONLY">LOCAL_ONLY (Group packets only)</option>
+                        <option value="NONE">NONE (Never relay — max battery)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="inline-row" style="flex-wrap:wrap;justify-content:space-between;margin-top:4px;">
+                    <div class="inline-row" style="flex-wrap:wrap;gap:14px;">
+                      <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-rx-boost" /> SX126x RX Boosted Gain</label>
+                      <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-sf-server" /> Store &amp; Forward Server (PSRAM)</label>
+                    </div>
+                    <button id="btn-save-device-tuning" type="button" class="btn btn-sm">Save Device Profile</button>
+                  </div>
+                </div>
+              </details>
 
               <div class="inline-row mb-2" style="flex-wrap:wrap;">
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-auto-backup" checked /> Auto-backup before writing</label>
@@ -428,6 +492,7 @@
           <div class="inline-row" style="flex-wrap:wrap;">
             <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export 1Password JSON</a>
             <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Guest Invite JSON</a>
+            <button id="btn-tailor-guest" type="button" class="btn btn-sm">Tailor Guest Invite…</button>
             <button id="btn-copy-secrets" class="btn btn-sm">Copy for 1Password</button>
             <button id="btn-import-secrets" class="btn btn-sm">Import Secrets JSON…</button>
             <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
@@ -619,6 +684,81 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- ADD DEVICE MODAL -->
+  <div id="modal-add-device" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-dev-modal-title">
+    <div class="modal">
+      <h3 id="add-dev-modal-title">Add Meshtastic Device to Group</h3>
+      <div id="add-dev-detect-banner" class="hw-detect-banner" style="display:none;"></div>
+      <div class="form-row">
+        <label for="add-dev-hw">Hardware Class</label>
+        <select id="add-dev-hw"></select>
+        <div id="add-dev-hw-examples" class="small text-muted"></div>
+      </div>
+      <div class="form-row">
+        <label>Role Sub-Profile</label>
+        <div id="add-dev-role-pills" class="role-pills"></div>
+        <div id="add-dev-role-desc" class="small text-muted" style="margin-top:4px;"></div>
+        <div id="add-dev-role-warn" class="role-warning-banner" style="display:none;"></div>
+      </div>
+      <div class="form-row">
+        <label for="add-dev-label">Card Label (optional)</label>
+        <input id="add-dev-label" type="text" maxlength="48" placeholder="e.g. LilyGO T-Beam (Scout Car)" />
+      </div>
+      <div class="form-grid">
+        <div class="form-row">
+          <label for="add-dev-long">Long Name / Callsign (≤24B)</label>
+          <input id="add-dev-long" type="text" maxlength="24" placeholder="SC Desert Fox" />
+        </div>
+        <div class="form-row">
+          <label for="add-dev-short">Short Name (≤4 chars)</label>
+          <input id="add-dev-short" type="text" maxlength="4" placeholder="SCFX" />
+        </div>
+      </div>
+      <div id="add-dev-preview" class="code-view" style="max-height:80px;margin-bottom:12px;"></div>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-add-device-cancel" type="button" class="btn btn-sm">Cancel</button>
+        <button id="btn-add-device-confirm" type="button" class="btn btn-primary btn-sm">Add to Group</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAILOR GUEST INVITE MODAL -->
+  <div id="modal-tailor-guest" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tg-modal-title">
+    <div class="modal">
+      <h3 id="tg-modal-title">Tailor Guest Invite JSON</h3>
+      <p class="small text-muted">
+        Export a single pre-tuned <code>sahara_guest_invite.json</code> containing <strong>only</strong> shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and this one guest profile — zero other node names, IDs, Wi-Fi creds, or private keys.
+      </p>
+      <div class="form-row">
+        <label for="tg-hw">Guest Hardware Class</label>
+        <select id="tg-hw"></select>
+      </div>
+      <div class="form-row">
+        <label>Guest Role Sub-Profile</label>
+        <div id="tg-role-pills" class="role-pills"></div>
+        <div id="tg-role-warn" class="role-warning-banner" style="display:none;"></div>
+      </div>
+      <div class="form-grid">
+        <div class="form-row">
+          <label for="tg-long">Optional Guest Long Name (≤24B)</label>
+          <input id="tg-long" type="text" maxlength="24" placeholder="SC Guest Device" />
+        </div>
+        <div class="form-row">
+          <label for="tg-short">Optional Short Name (≤4)</label>
+          <input id="tg-short" type="text" maxlength="4" placeholder="SCG1" />
+        </div>
+      </div>
+      <div id="tg-preview" class="code-view" style="max-height:80px;margin-bottom:12px;"></div>
+      <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap;">
+        <a id="btn-tg-standard" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Download Standard 2-Profile Pack</a>
+        <div class="inline-row">
+          <button id="btn-tg-cancel" type="button" class="btn btn-sm">Cancel</button>
+          <button id="btn-tg-download" type="button" class="btn btn-primary btn-sm">Download Tailored JSON</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- IMPORT SECRETS JSON MODAL -->

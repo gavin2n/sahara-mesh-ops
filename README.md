@@ -1,15 +1,19 @@
 # Sahara Mesh Ops
 
-Offline-first Windows laptop console for provisioning, backing up, mode-switching, monitoring, and logging a **5-radio Meshtastic 2.8 + ATAK** Sahara convoy fleet:
+Offline-first Windows laptop console for adding, provisioning, backing up, mode-switching, monitoring, and logging **any Meshtastic 2.8 + ATAK radio** in a **closed private group**.
+
+Select from auto-detected **Hardware Classes** × **Role Sub-Profiles** (`CLIENT`, `CLIENT_MUTE`, Low-Power Tracker, `CLIENT_BASE`, or fixed-camp `ROUTER_LATE`) with collapsible **RF / TX power / GPS / cadence tuning** — shipping with a 5-radio Sahara convoy blueprint ready out of the box:
 
 - **Heltec WiFi LoRa 32 V4** (`SCV4` / `SC Excess Thermal Margin`, `CLIENT_BASE`, Store & Forward server, GC1109 PA capped at 22 dBm for desert heat/ERP, L76K GPS, Wi-Fi `rangetest.csv`)
 - **2× Heltec Mesh Node T114** (`SCT1` / `SCT2`, `CLIENT` role — full `NodeInfo` + GPS + ATAK-CIV 2.8 via Local TAK Server)
 - **Heltec MeshPocket** (`SCPK` / `SC No Fixed Coordinates`, `CLIENT_MUTE`, **no GPS** — uses paired phone location, Qi2 heat advisory)
 - **RAK WisMesh Tag** (`SCTK` / `SC Quietly Confident`, `CLIENT_MUTE`, `rebroadcast_mode=NONE`, RX boost OFF for 2–3 day battery, mandatory non-default BLE PIN)
 
+Also supports **LilyGO T-Beam / T-Echo / T-Deck / TTGO LoRa32 / T3-S3**, **RAK4631**, **Seeed T1000-E**, **Heltec V3**, and **B&Q Station G2** via **Fleet Setup → + Add Device** or **Tailor Guest Invite JSON**.
+
 Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies** and automatic **SQLite WAL + daily JSONL** logging.
 
-> **Joining the convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the private **`sahara_secrets_bundle.json`** in **Backups & Mode → Import Secrets JSON…**, **(C)** provision & verify `14/14 PASS`, and **(D)** pair ATAK-CIV 2.8.
+> **Joining the convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the sanitized **`sahara_guest_invite.json`** in **Backups & Mode → Import Secrets JSON…** *(use `sahara_secrets_bundle.json` for your own 1Password backup)*, **(C)** add/provision your radio & verify `PASS`, and **(D)** pair ATAK-CIV 2.8.
 
 ---
 
@@ -41,7 +45,7 @@ To build a standalone folder you can copy straight onto a USB stick or another W
 Every setting and trade-off is documented offline in **`docs/`** (readable on GitHub **and** inside the app's **Field Docs** tab):
 
 - [`docs/README.md`](docs/README.md) — 60-second fleet cheat sheet & top Meshtastic 2.8 gotchas
-- [`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md) — onboarding guide for new convoy members (firmware `2.8.4`, importing `sahara_secrets_bundle.json`, provisioning & ATAK setup)
+- [`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md) — onboarding guide for new group members (firmware `2.8.4`, importing `sahara_guest_invite.json`, adding/provisioning any device & ATAK setup)
 - [`docs/ANDROID_ATAK_SETUP.md`](docs/ANDROID_ATAK_SETUP.md) — full Android walkthrough: Meshtastic `2.8.x`, ATAK-CIV Local TAK Server, Offline OpenTopoMap `.mbtiles`, Morocco 2027 GPX routes & Airplane Mode test
 - [`docs/RADIO_ARCHITECTURE.md`](docs/RADIO_ARCHITECTURE.md) — `EU_868` slot `1`, Private Ch 0 vs Public Ch 1, Mode A/B, EU 10% duty-cycle budget & AEAD notes
 - [`docs/DEVICE_SETTINGS.md`](docs/DEVICE_SETTINGS.md) — 5-radio master table & hardware rationale (V4, T114×2, MeshPocket, RAK Tag) + manual CLI fallback

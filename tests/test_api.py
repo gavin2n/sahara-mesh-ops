@@ -455,3 +455,122 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
             prov = c2.post("/api/provision", json={"profile_key": gkey, "auto_backup": False})
             assert prov.status_code == 200
             assert prov.json()["audit"]["failed"] == 0
+
+
+def test_generic_device_catalog_crud_tuning_and_tailored_guest_invite(tmp_path: Path):
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+
+    app1 = create_app(start_demo=True, data_dir=src_dir)
+    with TestClient(app1) as c1:
+        cat = c1.get("/api/device-catalog")
+        assert cat.status_code == 200
+        cdata = cat.json()
+        assert len(cdata["hardware_presets"]) == 5
+        assert len(cdata["role_presets"]) == 5
+
+        # Create LilyGO T-Beam (gps_handheld + client)
+        r_tb = c1.post(
+            "/api/blueprint/profiles",
+            json={
+                "hardware_class": "gps_handheld",
+                "role_preset": "client",
+                "long_name": "SC TBeam Test",
+                "short_name": "SCTB",
+            },
+        )
+        assert r_tb.status_code == 200
+        tb_key = r_tb.json()["profile_key"]
+        assert c1.post("/api/provision", json={"profile_key": tb_key, "auto_backup": False}).json()["audit"]["failed"] == 0
+
+        # Create Seeed T1000-E (compact_tracker + tracker_beacon)
+        r_t1k = c1.post(
+            "/api/blueprint/profiles",
+            json={
+                "hardware_class": "compact_tracker",
+                "role_preset": "tracker_beacon",
+                "long_name": "SC T1000 Card",
+                "short_name": "SCTK",
+            },
+        )
+        assert r_t1k.status_code == 200
+        t1k_key = r_t1k.json()["profile_key"]
+        prov_t1k = c1.post("/api/provision", json={"profile_key": t1k_key, "auto_backup": False})
+        assert prov_t1k.status_code == 200
+        assert prov_t1k.json()["audit"]["failed"] == 0
+
+        # PUT update tuning
+        upd = c1.put(
+            f"/api/blueprint/profiles/{tb_key}",
+            json={
+                "role_preset": "client_mute",
+                "tx_power": 20,
+                "rx_boosted_gain": False,
+                "cadence": "battery_saver",
+            },
+        )
+        assert upd.status_code == 200
+        uprof = upd.json()["profile"]
+        assert uprof["role"] == "CLIENT_MUTE"
+        assert uprof["tx_power"] == 20
+        assert uprof["rx_boosted_gain"] is False
+        assert uprof["cadence"] == "battery_saver"
+
+        # Inline tuning overrides on POST /api/provision persist and pass audit
+        prov_ovr = c1.post(
+            "/api/provision",
+            json={
+                "profile_key": tb_key,
+                "auto_backup": False,
+                "role_preset": "router_late",
+                "role": "ROUTER_LATE",
+                "tx_power": 0,
+                "rx_boosted_gain": True,
+                "has_gps": True,
+                "cadence": "battery_saver",
+            },
+        )
+        assert prov_ovr.status_code == 200
+        assert prov_ovr.json()["audit"]["failed"] == 0
+        assert prov_ovr.json()["blueprint"]["profiles"][tb_key]["role"] == "ROUTER_LATE"
+
+        # DELETE custom profiles
+        d1 = c1.delete(f"/api/blueprint/profiles/{tb_key}")
+        assert d1.status_code == 200 and tb_key not in d1.json()["blueprint"]["profiles"]
+        d2 = c1.delete(f"/api/blueprint/profiles/{t1k_key}")
+        assert d2.status_code == 200 and t1k_key not in d2.json()["blueprint"]["profiles"]
+
+        # Refuse deleting last remaining profile
+        remaining = list(d2.json()["blueprint"]["profiles"].keys())
+        for rk in remaining[:-1]:
+            assert c1.delete(f"/api/blueprint/profiles/{rk}").status_code == 200
+        last_key = remaining[-1]
+        assert c1.delete(f"/api/blueprint/profiles/{last_key}").status_code == 400
+
+        # Restore default blueprint for tailored guest export check
+        c1.post("/api/blueprint/reset-default")
+        bp_owner = c1.get("/api/blueprint").json()["blueprint"]
+
+        tailored = c1.get(
+            "/api/secrets/export-guest?hardware_class=gps_handheld&role_preset=client&long_name=SC+TBeam&short_name=SCTB"
+        )
+        assert tailored.status_code == 200
+        tjson = tailored.json()
+        assert tjson["bundle_type"] == "guest_invite"
+        assert tjson["backups"] == {}
+        assert list(tjson["blueprint"]["profiles"].keys()) == ["guest_device"]
+        assert tjson["blueprint"]["profiles"]["guest_device"]["long_name"] == "SC TBeam"
+        assert tjson["blueprint"]["profiles"]["guest_device"]["short_name"] == "SCTB"
+        for forbidden in ("lead_v4", "veh2_t114", "SCV4", "SCT1", "SCT2", "SCPK", "SCTK"):
+            assert forbidden not in tailored.text
+        assert tjson["blueprint"]["convoy_psk"] == bp_owner["convoy_psk"]
+
+    # Import tailored guest JSON into fresh app and provision cleanly
+    app2 = create_app(start_demo=True, data_dir=dst_dir)
+    with TestClient(app2) as c2:
+        imp = c2.post("/api/secrets/import", json=tjson)
+        assert imp.status_code == 200
+        assert list(imp.json()["blueprint"]["profiles"].keys()) == ["guest_device"]
+        prov = c2.post("/api/provision", json={"profile_key": "guest_device", "auto_backup": False})
+        assert prov.status_code == 200
+        assert prov.json()["audit"]["failed"] == 0

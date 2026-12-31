@@ -31,6 +31,8 @@ from .models import (
     ModeSwitchRequest,
     NodeInfoRequest,
     NodeProfile,
+    ProfileCreateRequest,
+    ProfileUpdateRequest,
     ProvisionRequest,
     RangeTestControlRequest,
     ResetRequest,
@@ -40,7 +42,16 @@ from .models import (
     TracerouteRequest,
     V4PullRequest,
 )
+from .device_catalog import (
+    CADENCE_PRESETS,
+    HARDWARE_PRESETS,
+    ROLE_PRESETS,
+    compose_node_profile,
+    detect_hardware_class,
+    slugify_profile_key,
+)
 from .profiles import (
+    apply_profile_tuning,
     create_default_blueprint,
     encode_channel_url,
     generate_ble_pin,
@@ -324,17 +335,145 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         url = encode_channel_url(blueprint_holder["bp"], mode=req.mode, include_public=req.include_public)
         return {"url": url}
 
+    # ---------------- Device Catalog & Generic Profile CRUD ----------------
+
+    _SAFE_PROFILE_KEY_RE = re.compile(r"^[a-z0-9_-]{2,32}$")
+
+    @app.get("/api/device-catalog")
+    def api_device_catalog() -> Dict[str, Any]:
+        local = (radio.status().get("local_node") or {})
+        return {
+            "hardware_presets": HARDWARE_PRESETS,
+            "role_presets": ROLE_PRESETS,
+            "cadence_presets": CADENCE_PRESETS,
+            "detected": detect_hardware_class(local.get("hw_model") or ""),
+        }
+
+    @app.post("/api/blueprint/profiles")
+    def api_create_profile(req: ProfileCreateRequest) -> Dict[str, Any]:
+        if req.hardware_class not in HARDWARE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {req.hardware_class}")
+        if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown role_preset: {req.role_preset}")
+        bp = blueprint_holder["bp"].model_copy(deep=True)
+        if req.key and req.key.strip():
+            key = req.key.strip().lower()
+            if not _SAFE_PROFILE_KEY_RE.match(key):
+                raise HTTPException(status_code=400, detail="Profile key must match ^[a-z0-9_-]{2,32}$.")
+            if key in bp.profiles:
+                raise HTTPException(status_code=400, detail=f"Profile key already exists: {key}")
+        else:
+            seed = req.short_name or req.long_name or req.hardware_class
+            key = slugify_profile_key(seed, bp.profiles.keys())
+
+        prof = compose_node_profile(
+            key=key,
+            hardware_class=req.hardware_class,
+            role_preset=req.role_preset,
+            long_name=req.long_name or "",
+            short_name=req.short_name or "",
+            label=req.label or "",
+            tx_power=req.tx_power,
+            rx_boosted_gain=req.rx_boosted_gain,
+            has_gps=req.has_gps,
+            cadence=req.cadence,
+            rebroadcast_mode=req.rebroadcast_mode,
+            store_forward_server=req.store_forward_server,
+        )
+        bp.profiles[key] = prof
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+        return {"ok": True, "profile_key": key, "profile": prof.model_dump(), "blueprint": saved.model_dump()}
+
+    @app.put("/api/blueprint/profiles/{profile_key}")
+    def api_update_profile(profile_key: str, req: ProfileUpdateRequest) -> Dict[str, Any]:
+        bp = blueprint_holder["bp"].model_copy(deep=True)
+        if profile_key not in bp.profiles:
+            raise HTTPException(status_code=404, detail=f"Unknown profile: {profile_key}")
+        if req.hardware_class is not None and req.hardware_class not in HARDWARE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {req.hardware_class}")
+        if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown role_preset: {req.role_preset}")
+        updated = apply_profile_tuning(
+            bp.profiles[profile_key],
+            label=req.label,
+            hardware_class=req.hardware_class,
+            role_preset=req.role_preset,
+            long_name=req.long_name,
+            short_name=req.short_name,
+            rebroadcast_mode=req.rebroadcast_mode,
+            tx_power=req.tx_power,
+            rx_boosted_gain=req.rx_boosted_gain,
+            has_gps=req.has_gps,
+            cadence=req.cadence,
+            store_forward_server=req.store_forward_server,
+        )
+        bp.profiles[profile_key] = updated
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+        return {"ok": True, "profile_key": profile_key, "profile": updated.model_dump(), "blueprint": saved.model_dump()}
+
+    @app.delete("/api/blueprint/profiles/{profile_key}")
+    def api_delete_profile(profile_key: str) -> Dict[str, Any]:
+        bp = blueprint_holder["bp"].model_copy(deep=True)
+        if profile_key not in bp.profiles:
+            raise HTTPException(status_code=404, detail=f"Unknown profile: {profile_key}")
+        if len(bp.profiles) <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the last remaining device profile.")
+        del bp.profiles[profile_key]
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+        return {"ok": True, "deleted": profile_key, "blueprint": saved.model_dump()}
+
     # ---------------- Provision / Audit / Reset / Mode Switch ----------------
 
     @app.post("/api/provision")
     def api_provision(req: ProvisionRequest) -> Dict[str, Any]:
         try:
+            bp_cur = blueprint_holder["bp"]
+            if req.profile_key in bp_cur.profiles:
+                has_tuning = any(
+                    v is not None
+                    for v in (
+                        req.hardware_class,
+                        req.role_preset,
+                        req.role,
+                        req.rebroadcast_mode,
+                        req.tx_power,
+                        req.rx_boosted_gain,
+                        req.has_gps,
+                        req.cadence,
+                        req.store_forward_server,
+                    )
+                )
+                if has_tuning:
+                    if req.hardware_class is not None and req.hardware_class not in HARDWARE_PRESETS:
+                        raise ValueError(f"Unknown hardware_class: {req.hardware_class}")
+                    if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
+                        raise ValueError(f"Unknown role_preset: {req.role_preset}")
+                    bp_mod = bp_cur.model_copy(deep=True)
+                    bp_mod.profiles[req.profile_key] = apply_profile_tuning(
+                        bp_mod.profiles[req.profile_key],
+                        hardware_class=req.hardware_class,
+                        role_preset=req.role_preset,
+                        role=req.role,
+                        rebroadcast_mode=req.rebroadcast_mode,
+                        tx_power=req.tx_power,
+                        rx_boosted_gain=req.rx_boosted_gain,
+                        has_gps=req.has_gps,
+                        cadence=req.cadence,
+                        store_forward_server=req.store_forward_server,
+                    )
+                    blueprint_holder["bp"] = save_blueprint(bp_mod, bp_path)
+
+            bp_now = blueprint_holder["bp"]
+            prof_now = bp_now.profiles.get(req.profile_key)
             favs = list(req.favorite_node_ids or [])
-            if req.profile_key == "lead_v4" and not favs:
+            if prof_now and prof_now.role == "CLIENT_BASE" and not favs:
                 favs = [
                     p.bound_node_id
-                    for k, p in blueprint_holder["bp"].profiles.items()
-                    if k != "lead_v4" and p.bound_node_id
+                    for k, p in bp_now.profiles.items()
+                    if k != req.profile_key and p.bound_node_id
                 ]
             res = radio.provision(
                 profile_key=req.profile_key,
@@ -349,7 +488,8 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 v4_wifi_ssid=req.v4_wifi_ssid,
                 v4_wifi_psk=req.v4_wifi_psk,
             )
-            if req.profile_key == "lead_v4" and req.v4_wifi_enabled is not None:
+            is_pa_base = req.profile_key == "lead_v4" or (prof_now is not None and prof_now.hardware_class == "pa_base")
+            if is_pa_base and req.v4_wifi_enabled is not None:
                 bp = blueprint_holder["bp"].model_copy(deep=True)
                 bp.v4_wifi_enabled = bool(req.v4_wifi_enabled)
                 if req.v4_wifi_ssid and req.v4_wifi_ssid.strip():
@@ -479,76 +619,106 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         return bundle
 
     @app.get("/api/secrets/export-guest")
-    def api_secrets_export_guest(long_name: str = "", short_name: str = "", download: bool = False) -> Any:
+    def api_secrets_export_guest(
+        long_name: str = "",
+        short_name: str = "",
+        hardware_class: str = "",
+        role_preset: str = "",
+        download: bool = False,
+    ) -> Any:
         src = blueprint_holder["bp"]
-        guest_profiles = {
-            "guest_gps": NodeProfile(
-                key="guest_gps",
-                label="Convoy Guest (with GPS — T-Beam / T-Echo / T114)",
-                hw_summary="GPS-equipped radio (LilyGO T-Beam, T-Echo, T-Deck Plus, Heltec T114)",
-                vehicle_role="Guest Vehicle / Convoy Member • CLIENT + ATAK",
-                long_name=(long_name.strip()[:24] or "SC Guest Vehicle"),
-                short_name=(short_name.strip()[:4] or "SCG1"),
-                role="CLIENT",
-                rebroadcast_mode="ALL",
-                secure_rebroadcast_mode="LOCAL_ONLY",
-                tx_power=0,
-                rx_boosted_gain=True,
-                has_gps=True,
-                gps_mode="ENABLED",
-                gps_update_interval=30,
-                smart_min_dist=100,
-                smart_min_interval=30,
-                position_broadcast_secs=900,
-                device_telemetry_interval=1800,
-                neighbor_info_lora=True,
-                neighbor_info_interval=14400,
-                store_forward_server=False,
-                tak_role="TeamMember",
-                tak_team="Blue",
-                screen_on_secs=60,
-                wifi_enabled_default=False,
-                range_test_supported=False,
-                advisories=[
-                    "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
-                    "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
-                    "After provisioning, send your !xxxxxxxx Node ID to the convoy lead so you can be added as a Favorite on the lead relay node.",
-                ],
-            ),
-            "guest_nogps": NodeProfile(
-                key="guest_nogps",
-                label="Convoy Guest (no GPS — LoRa32 / MeshPocket)",
-                hw_summary="No onboard GPS (LilyGO TTGO LoRa32 / T3-S3, base T-Deck, Heltec MeshPocket)",
-                vehicle_role="Guest Pocket / Phone-GPS Node • CLIENT_MUTE",
-                long_name=(long_name.strip()[:24] or "SC Guest Pocket"),
-                short_name=(short_name.strip()[:4] or "SCG2"),
-                role="CLIENT_MUTE",
-                rebroadcast_mode="ALL",
-                secure_rebroadcast_mode="LOCAL_ONLY",
-                tx_power=0,
-                rx_boosted_gain=True,
-                has_gps=False,
-                gps_mode="NOT_PRESENT",
-                gps_update_interval=0,
-                smart_min_dist=100,
-                smart_min_interval=30,
-                position_broadcast_secs=900,
-                device_telemetry_interval=1800,
-                neighbor_info_lora=False,
-                neighbor_info_interval=14400,
-                store_forward_server=False,
-                tak_role="TeamMember",
-                tak_team="Cyan",
-                screen_on_secs=60,
-                wifi_enabled_default=False,
-                range_test_supported=False,
-                advisories=[
-                    "Enable 'Provide phone location to mesh' in the Meshtastic app (Precise + Allow all the time).",
-                    "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
-                    "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
-                ],
-            ),
-        }
+        hw_arg = hardware_class.strip()
+        rp_arg = role_preset.strip()
+        if hw_arg or rp_arg:
+            if hw_arg and hw_arg not in HARDWARE_PRESETS:
+                raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {hw_arg}")
+            if rp_arg and rp_arg not in ROLE_PRESETS:
+                raise HTTPException(status_code=400, detail=f"Unknown role_preset: {rp_arg}")
+            eff_hw = hw_arg or "gps_handheld"
+            guest_profiles = {
+                "guest_device": compose_node_profile(
+                    key="guest_device",
+                    hardware_class=eff_hw,
+                    role_preset=rp_arg or None,
+                    long_name=long_name.strip()[:24] or "SC Guest Device",
+                    short_name=short_name.strip()[:4] or "SCG1",
+                )
+            }
+        else:
+            guest_profiles = {
+                "guest_gps": NodeProfile(
+                    key="guest_gps",
+                    label="Convoy Guest (with GPS — T-Beam / T-Echo / T114)",
+                    hw_summary="GPS-equipped radio (LilyGO T-Beam, T-Echo, T-Deck Plus, Heltec T114)",
+                    vehicle_role="Guest Vehicle / Convoy Member • CLIENT + ATAK",
+                    hardware_class="gps_handheld",
+                    role_preset="client",
+                    cadence="normal",
+                    long_name=(long_name.strip()[:24] or "SC Guest Vehicle"),
+                    short_name=(short_name.strip()[:4] or "SCG1"),
+                    role="CLIENT",
+                    rebroadcast_mode="ALL",
+                    secure_rebroadcast_mode="LOCAL_ONLY",
+                    tx_power=0,
+                    rx_boosted_gain=True,
+                    has_gps=True,
+                    gps_mode="ENABLED",
+                    gps_update_interval=30,
+                    smart_min_dist=100,
+                    smart_min_interval=30,
+                    position_broadcast_secs=900,
+                    device_telemetry_interval=1800,
+                    neighbor_info_lora=True,
+                    neighbor_info_interval=14400,
+                    store_forward_server=False,
+                    tak_role="TeamMember",
+                    tak_team="Blue",
+                    screen_on_secs=60,
+                    wifi_enabled_default=False,
+                    range_test_supported=False,
+                    advisories=[
+                        "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+                        "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
+                        "After provisioning, send your !xxxxxxxx Node ID to the convoy lead so you can be added as a Favorite on the lead relay node.",
+                    ],
+                ),
+                "guest_nogps": NodeProfile(
+                    key="guest_nogps",
+                    label="Convoy Guest (no GPS — LoRa32 / MeshPocket)",
+                    hw_summary="No onboard GPS (LilyGO TTGO LoRa32 / T3-S3, base T-Deck, Heltec MeshPocket)",
+                    vehicle_role="Guest Pocket / Phone-GPS Node • CLIENT_MUTE",
+                    hardware_class="no_gps",
+                    role_preset="client_mute",
+                    cadence="normal",
+                    long_name=(long_name.strip()[:24] or "SC Guest Pocket"),
+                    short_name=(short_name.strip()[:4] or "SCG2"),
+                    role="CLIENT_MUTE",
+                    rebroadcast_mode="ALL",
+                    secure_rebroadcast_mode="LOCAL_ONLY",
+                    tx_power=0,
+                    rx_boosted_gain=True,
+                    has_gps=False,
+                    gps_mode="NOT_PRESENT",
+                    gps_update_interval=0,
+                    smart_min_dist=100,
+                    smart_min_interval=30,
+                    position_broadcast_secs=900,
+                    device_telemetry_interval=1800,
+                    neighbor_info_lora=False,
+                    neighbor_info_interval=14400,
+                    store_forward_server=False,
+                    tak_role="TeamMember",
+                    tak_team="Cyan",
+                    screen_on_secs=60,
+                    wifi_enabled_default=False,
+                    range_test_supported=False,
+                    advisories=[
+                        "Enable 'Provide phone location to mesh' in the Meshtastic app (Precise + Allow all the time).",
+                        "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+                        "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
+                    ],
+                ),
+            }
         guest_bp = FleetBlueprint(
             region=src.region,
             mode=src.mode,
