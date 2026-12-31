@@ -1,0 +1,117 @@
+{
+  "source_repo": "gavin2n/morocco-2027",
+  "source_pages": "https://gavin2n.github.io/morocco-2027/",
+  "updated_at": "2026-12-31T13:21:33.071074+00:00",
+  "routes": [
+    {
+      "id": "Morocco_2027_OSM_Hybrid_v3.gpx",
+      "label": "Option 3 \u2014 Grand Sahara Hybrid v3",
+      "short_label": "Hybrid v3 (Best)",
+      "color": "#e09f3e",
+      "default_visible": true,
+      "tier": "Primary",
+      "provenance": "Eastern/Chigaga sand + MO4 F6 (KM218 S, avoiding military SE) + Boujdour \u2192 Dakhla",
+      "source_repo": "gavin2n/morocco-2027",
+      "source_url": "https://raw.githubusercontent.com/gavin2n/morocco-2027/main/Morocco_2027_OSM_Hybrid_v3.gpx",
+      "tracks": 18,
+      "waypoints": 57,
+      "points": 3608,
+      "distance_km": 6589.1,
+      "bbox": [
+        22.05449,
+        -16.7474,
+        35.8795,
+        -3.97261
+      ],
+      "size_bytes": 249344
+    },
+    {
+      "id": "Morocco_2027_OSM_Max_Sand.gpx",
+      "label": "Option 2 \u2014 Max-Sand Variant",
+      "short_label": "Max Sand",
+      "color": "#e07a5f",
+      "default_visible": false,
+      "tier": "Variant",
+      "provenance": "Zero F6 frontier gamble; dunes, oueds, and lagoons focus",
+      "source_repo": "gavin2n/morocco-2027",
+      "source_url": "https://raw.githubusercontent.com/gavin2n/morocco-2027/main/Morocco_2027_OSM_Max_Sand.gpx",
+      "tracks": 16,
+      "waypoints": 53,
+      "points": 3205,
+      "distance_km": 5842.7,
+      "bbox": [
+        22.05449,
+        -16.7474,
+        35.8795,
+        -3.97261
+      ],
+      "size_bytes": 221359
+    },
+    {
+      "id": "Morocco_2027_OSM_Master_Expedition.gpx",
+      "label": "Option 1 \u2014 Baseline v2 (MO4 F6)",
+      "short_label": "Baseline v2",
+      "color": "#4ea8de",
+      "default_visible": false,
+      "tier": "Variant",
+      "provenance": "Original expedition master with MO4 F6 photo-verified correction",
+      "source_repo": "gavin2n/morocco-2027",
+      "source_url": "https://raw.githubusercontent.com/gavin2n/morocco-2027/main/Morocco_2027_OSM_Master_Expedition.gpx",
+      "tracks": 15,
+      "waypoints": 54,
+      "points": 2958,
+      "distance_km": 5389.7,
+      "bbox": [
+        22.05449,
+        -16.7474,
+        35.8795,
+        -4.36261
+      ],
+      "size_bytes": 205427
+    },
+    {
+      "id": "Morocco_Overland_Chris_Scott_OSM_Appendix.gpx",
+      "label": "Chris Scott / TMT v4.13 / H.A.T Atlas (112 Routes)",
+      "short_label": "MO/TMT/HAT Atlas",
+      "color": "#52b788",
+      "default_visible": false,
+      "tier": "Atlas",
+      "provenance": "TMT v4.13 + H.A.T v2.27 + MO4 Photo-Verified + MO3/MO4 OSM Corridors",
+      "source_repo": "gavin2n/morocco-2027",
+      "source_url": "https://raw.githubusercontent.com/gavin2n/morocco-2027/main/Morocco_Overland_Chris_Scott_OSM_Appendix.gpx",
+      "tracks": 112,
+      "waypoints": 32,
+      "points": 10315,
+      "distance_km": 16691.8,
+      "bbox": [
+        22.05449,
+        -16.7474,
+        35.8795,
+        -1.22787
+      ],
+      "size_bytes": 740688
+    },
+    {
+      "id": "Dakhla_Challenge_2012.gpx",
+      "label": "Route 4 Ref \u2014 Dakhla Challenge 2012 (Midelt\u2192Foum Zguid)",
+      "short_label": "Dakhla 2012 Ref",
+      "color": "#f4c95d",
+      "default_visible": false,
+      "tier": "Reference",
+      "provenance": "7-day historical GPS reference track (not to Dakhla; Day 5 has abandoned track)",
+      "source_repo": "gavin2n/morocco-2027",
+      "source_url": "https://raw.githubusercontent.com/gavin2n/morocco-2027/main/Dakhla_Challenge_2012.gpx",
+      "tracks": 7,
+      "waypoints": 0,
+      "points": 2733,
+      "distance_km": 811.8,
+      "bbox": [
+        29.82431,
+        -6.87081,
+        32.70005,
+        -4.74661
+      ],
+      "size_bytes": 228481
+    }
+  ]
+}

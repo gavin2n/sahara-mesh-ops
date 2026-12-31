@@ -141,17 +141,22 @@ export class ConvoyMap {
 
   registerTileSources(sources, selectEl) {
     this.tileSources = sources || [];
-    if (!selectEl) return;
-    // Remove previous dynamic local options
+    if (!selectEl) return null;
     Array.from(selectEl.querySelectorAll('option[data-local="1"]')).forEach((o) => o.remove());
     const first = selectEl.querySelector('option');
+    let preferred = null;
     for (const src of this.tileSources) {
       const opt = document.createElement('option');
       opt.value = `local:${src.id}`;
-      opt.textContent = `Offline: ${src.name} (${src.type.toUpperCase()})`;
+      const label = src.id === 'morocco_opentopo'
+        ? `Offline: OpenTopoMap (z${src.minzoom}-${src.maxzoom})`
+        : `Offline: ${src.name} (${src.type.toUpperCase()})`;
+      opt.textContent = label;
       opt.dataset.local = '1';
       selectEl.insertBefore(opt, first ? first.nextSibling : null);
+      if (src.id === 'morocco_opentopo') preferred = opt.value;
     }
+    return preferred;
   }
 
   setBaseLayer(choice) {
@@ -160,6 +165,8 @@ export class ConvoyMap {
       this.map.removeLayer(this.baseLayer);
       this.baseLayer = null;
     }
+    const emptyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
     if (choice === 'offline_graticule') {
       if (!this.map.hasLayer(this.offlineGridLayer)) this.offlineGridLayer.addTo(this.map);
       return;
@@ -167,12 +174,25 @@ export class ConvoyMap {
     if (choice.startsWith('local:')) {
       const id = choice.slice(6);
       const src = this.tileSources.find((s) => s.id === id);
+      // Keep Sahara graticule underneath transparent gaps outside the corridor
+      if (!this.map.hasLayer(this.offlineGridLayer)) this.offlineGridLayer.addTo(this.map);
       this.baseLayer = L.tileLayer(`/api/tiles/${encodeURIComponent(id)}/{z}/{x}/{y}`, {
-        minZoom: src ? src.minzoom : 0,
-        maxZoom: src ? src.maxzoom : 16,
-        attribution: `Local ${id}`,
+        minZoom: src ? Math.max(0, src.minzoom - 1) : 0,
+        maxNativeZoom: src ? src.maxzoom : 10,
+        maxZoom: 16,
+        errorTileUrl: emptyPng,
+        attribution: '© OpenStreetMap, SRTM | © OpenTopoMap (CC-BY-SA)',
       }).addTo(this.map);
-      if (this.map.hasLayer(this.offlineGridLayer)) this.map.removeLayer(this.offlineGridLayer);
+      return;
+    }
+    if (choice === 'opentopo_live') {
+      if (!this.map.hasLayer(this.offlineGridLayer)) this.offlineGridLayer.addTo(this.map);
+      this.baseLayer = L.tileLayer('/api/tiles/opentopo-live/{z}/{x}/{y}', {
+        minZoom: 4,
+        maxZoom: 16,
+        errorTileUrl: emptyPng,
+        attribution: '© OpenStreetMap, SRTM | © OpenTopoMap (Auto-Cached)',
+      }).addTo(this.map);
       return;
     }
     if (choice === 'online_osm') {
@@ -317,23 +337,34 @@ export class ConvoyMap {
     }
   }
 
+  fitBbox(bbox) {
+    if (!this.map || !bbox || bbox.length !== 4) return;
+    const [south, west, north, east] = bbox;
+    this.map.fitBounds([[south, west], [north, east]], { padding: [24, 24], maxZoom: 13 });
+  }
+
   renderTrackOverlays(tracks) {
     if (!this.map) return;
     this.overlayLayer.clearLayers();
     for (const tr of tracks || []) {
-      if (!tr.geojson) continue;
+      if (!tr.geojson || !tr.visible) continue;
+      const color = tr.color || '#e09f3e';
+      const weight = tr.tier === 'Primary' ? 3.2 : (tr.tier === 'Atlas' ? 1.8 : 2.5);
       L.geoJSON(tr.geojson, {
-        style: { color: '#e5a14d', weight: 2.5, opacity: 0.78, dashArray: '8 4' },
+        style: { color, weight, opacity: tr.tier === 'Atlas' ? 0.65 : 0.88 },
         pointToLayer: (feat, latlng) => L.circleMarker(latlng, {
-          radius: 5,
-          color: '#111',
-          fillColor: '#e5a14d',
+          radius: tr.tier === 'Atlas' ? 3.5 : 4.5,
+          color: '#111418',
+          fillColor: color,
           fillOpacity: 0.9,
           weight: 1,
         }),
         onEachFeature: (feat, layer) => {
-          const n = (feat.properties && feat.properties.name) || tr.filename;
-          layer.bindPopup(`<strong>${escapeHtml(n)}</strong><br/><span style="font-size:11px;">${escapeHtml(tr.filename)}</span>`);
+          const n = (feat.properties && feat.properties.name) || tr.label || tr.filename;
+          layer.bindPopup(
+            `<div style="font-size:11.5px;"><strong>${escapeHtml(n)}</strong><br/>` +
+            `<span style="font-family:monospace;opacity:0.8;">${escapeHtml(tr.short_label || tr.filename)}</span></div>`
+          );
         },
       }).addTo(this.overlayLayer);
     }

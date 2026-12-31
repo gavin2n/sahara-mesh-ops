@@ -1,15 +1,38 @@
-"""Offline MBTiles/XYZ raster tile server and GPX/KML route overlay parser."""
+"""Offline MBTiles/XYZ raster tile server and bundled/uploaded GPX/KML route catalog."""
 from __future__ import annotations
 
+import json
+import math
 import re
+import shutil
 import sqlite3
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_TILES_DIR = Path(__file__).resolve().parent.parent / "data" / "tiles"
-DEFAULT_TRACKS_DIR = Path(__file__).resolve().parent.parent / "data" / "tracks"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TILES_DIR = REPO_ROOT / "data" / "tiles"
+DEFAULT_TRACKS_DIR = REPO_ROOT / "data" / "tracks"
+DEFAULT_ROUTES_DIR = REPO_ROOT / "routes"
+DEFAULT_STARTER_MBTILES = REPO_ROOT / "assets" / "morocco_opentopo_starter.mbtiles"
+DEFAULT_ACTIVE_OPENTOPO = DEFAULT_TILES_DIR / "morocco_opentopo.mbtiles"
+
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_GEOJSON_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def ensure_starter_mbtiles(
+    starter_path: Optional[Path] = None,
+    tiles_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Copy pre-bundled Morocco OpenTopoMap starter pack into data/tiles/ on first run."""
+    src = Path(starter_path) if starter_path else DEFAULT_STARTER_MBTILES
+    dst_dir = Path(tiles_dir) if tiles_dir else DEFAULT_TILES_DIR
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / "morocco_opentopo.mbtiles"
+    if not dst.exists() and src.exists():
+        shutil.copy2(src, dst)
+    return dst if dst.exists() else None
 
 
 def _mbtiles_meta(path: Path) -> Dict[str, Any]:
@@ -22,6 +45,7 @@ def _mbtiles_meta(path: Path) -> Dict[str, Any]:
         "maxzoom": 14,
         "bounds": None,
         "filename": path.name,
+        "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
     }
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -40,14 +64,17 @@ def _mbtiles_meta(path: Path) -> Dict[str, Any]:
                     info["bounds"] = [float(x) for x in v.split(",")]
                 except ValueError:
                     pass
+        cnt_row = cur.execute("SELECT COUNT(*) FROM tiles").fetchone()
+        info["tile_count"] = int(cnt_row[0]) if cnt_row else 0
         conn.close()
     except sqlite3.Error:
-        pass
+        info["tile_count"] = 0
     return info
 
 
 def list_tile_sources(tiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     base = Path(tiles_dir) if tiles_dir else DEFAULT_TILES_DIR
+    ensure_starter_mbtiles(tiles_dir=base)
     if not base.exists():
         return []
     sources: List[Dict[str, Any]] = []
@@ -55,7 +82,6 @@ def list_tile_sources(tiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
         sources.append(_mbtiles_meta(p))
     for p in sorted(base.iterdir()):
         if p.is_dir() and not p.name.startswith("."):
-            # Check if contains numeric zoom subfolders
             zooms = [int(d.name) for d in p.iterdir() if d.is_dir() and d.name.isdigit()]
             if zooms:
                 sources.append(
@@ -120,6 +146,49 @@ def get_tile(
 
 def _strip_ns(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _geojson_stats(geo: Dict[str, Any]) -> Dict[str, Any]:
+    lats: List[float] = []
+    lons: List[float] = []
+    tracks = 0
+    waypoints = 0
+    total_km = 0.0
+    for feat in geo.get("features") or []:
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type")
+        coords = geom.get("coordinates") or []
+        if gtype == "Point" and len(coords) >= 2:
+            waypoints += 1
+            lons.append(float(coords[0]))
+            lats.append(float(coords[1]))
+        elif gtype == "LineString" and len(coords) >= 2:
+            tracks += 1
+            prev = None
+            for c in coords:
+                lo, la = float(c[0]), float(c[1])
+                lons.append(lo)
+                lats.append(la)
+                if prev is not None:
+                    total_km += _haversine_km(prev[0], prev[1], la, lo)
+                prev = (la, lo)
+    bbox = [round(min(lats), 5), round(min(lons), 5), round(max(lats), 5), round(max(lons), 5)] if lats else None
+    return {
+        "feature_count": len(geo.get("features") or []),
+        "tracks": tracks,
+        "waypoints": waypoints,
+        "distance_km": round(total_km, 1),
+        "bbox": bbox,
+    }
 
 
 def parse_gpx_to_geojson(xml_text: str, name: str = "GPX Route") -> Dict[str, Any]:
@@ -230,6 +299,142 @@ def parse_kml_to_geojson(xml_text: str, name: str = "KML Layer") -> Dict[str, An
     return {"type": "FeatureCollection", "name": name, "features": features}
 
 
+def _load_parsed_file(path: Path) -> Dict[str, Any]:
+    key = str(path.resolve())
+    mtime = path.stat().st_mtime
+    cached = _GEOJSON_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    text = path.read_text(encoding="utf-8", errors="replace")
+    geo = parse_kml_to_geojson(text, name=path.name) if path.suffix.lower() == ".kml" else parse_gpx_to_geojson(text, name=path.name)
+    _GEOJSON_CACHE[key] = (mtime, geo)
+    return geo
+
+
+def _load_route_manifest(routes_dir: Path) -> Dict[str, Dict[str, Any]]:
+    manifest_file = routes_dir / "manifest.json"
+    if not manifest_file.exists():
+        return {}
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        return {r["id"]: r for r in (data.get("routes") or []) if "id" in r}
+    except Exception:
+        return {}
+
+
+def resolve_track_path(
+    track_id: str,
+    routes_dir: Optional[Path] = None,
+    tracks_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    if "/" in track_id or "\\" in track_id or ".." in track_id:
+        return None
+    rdir = Path(routes_dir) if routes_dir else DEFAULT_ROUTES_DIR
+    tdir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
+    for base in (rdir, tdir):
+        if base.exists():
+            cand = (base / track_id).resolve()
+            if cand.parent == base.resolve() and cand.exists():
+                return cand
+    return None
+
+
+def list_track_catalog(
+    routes_dir: Optional[Path] = None,
+    tracks_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Return lightweight metadata for bundled Morocco 2027 routes and user-uploaded tracks."""
+    rdir = Path(routes_dir) if routes_dir else DEFAULT_ROUTES_DIR
+    tdir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
+    manifest = _load_route_manifest(rdir)
+    catalog: List[Dict[str, Any]] = []
+    seen = set()
+
+    # Ordered manifest entries first
+    for rid, meta in manifest.items():
+        p = rdir / rid
+        if not p.exists():
+            continue
+        seen.add(rid)
+        catalog.append(
+            {
+                "id": rid,
+                "filename": rid,
+                "label": meta.get("label") or rid,
+                "short_label": meta.get("short_label") or rid,
+                "color": meta.get("color") or "#e09f3e",
+                "default_visible": bool(meta.get("default_visible", False)),
+                "tier": meta.get("tier") or "Route",
+                "provenance": meta.get("provenance") or "",
+                "bundled": True,
+                "tracks": meta.get("tracks", 0),
+                "waypoints": meta.get("waypoints", 0),
+                "distance_km": meta.get("distance_km", 0.0),
+                "bbox": meta.get("bbox"),
+                "size_bytes": p.stat().st_size,
+            }
+        )
+
+    # Any extra GPX/KML in routes/ not in manifest
+    if rdir.exists():
+        for p in sorted(rdir.iterdir()):
+            if p.is_file() and p.suffix.lower() in (".gpx", ".kml") and p.name not in seen:
+                geo = _load_parsed_file(p)
+                st = _geojson_stats(geo)
+                catalog.append(
+                    {
+                        "id": p.name,
+                        "filename": p.name,
+                        "label": p.stem.replace("_", " "),
+                        "short_label": p.stem[:20],
+                        "color": "#e09f3e",
+                        "default_visible": False,
+                        "tier": "Bundled",
+                        "provenance": "",
+                        "bundled": True,
+                        **st,
+                        "size_bytes": p.stat().st_size,
+                    }
+                )
+
+    # User-uploaded tracks in data/tracks/
+    if tdir.exists():
+        for p in sorted(tdir.iterdir()):
+            if p.is_file() and p.suffix.lower() in (".gpx", ".kml"):
+                try:
+                    geo = _load_parsed_file(p)
+                    st = _geojson_stats(geo)
+                    catalog.append(
+                        {
+                            "id": p.name,
+                            "filename": p.name,
+                            "label": p.name,
+                            "short_label": p.stem[:20],
+                            "color": "#f59e0b",
+                            "default_visible": True,
+                            "tier": "Uploaded",
+                            "provenance": "User uploaded GPX/KML overlay",
+                            "bundled": False,
+                            **st,
+                            "size_bytes": p.stat().st_size,
+                        }
+                    )
+                except Exception:
+                    continue
+    return catalog
+
+
+def get_track_geojson(
+    track_id: str,
+    routes_dir: Optional[Path] = None,
+    tracks_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    path = resolve_track_path(track_id, routes_dir=routes_dir, tracks_dir=tracks_dir)
+    if not path:
+        return None
+    return _load_parsed_file(path)
+
+
 def save_and_parse_track(
     filename: str,
     content_bytes: bytes,
@@ -240,26 +445,14 @@ def save_and_parse_track(
     safe_name = _SAFE_RE.sub("_", Path(filename).name).strip("_") or "route.gpx"
     out_path = target_dir / safe_name
     out_path.write_bytes(content_bytes)
-    text = content_bytes.decode("utf-8", errors="replace")
-    lower = safe_name.lower()
-    if lower.endswith(".kml"):
-        geo = parse_kml_to_geojson(text, name=safe_name)
-    else:
-        geo = parse_gpx_to_geojson(text, name=safe_name)
-    return {"filename": safe_name, "geojson": geo}
+    geo = _load_parsed_file(out_path)
+    return {"id": safe_name, "filename": safe_name, "geojson": geo, **_geojson_stats(geo)}
 
 
 def list_saved_tracks(tracks_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
-    target_dir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
-    if not target_dir.exists():
-        return []
+    """Back-compat helper listing catalog entries with geojson attached."""
     out = []
-    for p in sorted(target_dir.iterdir()):
-        if p.is_file() and p.suffix.lower() in (".gpx", ".kml"):
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-                geo = parse_kml_to_geojson(text, name=p.name) if p.suffix.lower() == ".kml" else parse_gpx_to_geojson(text, name=p.name)
-                out.append({"filename": p.name, "feature_count": len(geo["features"]), "geojson": geo})
-            except Exception:
-                continue
+    for item in list_track_catalog(tracks_dir=tracks_dir):
+        geo = get_track_geojson(item["id"], tracks_dir=tracks_dir)
+        out.append({**item, "geojson": geo, "feature_count": len((geo or {}).get("features") or [])})
     return out

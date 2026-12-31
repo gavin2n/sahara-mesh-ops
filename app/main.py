@@ -42,9 +42,42 @@ from .profiles import (
     load_blueprint,
     save_blueprint,
 )
-from .tiles import get_tile, list_saved_tracks, list_tile_sources, save_and_parse_track
+from .tiles import (
+    DEFAULT_TILES_DIR,
+    ensure_starter_mbtiles,
+    get_tile,
+    get_track_geojson,
+    list_tile_sources,
+    list_track_catalog,
+    resolve_track_path,
+    save_and_parse_track,
+)
+from .tile_downloader import (
+    TileDownloadManager,
+    estimate_tile_plan,
+    extract_points_from_gpx,
+    fetch_and_cache_opentopo,
+    plan_corridor_tiles,
+)
+from pydantic import BaseModel, Field
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+DOCS_DIR = REPO_ROOT / "docs"
+
+DOC_META = [
+    ("README", "Field Manual Index", "60-second fleet cheat sheet & top Meshtastic 2.8 gotchas"),
+    ("RADIO_ARCHITECTURE", "Radio Architecture & Why", "EU_868, Private Ch 0, Mode A/B, EU 10% airtime budget, security"),
+    ("DEVICE_SETTINGS", "Per-Device Settings Matrix", "Exact settings & rationale for V4, T114×2, MeshPocket & RAK Tag"),
+    ("ATAK_AND_OFFLINE_MAPS", "ATAK 2.8, Routes & Topo Maps", "Local TAK Server, Morocco 2027 GPXs & Offline OpenTopoMap"),
+]
+
+
+class TilePlanRequest(BaseModel):
+    route_ids: List[str] = Field(default_factory=lambda: ["Morocco_2027_OSM_Hybrid_v3.gpx"])
+    minzoom: int = Field(default=10, ge=5, le=13)
+    maxzoom: int = Field(default=11, ge=5, le=13)
+    pad: int = Field(default=0, ge=0, le=1)
 
 
 class WebSocketHub:
@@ -93,20 +126,28 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         event_cb=ws_hub.broadcast_threadsafe,
     )
 
+    tiles_dir = (data_dir / "tiles") if data_dir else DEFAULT_TILES_DIR
+    active_opentopo_path = ensure_starter_mbtiles(tiles_dir=tiles_dir) or (tiles_dir / "morocco_opentopo.mbtiles")
+    tile_dl = TileDownloadManager(active_opentopo_path)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         ws_hub.bind_loop(asyncio.get_running_loop())
+        ensure_starter_mbtiles(tiles_dir=tiles_dir)
         if start_demo:
             radio.connect("demo")
         yield
+        tile_dl.cancel()
         radio.disconnect()
         db.close()
 
-    app = FastAPI(title="Sahara Mesh Ops", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Sahara Mesh Ops", version="1.1.0", lifespan=lifespan)
     app.state.db = db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
     app.state.bp_path = bp_path
+    app.state.tile_dl = tile_dl
+    app.state.tiles_dir = tiles_dir
 
     # ---------------- Core Status & Connections ----------------
 
@@ -443,15 +484,53 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             )
         raise HTTPException(status_code=404, detail=f"Unknown export kind: {kind}")
 
-    # ---------------- Offline Tiles & GPX/KML Tracks ----------------
+    # ---------------- Offline Tiles, OpenTopoMap & Expedition Routes ----------------
+
+    def _plan_tiles_from_request(req: TilePlanRequest) -> List[tuple[int, int, int]]:
+        minz = min(req.minzoom, req.maxzoom)
+        maxz = max(req.minzoom, req.maxzoom)
+        pts: List[tuple[float, float]] = []
+        for rid in req.route_ids:
+            p = resolve_track_path(rid)
+            if p and p.suffix.lower() == ".gpx":
+                pts.extend(extract_points_from_gpx(p))
+        if not pts:
+            raise HTTPException(status_code=400, detail="No GPX route points found for selected route(s).")
+        return plan_corridor_tiles(pts, minz, maxz, pad=req.pad)
 
     @app.get("/api/tiles/sources")
     def api_tile_sources() -> Dict[str, Any]:
-        return {"sources": list_tile_sources()}
+        return {"sources": list_tile_sources(tiles_dir=tiles_dir)}
+
+    @app.get("/api/tiles/opentopo/status")
+    def api_opentopo_status() -> Dict[str, Any]:
+        ensure_starter_mbtiles(tiles_dir=tiles_dir)
+        return tile_dl.status()
+
+    @app.post("/api/tiles/opentopo/estimate")
+    def api_opentopo_estimate(req: TilePlanRequest) -> Dict[str, Any]:
+        planned = _plan_tiles_from_request(req)
+        return estimate_tile_plan(planned, mbtiles_path=active_opentopo_path)
+
+    @app.post("/api/tiles/opentopo/download")
+    def api_opentopo_download(req: TilePlanRequest) -> Dict[str, Any]:
+        planned = _plan_tiles_from_request(req)
+        return tile_dl.start(planned)
+
+    @app.post("/api/tiles/opentopo/cancel")
+    def api_opentopo_cancel() -> Dict[str, Any]:
+        return tile_dl.cancel()
+
+    @app.get("/api/tiles/opentopo-live/{z}/{x}/{y}")
+    def api_opentopo_live(z: int, x: int, y: int) -> Response:
+        data = fetch_and_cache_opentopo(z, x, y, active_opentopo_path)
+        if not data:
+            raise HTTPException(status_code=404, detail="Tile unavailable")
+        return Response(content=data, media_type="image/png")
 
     @app.get("/api/tiles/{source}/{z}/{x}/{y}")
     def api_tile(source: str, z: int, x: int, y: int) -> Response:
-        res = get_tile(source, z, x, y)
+        res = get_tile(source, z, x, y, tiles_dir=tiles_dir)
         if not res:
             raise HTTPException(status_code=404, detail="Tile not found")
         data, mime = res
@@ -459,7 +538,24 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.get("/api/tracks")
     def api_list_tracks() -> Dict[str, Any]:
-        return {"tracks": list_saved_tracks()}
+        return {"tracks": list_track_catalog()}
+
+    @app.get("/api/tracks/{track_id}/geojson")
+    def api_track_geojson(track_id: str) -> Dict[str, Any]:
+        geo = get_track_geojson(track_id)
+        if geo is None:
+            raise HTTPException(status_code=404, detail="Track not found")
+        return geo
+
+    @app.post("/api/tracks/sync-morocco")
+    def api_sync_morocco_routes() -> Dict[str, Any]:
+        try:
+            from scripts.import_morocco_routes import sync_morocco_routes
+
+            manifest = sync_morocco_routes()
+            return {"ok": True, "count": len(manifest["routes"]), "updated_at": manifest["updated_at"]}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to sync Morocco routes: {exc}")
 
     @app.post("/api/tracks/upload")
     async def api_upload_track(file: UploadFile = File(...)) -> Dict[str, Any]:
@@ -471,6 +567,28 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             return {"ok": True, **parsed}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to parse track: {exc}")
+
+    # ---------------- Offline Field Docs ----------------
+
+    @app.get("/api/docs")
+    def api_list_docs() -> Dict[str, Any]:
+        items = []
+        for slug, title, summary in DOC_META:
+            p = DOCS_DIR / f"{slug}.md"
+            if p.exists():
+                items.append({"slug": slug, "title": title, "summary": summary, "filename": p.name})
+        return {"docs": items}
+
+    @app.get("/api/docs/{slug}")
+    def api_get_doc(slug: str) -> Dict[str, Any]:
+        if "/" in slug or "\\" in slug or ".." in slug:
+            raise HTTPException(status_code=400, detail="Invalid doc slug.")
+        clean = slug[:-3] if slug.lower().endswith(".md") else slug
+        p = (DOCS_DIR / f"{clean}.md").resolve()
+        if p.parent != DOCS_DIR.resolve() or not p.exists():
+            raise HTTPException(status_code=404, detail="Doc not found.")
+        meta = next((m for m in DOC_META if m[0] == clean), (clean, clean, ""))
+        return {"slug": clean, "title": meta[1], "summary": meta[2], "markdown": p.read_text(encoding="utf-8")}
 
     # ---------------- WebSocket Live Stream ----------------
 

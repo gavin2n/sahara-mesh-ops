@@ -46,6 +46,7 @@
       <button class="tab-btn" data-tab="setup">Fleet Setup</button>
       <button class="tab-btn" data-tab="vault">Backups &amp; Mode</button>
       <button class="tab-btn" data-tab="tools">Packet Log &amp; Tools</button>
+      <button class="tab-btn" data-tab="docs">Field Docs</button>
     </nav>
 
     <main class="main-content">
@@ -98,6 +99,7 @@
                 <label for="map-base-select">Base Map Source</label>
                 <select id="map-base-select">
                   <option value="offline_graticule">Offline Sahara Graticule</option>
+                  <option value="opentopo_live">OpenTopoMap Live + Cache</option>
                   <option value="online_osm">Online OSM (internet)</option>
                   <option value="online_sat">Online Satellite (internet)</option>
                 </select>
@@ -110,12 +112,48 @@
             </div>
 
             <div class="panel">
-              <div class="panel-title">Planned Route Overlay</div>
-              <div id="track-dropzone" class="drop-zone">
-                Drop <strong>.GPX</strong> or <strong>.KML</strong> route here<br />or click to browse
+              <div class="panel-title">
+                <span>Morocco 2027 Routes</span>
+                <button id="btn-sync-morocco" class="btn btn-sm" style="padding:2px 7px;font-size:10.5px;">Sync</button>
+              </div>
+              <div id="routes-toggle-list" style="max-height:220px;overflow-y:auto;"></div>
+              <div id="track-dropzone" class="drop-zone mt-2" style="padding:8px;">
+                Drop custom <strong>.GPX</strong> / <strong>.KML</strong> or click
                 <input type="file" id="track-file-input" accept=".gpx,.kml" style="display:none;" />
               </div>
-              <div id="saved-tracks-list" class="mt-2 small text-muted"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">
+                <span>Offline OpenTopoMap Pack</span>
+                <span id="otm-size-badge" class="badge info">—</span>
+              </div>
+              <div id="otm-pack-summary" class="small mono text-muted mb-2">Loading tile stats…</div>
+              <div class="form-row">
+                <label for="otm-scope">Extend Corridor Routes</label>
+                <select id="otm-scope">
+                  <option value="hybrid">Hybrid v3 (Recommended)</option>
+                  <option value="main4">Main 4 Expedition Routes</option>
+                  <option value="all5">All 5 Morocco Routes + Atlas</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="otm-maxzoom">Target Max Zoom</label>
+                <select id="otm-maxzoom">
+                  <option value="10">z10 (~regional topo)</option>
+                  <option value="11" selected>z11 (detailed dunes/passes)</option>
+                  <option value="12">z12 (very sharp — larger pack)</option>
+                </select>
+              </div>
+              <div id="otm-estimate" class="small mono text-muted mb-2"></div>
+              <div class="inline-row">
+                <button id="btn-otm-download" class="btn btn-primary btn-sm" style="flex:1;justify-content:center;">Download / Extend</button>
+                <button id="btn-otm-cancel" class="btn btn-danger btn-sm" style="display:none;">Stop</button>
+              </div>
+              <div id="otm-progress-wrap" class="mt-2" style="display:none;">
+                <div class="bar-track"><div id="otm-progress-bar" class="bar-fill" style="width:0%"></div></div>
+                <div id="otm-progress-text" class="small mono text-muted mt-2"></div>
+              </div>
             </div>
 
             <div class="panel">
@@ -123,9 +161,6 @@
               <div class="inline-row">
                 <a class="btn btn-sm" href="/api/exports/gpx" style="flex:1;justify-content:center;text-decoration:none;">GPX</a>
                 <a class="btn btn-sm" href="/api/exports/kml" style="flex:1;justify-content:center;text-decoration:none;">ATAK KML</a>
-              </div>
-              <div class="small text-muted mt-2">
-                Drop <code>.mbtiles</code> packs or XYZ folders inside <code>data/tiles/</code> to enable offline satellite/topo imagery.
               </div>
             </div>
 
@@ -482,6 +517,25 @@
               <div class="panel-title" style="margin-bottom:6px;">Decoded Packet Inspector</div>
               <pre id="packet-inspector" class="code-view" style="max-height:170px;">Click any packet row above to inspect decoded JSON fields.</pre>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 6: FIELD DOCS ==================== -->
+      <section id="tab-docs" class="tab-panel">
+        <div class="section-header">
+          <h2>Offline Field Docs &amp; Settings Rationale</h2>
+          <span class="meta">Mirrors docs/*.md inside gavin2n/sahara-mesh-ops</span>
+        </div>
+        <div class="docs-layout">
+          <div class="panel">
+            <div class="panel-title">Documentation Pages</div>
+            <div id="docs-nav" class="doc-nav"></div>
+          </div>
+          <div class="panel">
+            <article id="docs-content" class="md-body">
+              <p class="text-muted">Select a documentation page on the left.</p>
+            </article>
           </div>
         </div>
       </section>

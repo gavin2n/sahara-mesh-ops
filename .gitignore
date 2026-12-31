@@ -18,6 +18,9 @@ data/tiles/*.mbtiles
 data/tiles/*.sqlite
 data/tracks/*
 !data/tracks/.gitkeep
+!assets/morocco_opentopo_starter.mbtiles
+!routes/*.gpx
+!routes/manifest.json
 data/*.db
 data/*.db-wal
 data/*.db-shm

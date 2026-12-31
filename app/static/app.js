@@ -1,5 +1,6 @@
 /* Sahara Mesh Ops — Main ES6 Frontend Controller */
 import { ConvoyMap, snrColor } from './map.js';
+import { renderMarkdown } from './markdown.js';
 
 const state = {
   status: null,
@@ -16,9 +17,34 @@ const state = {
   rangePoints: [],
   backups: [],
   tracks: [],
+  routeGeojsonCache: {},
+  routeVisible: {},
+  preferredBase: null,
+  mapBaseApplied: false,
+  docs: [],
+  activeDoc: 'README',
+  docCache: {},
+  otmPollTimer: null,
   pendingRestoreFile: null,
   ws: null,
   refreshTimer: null,
+};
+
+const OTM_SCOPE_ROUTES = {
+  hybrid: ['Morocco_2027_OSM_Hybrid_v3.gpx'],
+  main4: [
+    'Morocco_2027_OSM_Hybrid_v3.gpx',
+    'Morocco_2027_OSM_Max_Sand.gpx',
+    'Morocco_2027_OSM_Master_Expedition.gpx',
+    'Dakhla_Challenge_2012.gpx',
+  ],
+  all5: [
+    'Morocco_2027_OSM_Hybrid_v3.gpx',
+    'Morocco_2027_OSM_Max_Sand.gpx',
+    'Morocco_2027_OSM_Master_Expedition.gpx',
+    'Morocco_Overland_Chris_Scott_OSM_Appendix.gpx',
+    'Dakhla_Challenge_2012.gpx',
+  ],
 };
 
 const convoyMap = new ConvoyMap('convoy-map');
@@ -76,8 +102,20 @@ function initThemeAndTabs() {
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
       if (target === 'map') {
         convoyMap.init();
+        if (state.preferredBase && !state.mapBaseApplied) {
+          $('map-base-select').value = state.preferredBase;
+          convoyMap.setBaseLayer(state.preferredBase);
+          state.mapBaseApplied = true;
+        }
         convoyMap.invalidate();
+        loadVisibleRouteGeojsons().then(() => renderMap());
         renderMap();
+      } else if (target === 'docs') {
+        if (!state.docs.length) {
+          loadDocsList();
+        } else {
+          openDoc(state.activeDoc);
+        }
       }
     });
   });
@@ -211,15 +249,36 @@ async function refreshAllData() {
   state.blueprint = bpRes.blueprint;
   state.channelUrls = { public: bpRes.channel_url_public, secure: bpRes.channel_url_secure };
   state.tracks = trkRes.tracks || [];
+  for (const t of state.tracks) {
+    if (state.routeVisible[t.id] === undefined) {
+      state.routeVisible[t.id] = Boolean(t.default_visible);
+    }
+  }
   renderStatus();
   renderBlueprintForm();
   renderProfilePicker();
   renderProfileDetail();
   renderChannelQR();
-  convoyMap.registerTileSources(tileRes.sources, $('map-base-select'));
-  renderSavedTracks();
+  const preferred = convoyMap.registerTileSources(tileRes.sources, $('map-base-select'));
+  if (preferred && !state.preferredBase) {
+    state.preferredBase = preferred;
+  }
+  if (state.preferredBase && !state.mapBaseApplied) {
+    $('map-base-select').value = state.preferredBase;
+    if (convoyMap.map) {
+      convoyMap.setBaseLayer(state.preferredBase);
+      state.mapBaseApplied = true;
+    }
+  }
+  renderRoutesList();
+  loadVisibleRouteGeojsons().then(() => {
+    if ($('tab-map').classList.contains('active')) renderMap();
+  });
   await refreshLiveData();
   await refreshBackups();
+  refreshOtmStatus();
+  updateOtmEstimate();
+  loadDocsList();
 }
 
 async function refreshLiveData() {
@@ -412,7 +471,7 @@ function renderTrendCharts() {
   `;
 }
 
-/* ---------- Tab 2: Map ---------- */
+/* ---------- Tab 2: Map, Morocco Routes & Offline OpenTopoMap ---------- */
 function renderMap() {
   convoyMap.init();
   convoyMap.renderData({
@@ -425,16 +484,258 @@ function renderMap() {
     showRange: $('chk-range').checked,
     autoFollow: $('chk-follow').checked,
   });
-  convoyMap.renderTrackOverlays(state.tracks);
+  const mergedTracks = state.tracks.map((t) => ({
+    ...t,
+    visible: Boolean(state.routeVisible[t.id]),
+    geojson: state.routeGeojsonCache[t.id] || null,
+  }));
+  convoyMap.renderTrackOverlays(mergedTracks);
 }
 
-function renderSavedTracks() {
-  const el = $('saved-tracks-list');
+async function ensureRouteGeojson(trackId) {
+  if (state.routeGeojsonCache[trackId]) return state.routeGeojsonCache[trackId];
+  try {
+    const geo = await api(`/api/tracks/${encodeURIComponent(trackId)}/geojson`);
+    state.routeGeojsonCache[trackId] = geo;
+    return geo;
+  } catch (err) {
+    toast(`Failed to load route ${trackId}: ${err.message}`, 'err');
+    return null;
+  }
+}
+
+async function loadVisibleRouteGeojsons() {
+  const needed = state.tracks.filter((t) => state.routeVisible[t.id] && !state.routeGeojsonCache[t.id]);
+  if (!needed.length) return;
+  await Promise.all(needed.map((t) => ensureRouteGeojson(t.id)));
+}
+
+function renderRoutesList() {
+  const el = $('routes-toggle-list');
+  if (!el) return;
   if (!state.tracks.length) {
-    el.textContent = 'No route overlays loaded yet.';
+    el.innerHTML = '<div class="small text-muted">No routes loaded yet.</div>';
     return;
   }
-  el.innerHTML = state.tracks.map((t) => `<div>• <code>${esc(t.filename)}</code> (${t.feature_count} features)</div>`).join('');
+  el.innerHTML = state.tracks.map((t) => {
+    const checked = state.routeVisible[t.id] ? 'checked' : '';
+    const swatch = esc(t.color || '#e09f3e');
+    const title = esc(t.short_label || t.label || t.filename);
+    const meta = `${t.distance_km != null ? `${t.distance_km} km` : '—'} • ${t.tracks || 0} trk`
+      + (t.waypoints ? ` • ${t.waypoints} wpt` : '')
+      + (t.tier ? ` • ${esc(t.tier)}` : '');
+    return `
+      <div class="route-row" title="${esc(t.provenance || t.label || t.filename)}">
+        <div class="route-row-top">
+          <label class="route-row-label">
+            <input type="checkbox" data-route-toggle="${esc(t.id)}" ${checked} />
+            <span class="route-swatch" style="background:${swatch};"></span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</span>
+          </label>
+          <button class="btn btn-sm" style="padding:1px 6px;font-size:10px;" data-route-zoom="${esc(t.id)}" ${t.bbox ? '' : 'disabled'}>Zoom</button>
+        </div>
+        <div class="route-row-meta">${meta}</div>
+      </div>
+    `;
+  }).join('');
+
+  el.querySelectorAll('[data-route-toggle]').forEach((chk) => {
+    chk.addEventListener('change', async () => {
+      const id = chk.dataset.routeToggle;
+      state.routeVisible[id] = chk.checked;
+      if (chk.checked && !state.routeGeojsonCache[id]) {
+        await ensureRouteGeojson(id);
+      }
+      renderMap();
+    });
+  });
+
+  el.querySelectorAll('[data-route-zoom]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.routeZoom;
+      const tr = state.tracks.find((x) => x.id === id);
+      if (!tr || !tr.bbox) return;
+      state.routeVisible[id] = true;
+      const chk = el.querySelector(`[data-route-toggle="${CSS.escape(id)}"]`);
+      if (chk) chk.checked = true;
+      if (!state.routeGeojsonCache[id]) {
+        await ensureRouteGeojson(id);
+      }
+      convoyMap.init();
+      renderMap();
+      convoyMap.fitBbox(tr.bbox);
+    });
+  });
+}
+
+function getOtmPlanPayload() {
+  const scope = $('otm-scope').value || 'hybrid';
+  const maxzoom = Number($('otm-maxzoom').value) || 11;
+  return {
+    route_ids: OTM_SCOPE_ROUTES[scope] || OTM_SCOPE_ROUTES.hybrid,
+    minzoom: Math.min(10, maxzoom),
+    maxzoom,
+    pad: 0,
+  };
+}
+
+function renderOtmStatus(st) {
+  const badge = $('otm-size-badge');
+  const summary = $('otm-pack-summary');
+  const pack = st.pack || {};
+  if (pack.exists && pack.total_tiles > 0) {
+    badge.textContent = `${Number(pack.size_mb || 0).toFixed(1)} MB`;
+    badge.className = 'badge ok';
+    const zRange = pack.minzoom != null && pack.maxzoom != null ? `z${pack.minzoom}–${pack.maxzoom}` : 'empty';
+    summary.textContent = `${pack.total_tiles} tiles • ${zRange} • ${pack.filename || 'morocco_opentopo.mbtiles'}`;
+  } else {
+    badge.textContent = 'Not built';
+    badge.className = 'badge warn';
+    summary.textContent = 'No OpenTopoMap MBTiles pack installed yet.';
+  }
+
+  const progWrap = $('otm-progress-wrap');
+  const dlBtn = $('btn-otm-download');
+  const cancelBtn = $('btn-otm-cancel');
+  if (st.running) {
+    progWrap.style.display = '';
+    dlBtn.disabled = true;
+    cancelBtn.style.display = '';
+    const processed = (st.done || 0) + (st.skipped || 0) + (st.failed || 0);
+    const total = Math.max(1, st.total || 1);
+    const pct = Math.min(100, (processed / total) * 100);
+    $('otm-progress-bar').style.width = `${pct.toFixed(1)}%`;
+    $('otm-progress-text').textContent =
+      `[${processed}/${st.total || 0}] z=${st.current_zoom ?? '—'} • new=${st.done || 0} cached=${st.skipped || 0} fail=${st.failed || 0}`;
+  } else {
+    dlBtn.disabled = false;
+    cancelBtn.style.display = 'none';
+    if (st.finished_at) {
+      progWrap.style.display = '';
+      $('otm-progress-bar').style.width = st.cancelled ? '0%' : '100%';
+      const prefix = st.last_error ? `Error: ${st.last_error}` : (st.cancelled ? 'Cancelled' : 'Complete');
+      $('otm-progress-text').textContent =
+        `${prefix} • new=${st.done || 0} cached=${st.skipped || 0} fail=${st.failed || 0}`;
+    } else {
+      progWrap.style.display = 'none';
+    }
+  }
+}
+
+async function refreshOtmStatus() {
+  try {
+    const st = await api('/api/tiles/opentopo/status');
+    renderOtmStatus(st);
+    if (st.running && !state.otmPollTimer) {
+      startOtmPolling();
+    }
+    return st;
+  } catch (err) {
+    const summary = $('otm-pack-summary');
+    if (summary) summary.textContent = `Status error: ${err.message}`;
+    return null;
+  }
+}
+
+function startOtmPolling() {
+  if (state.otmPollTimer) return;
+  state.otmPollTimer = setInterval(async () => {
+    try {
+      const st = await api('/api/tiles/opentopo/status');
+      renderOtmStatus(st);
+      if (!st.running) {
+        clearInterval(state.otmPollTimer);
+        state.otmPollTimer = null;
+        const tileRes = await api('/api/tiles/sources');
+        const preferred = convoyMap.registerTileSources(tileRes.sources, $('map-base-select'));
+        if (preferred) {
+          state.preferredBase = state.preferredBase || preferred;
+          if ($('map-base-select').value === '' || !Array.from($('map-base-select').options).some((o) => o.value === $('map-base-select').value)) {
+            $('map-base-select').value = preferred;
+          }
+        }
+        await updateOtmEstimate();
+        toast(st.cancelled ? 'OpenTopoMap download cancelled.' : `OpenTopoMap pack updated (+${st.done || 0} new tiles).`, st.failed ? 'warn' : 'ok');
+      }
+    } catch {
+      clearInterval(state.otmPollTimer);
+      state.otmPollTimer = null;
+    }
+  }, 1500);
+}
+
+async function updateOtmEstimate() {
+  const el = $('otm-estimate');
+  if (!el) return;
+  try {
+    const est = await api('/api/tiles/opentopo/estimate', {
+      method: 'POST',
+      body: JSON.stringify(getOtmPlanPayload()),
+    });
+    if (est.to_download === 0) {
+      el.textContent = `All ${est.total_tiles} corridor tiles already cached offline.`;
+    } else {
+      el.textContent = `Need ${est.to_download} new / ${est.total_tiles} total (~${est.estimated_mb} MB, ~${est.estimated_minutes} min)`;
+    }
+  } catch (err) {
+    el.textContent = `Estimate unavailable: ${err.message}`;
+  }
+}
+
+/* ---------- Tab 6: Offline Field Docs ---------- */
+async function loadDocsList() {
+  try {
+    const res = await api('/api/docs');
+    state.docs = res.docs || [];
+    renderDocsNav();
+    if (state.docs.length) {
+      const target = state.docs.some((d) => d.slug === state.activeDoc) ? state.activeDoc : state.docs[0].slug;
+      await openDoc(target);
+    }
+  } catch (err) {
+    const nav = $('docs-nav');
+    if (nav) nav.innerHTML = `<div class="small text-muted">Docs unavailable: ${esc(err.message)}</div>`;
+  }
+}
+
+function renderDocsNav() {
+  const nav = $('docs-nav');
+  if (!nav) return;
+  nav.innerHTML = state.docs.map((d) => {
+    const sel = d.slug === state.activeDoc ? 'selected' : '';
+    return `
+      <div class="doc-item ${sel}" data-doc-slug="${esc(d.slug)}">
+        <div class="doc-item-title">${esc(d.title)}</div>
+        <div class="doc-item-sub">${esc(d.summary)}</div>
+      </div>
+    `;
+  }).join('');
+  nav.querySelectorAll('[data-doc-slug]').forEach((el) => {
+    el.addEventListener('click', () => openDoc(el.dataset.docSlug));
+  });
+}
+
+async function openDoc(slug) {
+  state.activeDoc = slug;
+  renderDocsNav();
+  const content = $('docs-content');
+  if (!content) return;
+  try {
+    let data = state.docCache[slug];
+    if (!data) {
+      data = await api(`/api/docs/${encodeURIComponent(slug)}`);
+      state.docCache[slug] = data;
+    }
+    content.innerHTML = renderMarkdown(data.markdown);
+    content.querySelectorAll('[data-doc-link]').forEach((a) => {
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        openDoc(a.dataset.docLink);
+      });
+    });
+  } catch (err) {
+    content.innerHTML = `<p class="text-muted">Failed to load doc <code>${esc(slug)}</code>: ${esc(err.message)}</p>`;
+  }
 }
 
 /* ---------- Tab 3: Fleet Setup & Provisioning ---------- */
@@ -700,11 +1001,67 @@ function wireEvents() {
   $('trend-node-select').addEventListener('change', renderTrendCharts);
 
   // Map controls
-  $('map-base-select').addEventListener('change', (e) => convoyMap.setBaseLayer(e.target.value));
+  $('map-base-select').addEventListener('change', (e) => {
+    state.preferredBase = e.target.value;
+    state.mapBaseApplied = true;
+    convoyMap.setBaseLayer(e.target.value);
+  });
   ['chk-tracks', 'chk-links', 'chk-range', 'chk-follow'].forEach((id) => $(id).addEventListener('change', renderMap));
   $('btn-fit-fleet').addEventListener('click', () => {
     const pts = state.nodes.filter((n) => n.lat != null && n.lon != null).map((n) => [n.lat, n.lon]);
     convoyMap.fitBounds(pts);
+  });
+
+  // Morocco 2027 route sync
+  $('btn-sync-morocco').addEventListener('click', async () => {
+    const btn = $('btn-sync-morocco');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/tracks/sync-morocco', { method: 'POST' });
+      state.routeGeojsonCache = {};
+      const trkRes = await api('/api/tracks');
+      state.tracks = trkRes.tracks || [];
+      for (const t of state.tracks) {
+        if (state.routeVisible[t.id] === undefined) {
+          state.routeVisible[t.id] = Boolean(t.default_visible);
+        }
+      }
+      renderRoutesList();
+      await loadVisibleRouteGeojsons();
+      renderMap();
+      await updateOtmEstimate();
+      toast(`Synced ${res.count} routes from gavin2n/morocco-2027.`, 'ok');
+    } catch (e) {
+      toast(`Route sync failed: ${e.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Offline OpenTopoMap pack controls
+  $('otm-scope').addEventListener('change', updateOtmEstimate);
+  $('otm-maxzoom').addEventListener('change', updateOtmEstimate);
+  $('btn-otm-download').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/tiles/opentopo/download', {
+        method: 'POST',
+        body: JSON.stringify(getOtmPlanPayload()),
+      });
+      if (res.status) renderOtmStatus(res.status);
+      toast(res.message || 'Started OpenTopoMap download.', res.ok ? 'ok' : 'warn');
+      if (res.ok) startOtmPolling();
+    } catch (e) {
+      toast(`Download failed: ${e.message}`, 'err');
+    }
+  });
+  $('btn-otm-cancel').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/tiles/opentopo/cancel', { method: 'POST' });
+      if (res.status) renderOtmStatus(res.status);
+      toast(res.message || 'Cancellation requested.', 'warn');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
   });
 
   // Track drag & drop
@@ -950,11 +1307,17 @@ async function uploadTrack(file) {
   fd.append('file', file);
   try {
     const res = await api('/api/tracks/upload', { method: 'POST', body: fd });
-    toast(`Loaded route overlay: ${res.filename}`, 'ok');
+    const id = res.id || res.filename;
+    if (res.geojson && id) {
+      state.routeGeojsonCache[id] = res.geojson;
+      state.routeVisible[id] = true;
+    }
     const trkRes = await api('/api/tracks');
     state.tracks = trkRes.tracks || [];
-    renderSavedTracks();
+    renderRoutesList();
     renderMap();
+    if (res.bbox) convoyMap.fitBbox(res.bbox);
+    toast(`Loaded route overlay: ${res.filename}`, 'ok');
   } catch (e) { toast(e.message, 'err'); }
 }
 

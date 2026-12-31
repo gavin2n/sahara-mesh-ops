@@ -25,19 +25,42 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
 
 ---
 
-## 2. Pre-Caching Offline Sahara Maps (Optional Satellite / Topo)
+## 2. Field Documentation (Why Every Setting Is Chosen)
 
-Out of the box, the **Offline Map** tab includes a zero-dependency **Sahara Lat/Lon Graticule + Erg Chebbi → Erg Chigaga landmarks** canvas.
+Every setting and trade-off is documented offline in **`docs/`** (readable on GitHub **and** inside the app's **Field Docs** tab):
 
-To add high-res offline satellite or topo imagery:
-1. Build an `.mbtiles` pack (e.g. via **MOBAC** or **QGIS → Generate XYZ tiles (MBTiles)**) covering your Sahara corridor at zoom levels `6–13` (or `6–14`).
-2. Drop the `.mbtiles` file into `data/tiles/` (or extract an XYZ folder as `data/tiles/my_map/{z}/{x}/{y}.png`).
-3. Reload the UI — it automatically appears under **Base Map Source** as `Offline: <name>`.
-4. Drag-and-drop planned `.gpx` or `.kml` piste tracks onto the map sidebar to persist them in `data/tracks/`.
+- [`docs/README.md`](docs/README.md) — 60-second fleet cheat sheet & top Meshtastic 2.8 gotchas
+- [`docs/RADIO_ARCHITECTURE.md`](docs/RADIO_ARCHITECTURE.md) — `EU_868` slot `1`, Private Ch 0 vs Public Ch 1, Mode A/B, EU 10% duty-cycle budget & AEAD notes
+- [`docs/DEVICE_SETTINGS.md`](docs/DEVICE_SETTINGS.md) — 5-radio master table & hardware rationale (V4, T114×2, MeshPocket, RAK Tag) + manual CLI fallback
+- [`docs/ATAK_AND_OFFLINE_MAPS.md`](docs/ATAK_AND_OFFLINE_MAPS.md) — ATAK-CIV 2.8 Local TAK Server (`127.0.0.1:8089`), Morocco 2027 route index (incl. MO4 F6 `KM218` safety note), and offline map guide
 
 ---
 
-## 3. Fresh 5-Radio Provisioning Workflow (Meshtastic 2.8)
+## 3. Bundled Morocco 2027 Routes & Offline OpenTopoMap
+
+Out of the box, the **Offline Map** tab bundles:
+
+- **Offline OpenTopoMap Starter Pack** (`assets/morocco_opentopo_starter.mbtiles`, **604 tiles, 17.46 MB**, auto-copied to `data/tiles/morocco_opentopo.mbtiles` on first launch): full Morocco/Western Sahara coverage (`z5–z8`), all 5 route corridors (`z9`), and main 4 expedition corridors (`z10`).
+- **Offline Sahara Graticule** fallback canvas (`Erg Chebbi → Erg Chigaga` reference piste + desert landmarks) underneath any gaps outside the cached corridor.
+- **All 5 GPX routes** from [`gavin2n/morocco-2027`](https://github.com/gavin2n/morocco-2027) in `routes/` (+ `routes/manifest.json`):
+  - `Morocco_2027_OSM_Hybrid_v3.gpx` *(default ON)*
+  - `Morocco_2027_OSM_Max_Sand.gpx`
+  - `Morocco_2027_OSM_Master_Expedition.gpx`
+  - `Morocco_Overland_Chris_Scott_OSM_Appendix.gpx` *(112 routes)*
+  - `Dakhla_Challenge_2012.gpx` *(7-day ref)*
+
+Before leaving internet:
+1. Extend zoom levels (`z11` or `z12`) directly in the **Offline OpenTopoMap Pack** sidebar panel, or via CLI:
+   ```bash
+   python scripts/download_opentopo.py --mode corridor --maxzoom 11
+   ```
+2. Switch **Base Map Source** to **OpenTopoMap Live + Cache** while browsing online to automatically write-through cache any extra tiles you pan over into `data/tiles/morocco_opentopo.mbtiles`.
+3. Click **Sync** in the **Morocco 2027 Routes** panel (or run `python scripts/import_morocco_routes.py`) to pull the latest GPX updates from GitHub.
+4. Drag-and-drop extra custom `.gpx` or `.kml` overlays onto the map sidebar to store them in `data/tracks/`, or drop extra MOBAC/QGIS `.mbtiles` packs into `data/tiles/`.
+
+---
+
+## 4. Fresh 5-Radio Provisioning Workflow (Meshtastic 2.8)
 
 1. **Clean Wipe First**:
    - **Heltec V4**: `https://flasher.meshtastic.org/` → **Full Erase and Install** (2.8.x build).
@@ -61,7 +84,7 @@ To add high-res offline satellite or topo imagery:
 
 ---
 
-## 4. ATAK-CIV 2.8 Setup (No Legacy Plugin)
+## 5. ATAK-CIV 2.8 Setup (No Legacy Plugin)
 
 1. Uninstall the old **Meshtastic ATAK Plugin** (broken on app 2.8+ since AIDL was removed).
 2. In Meshtastic Android App 2.8+: `Settings → Advanced → TAK Server` → **Enable Local TAK Server** (`127.0.0.1:8089`).
@@ -70,7 +93,7 @@ To add high-res offline satellite or topo imagery:
 
 ---
 
-## 5. Switching Public ↔ Off-Grid Secure Mode
+## 6. Switching Public ↔ Off-Grid Secure Mode
 
 In **Backups & Mode**:
 - **Mode A (Public + Convoy)**: `Ch 0 Convoy` (32-bit exact GPS) + `Ch 1 LongFast` (muted, `position_precision = 0`), Rebroadcast `ALL`.
@@ -79,7 +102,7 @@ In **Backups & Mode**:
 
 ---
 
-## 6. Camp Logging & Data Exports
+## 7. Camp Logging & Data Exports
 
 - All packets are logged live to `data/sahara_mesh_ops.db` (SQLite WAL) **and** mirrored to `data/logs/packets_YYYY-MM-DD.jsonl`.
 - Enable Wi-Fi on the **Heltec V4** at camp, click **Pull CSV** in *Packet Log & Tools* to import on-flash `rangetest.csv` points straight onto the map.
@@ -87,7 +110,7 @@ In **Backups & Mode**:
 
 ---
 
-## 7. Running Automated Tests
+## 8. Running Automated Tests
 
 ```bash
 source .venv/bin/activate   # or .venv\Scripts\activate.bat on Windows
