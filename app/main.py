@@ -78,6 +78,7 @@ DOCS_DIR = BUNDLE_ROOT / "docs"
 DOC_META = [
     ("README", "Field Manual Index", "60-second fleet cheat sheet & top Meshtastic 2.8 gotchas"),
     ("JOINING_THE_CONVOY", "Joining the Convoy (Setup Guide)", "Step-by-step firmware 2.8.4 flashing, secrets JSON import, provisioning & ATAK setup"),
+    ("ANDROID_ATAK_SETUP", "Android + ATAK + Offline Topo", "Full Android walkthrough: Meshtastic 2.8, Local TAK Server, OpenTopoMap MBTiles & GPX routes"),
     ("RADIO_ARCHITECTURE", "Radio Architecture & Why", "EU_868, Private Ch 0, Mode A/B, EU 10% airtime budget, security"),
     ("DEVICE_SETTINGS", "Per-Device Settings Matrix", "Exact settings & rationale for V4, T114×2, MeshPocket & RAK Tag"),
     ("ATAK_AND_OFFLINE_MAPS", "ATAK 2.8, Routes & Topo Maps", "Local TAK Server, Morocco 2027 GPXs & Offline OpenTopoMap"),

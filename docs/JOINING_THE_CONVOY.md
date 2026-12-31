@@ -105,6 +105,8 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 
 ## Part D — Phone & ATAK-CIV 2.8 Pairing (Optional)
 
+> For the complete phone/tablet walkthrough (permissions, reporting rate, offline OpenTopoMap `.mbtiles`, Morocco 2027 GPX routes, and Airplane Mode test), see **[`ANDROID_ATAK_SETUP.md`](ANDROID_ATAK_SETUP.md)**.
+
 1. **Unplug USB from Windows (or click `Disconnect`) first** — nRF52840 radios only allow one client API session at a time, so Windows USB blocks phone BLE updates.
 2. **Pair your phone:**
    - Open the **Meshtastic App `2.8.x`** (Android or iOS).

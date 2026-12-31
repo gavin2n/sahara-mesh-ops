@@ -7,6 +7,7 @@ Welcome to the offline field documentation bundled directly inside **Sahara Mesh
 | Page | What It Covers |
 | :--- | :--- |
 | **[`JOINING_THE_CONVOY.md`](JOINING_THE_CONVOY.md)** | **Start here if joining the convoy:** flashing Meshtastic `2.8.4`, importing `sahara_secrets_bundle.json`, provisioning/verifying `14/14 PASS`, and pairing ATAK-CIV 2.8. |
+| **[`ANDROID_ATAK_SETUP.md`](ANDROID_ATAK_SETUP.md)** | **Complete Android phone/tablet guide:** Meshtastic `2.8.x` permissions & pairing, ATAK-CIV Local TAK Server (`127.0.0.1:8089`), Offline OpenTopoMap `.mbtiles`, Morocco 2027 GPX routes & Airplane Mode test. |
 | **[`RADIO_ARCHITECTURE.md`](RADIO_ARCHITECTURE.md)** | Meshtastic 2.8 breaking changes, `EU_868` Slot `1` RF design, why **Private Ch 0 + Public Ch 1** beats the reverse, Mode A vs Mode B switching, EU 10% duty-cycle budget, and PKI/BLE security. |
 | **[`DEVICE_SETTINGS.md`](DEVICE_SETTINGS.md)** | Master 5-radio side-by-side matrix (`SCV4`, `SCT1`, `SCT2`, `SCPK`, `SCTK`), deep rationale for every single hardware setting, desert heat/antenna warnings, and manual Android / CLI fallback commands. |
 | **[`ATAK_AND_OFFLINE_MAPS.md`](ATAK_AND_OFFLINE_MAPS.md)** | Native Meshtastic 2.8 **Local TAK Server** (`127.0.0.1:8089`, no legacy plugin), telemetry & RF signal logging, all 5 imported **Morocco 2027** expedition routes (including the MO4 F6 KM218 warning), and **Offline OpenTopoMap** pack extension. |

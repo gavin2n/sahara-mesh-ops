@@ -42,6 +42,7 @@ Every setting and trade-off is documented offline in **`docs/`** (readable on Gi
 
 - [`docs/README.md`](docs/README.md) — 60-second fleet cheat sheet & top Meshtastic 2.8 gotchas
 - [`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md) — onboarding guide for new convoy members (firmware `2.8.4`, importing `sahara_secrets_bundle.json`, provisioning & ATAK setup)
+- [`docs/ANDROID_ATAK_SETUP.md`](docs/ANDROID_ATAK_SETUP.md) — full Android walkthrough: Meshtastic `2.8.x`, ATAK-CIV Local TAK Server, Offline OpenTopoMap `.mbtiles`, Morocco 2027 GPX routes & Airplane Mode test
 - [`docs/RADIO_ARCHITECTURE.md`](docs/RADIO_ARCHITECTURE.md) — `EU_868` slot `1`, Private Ch 0 vs Public Ch 1, Mode A/B, EU 10% duty-cycle budget & AEAD notes
 - [`docs/DEVICE_SETTINGS.md`](docs/DEVICE_SETTINGS.md) — 5-radio master table & hardware rationale (V4, T114×2, MeshPocket, RAK Tag) + manual CLI fallback
 - [`docs/ATAK_AND_OFFLINE_MAPS.md`](docs/ATAK_AND_OFFLINE_MAPS.md) — ATAK-CIV 2.8 Local TAK Server (`127.0.0.1:8089`), Morocco 2027 route index (incl. MO4 F6 `KM218` safety note), and offline map guide
