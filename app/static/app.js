@@ -1,0 +1,971 @@
+/* Sahara Mesh Ops — Main ES6 Frontend Controller */
+import { ConvoyMap, snrColor } from './map.js';
+
+const state = {
+  status: null,
+  blueprint: null,
+  channelUrls: { public: '', secure: '' },
+  qrMode: 'public',
+  selectedProfile: 'lead_v4',
+  nodes: [],
+  positions: [],
+  telemetry: [],
+  neighbors: [],
+  packets: [],
+  traceroutes: [],
+  rangePoints: [],
+  backups: [],
+  tracks: [],
+  pendingRestoreFile: null,
+  ws: null,
+  refreshTimer: null,
+};
+
+const convoyMap = new ConvoyMap('convoy-map');
+
+function $(id) { return document.getElementById(id); }
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toast(msg, kind = 'info') {
+  const c = $('toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  c.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+async function api(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(url, { ...opts, headers });
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+  if (!resp.ok) {
+    throw new Error(data.detail || data.message || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+/* ---------- Theme & Tabs ---------- */
+function initThemeAndTabs() {
+  const saved = localStorage.getItem('smo-theme') || 'dark';
+  document.documentElement.setAttribute('data-theme', saved);
+  $('btn-theme').textContent = saved === 'dark' ? 'Day Mode' : 'Night Mode';
+
+  $('btn-theme').addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('smo-theme', next);
+    $('btn-theme').textContent = next === 'dark' ? 'Day Mode' : 'Night Mode';
+  });
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+      if (target === 'map') {
+        convoyMap.init();
+        convoyMap.invalidate();
+        renderMap();
+      }
+    });
+  });
+}
+
+/* ---------- Connection Controls ---------- */
+function updateTransportInputs() {
+  const t = $('conn-transport').value;
+  $('conn-port').style.display = t === 'serial' ? '' : 'none';
+  $('btn-refresh-ports').style.display = t === 'serial' ? '' : 'none';
+  $('conn-host').style.display = t === 'tcp' ? '' : 'none';
+}
+
+async function scanPorts() {
+  try {
+    const res = await api('/api/ports');
+    const sel = $('conn-port');
+    sel.innerHTML = '';
+    if (!res.ports.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No USB COM ports found';
+      sel.appendChild(opt);
+      return;
+    }
+    for (const p of res.ports) {
+      const opt = document.createElement('option');
+      opt.value = p.device;
+      opt.textContent = p.hint ? `${p.device} — ${p.hint}` : `${p.device} (${p.description})`;
+      sel.appendChild(opt);
+    }
+  } catch (err) {
+    toast(`Port scan failed: ${err.message}`, 'err');
+  }
+}
+
+function renderStatus() {
+  const st = state.status;
+  if (!st) return;
+  const chip = $('chip-conn');
+  if (st.connected) {
+    chip.className = 'status-chip live';
+    const label = st.transport === 'demo' ? 'DEMO SIM' : `${st.transport.toUpperCase()} (${st.target})`;
+    chip.innerHTML = `<span class="dot"></span>${esc(label)}`;
+    $('btn-connect').textContent = 'Disconnect';
+    $('btn-connect').className = 'btn btn-sm';
+    $('conn-transport').value = st.transport;
+    updateTransportInputs();
+  } else {
+    chip.className = 'status-chip';
+    chip.innerHTML = '<span class="dot"></span>Disconnected';
+    $('btn-connect').textContent = 'Connect';
+    $('btn-connect').className = 'btn btn-primary btn-sm';
+  }
+
+  const mode = st.blueprint_mode || 'public_convoy';
+  const modeLabel = mode === 'offgrid_secure' ? 'OFF-GRID SECURE' : 'PUBLIC + CONVOY';
+  const cm = $('chip-mode');
+  cm.textContent = modeLabel;
+  cm.className = `status-chip ${mode === 'offgrid_secure' ? 'secure' : ''}`;
+  $('vault-mode-badge').textContent = modeLabel;
+  $('vault-mode-badge').className = `badge ${mode === 'offgrid_secure' ? 'accent' : 'info'}`;
+
+  const pkts = st.db_stats ? st.db_stats.packets : 0;
+  $('chip-db').textContent = `${pkts} pkts`;
+}
+
+async function handleConnectToggle() {
+  if (state.status && state.status.connected) {
+    try {
+      state.status = await api('/api/disconnect', { method: 'POST' });
+      renderStatus();
+      toast('Disconnected from radio.', 'warn');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+    return;
+  }
+  const transport = $('conn-transport').value;
+  const body = { transport };
+  if (transport === 'serial') body.port = $('conn-port').value || null;
+  if (transport === 'tcp') body.host = $('conn-host').value.trim();
+  try {
+    state.status = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
+    renderStatus();
+    toast(`Connected via ${transport.toUpperCase()}`, 'ok');
+    await refreshAllData();
+  } catch (err) {
+    toast(`Connect failed: ${err.message}`, 'err');
+  }
+}
+
+/* ---------- WebSocket Live Stream ---------- */
+function connectWebSocket() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  state.ws = ws;
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'connection' && msg.status) {
+        state.status = msg.status;
+        renderStatus();
+      } else if (msg.type === 'packet' || msg.type === 'nodes_updated' || msg.type === 'traceroute' || msg.type === 'range_points_updated') {
+        scheduleRefresh();
+      }
+    } catch {}
+  };
+  ws.onclose = () => {
+    setTimeout(connectWebSocket, 3000);
+  };
+}
+
+function scheduleRefresh() {
+  if (state.refreshTimer) return;
+  state.refreshTimer = setTimeout(async () => {
+    state.refreshTimer = null;
+    await refreshLiveData();
+  }, 550);
+}
+
+/* ---------- Data Loading ---------- */
+async function refreshAllData() {
+  const [st, bpRes, tileRes, trkRes] = await Promise.all([
+    api('/api/status'),
+    api('/api/blueprint'),
+    api('/api/tiles/sources'),
+    api('/api/tracks'),
+  ]);
+  state.status = st;
+  state.blueprint = bpRes.blueprint;
+  state.channelUrls = { public: bpRes.channel_url_public, secure: bpRes.channel_url_secure };
+  state.tracks = trkRes.tracks || [];
+  renderStatus();
+  renderBlueprintForm();
+  renderProfilePicker();
+  renderProfileDetail();
+  renderChannelQR();
+  convoyMap.registerTileSources(tileRes.sources, $('map-base-select'));
+  renderSavedTracks();
+  await refreshLiveData();
+  await refreshBackups();
+}
+
+async function refreshLiveData() {
+  const portFilter = $('pkt-filter-port').value;
+  const search = $('pkt-filter-search').value.trim();
+  const params = new URLSearchParams({ limit: '250' });
+  if (portFilter) params.set('portnum', portFilter);
+  if (search) params.set('search', search);
+
+  const [st, nRes, pRes, posRes, tRes, nbRes, trRes, rpRes] = await Promise.all([
+    api('/api/status'),
+    api('/api/nodes'),
+    api(`/api/packets?${params.toString()}`),
+    api('/api/positions?limit=2000'),
+    api('/api/telemetry?limit=300'),
+    api('/api/neighbors'),
+    api('/api/traceroutes?limit=20'),
+    api('/api/range-points?limit=1000'),
+  ]);
+  state.status = st;
+  state.nodes = nRes.nodes || [];
+  state.packets = pRes.packets || [];
+  state.positions = posRes.positions || [];
+  state.telemetry = tRes.telemetry || [];
+  state.neighbors = nbRes.neighbors || [];
+  state.traceroutes = trRes.traceroutes || [];
+  state.rangePoints = rpRes.range_points || [];
+
+  renderStatus();
+  renderMonitor();
+  renderPacketsAndChat();
+  renderTraceroutes();
+  renderNodeSelectors();
+  if ($('tab-map').classList.contains('active')) {
+    renderMap();
+  }
+}
+
+/* ---------- Tab 1: Monitor ---------- */
+function ageText(epochSecs) {
+  if (!epochSecs) return 'never';
+  const d = Math.max(0, Math.round(Date.now() / 1000 - epochSecs));
+  if (d < 60) return `${d}s ago`;
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  return `${Math.floor(d / 3600)}h ago`;
+}
+
+function buildSparklineSVG(values, color, minVal, maxVal) {
+  if (!values || values.length < 2) return '';
+  const w = 220, h = 28;
+  const lo = minVal !== undefined ? minVal : Math.min(...values);
+  const hi = maxVal !== undefined ? maxVal : Math.max(...values);
+  const span = Math.max(0.01, hi - lo);
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 3 - ((v - lo) / span) * (h - 6);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts}"/></svg>`;
+}
+
+function renderMonitor() {
+  const wrap = $('fleet-cards');
+  if (!state.nodes.length) {
+    wrap.innerHTML = '<div class="panel text-muted">No nodes heard yet. Connect a radio or start <strong>Demo Sim</strong> in the top bar.</div>';
+    return;
+  }
+
+  wrap.innerHTML = state.nodes.map((n) => {
+    const bat = n.battery_level != null ? `${Math.round(n.battery_level)}%` : '—';
+    const volt = n.voltage != null ? `${Number(n.voltage).toFixed(2)}V` : '';
+    const snr = n.snr != null ? `${Number(n.snr).toFixed(1)} dB` : 'LOCAL';
+    const rssi = n.rssi != null ? `${Math.round(n.rssi)} dBm` : '';
+    const sats = n.sats != null ? `${n.sats} sat` : 'no fix';
+    const spd = n.speed != null ? `${Number(n.speed).toFixed(0)} km/h` : '—';
+    const airTx = Number(n.air_util_tx || 0);
+    const chUtil = Number(n.ch_util || 0);
+    const dutyPct = Math.min(100, (airTx / 10) * 100);
+    const dutyCls = airTx >= 8.5 ? 'err' : (airTx >= 6.5 ? 'warn' : '');
+    const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok');
+
+    const snrHist = state.positions
+      .filter((p) => p.node_id === n.node_id && p.snr != null)
+      .slice(-20)
+      .map((p) => Number(p.snr));
+
+    return `
+      <article class="node-card">
+        <div class="node-head">
+          <div>
+            <div class="node-name">${esc(n.long_name || n.node_id)} <span class="node-sub">${esc(n.short_name || '')}</span></div>
+            <div class="node-sub">${esc(n.hw_model || 'Meshtastic')} • ${esc(n.node_id)} • ${esc(ageText(n.last_heard))}</div>
+          </div>
+          <span class="badge ${roleCls}">${esc(n.role || 'CLIENT')}</span>
+        </div>
+        <div class="node-metrics">
+          <div>
+            <div class="metric-lbl">Battery</div>
+            <div class="metric-val">${bat} <span class="node-sub">${volt}</span></div>
+          </div>
+          <div>
+            <div class="metric-lbl">RF Link</div>
+            <div class="metric-val" style="color:${snrColor(n.snr)}">${snr}</div>
+            <div class="node-sub">${rssi} ${n.hops_away != null ? `• ${n.hops_away}h` : ''}</div>
+          </div>
+          <div>
+            <div class="metric-lbl">GNSS / Spd</div>
+            <div class="metric-val">${spd}</div>
+            <div class="node-sub">${sats}</div>
+          </div>
+        </div>
+        <div class="duty-wrap">
+          <div class="duty-head"><span>EU 10% Duty TX</span><span>${airTx.toFixed(1)}% / 10% (Ch ${chUtil.toFixed(0)}%)</span></div>
+          <div class="bar-track"><div class="bar-fill ${dutyCls}" style="width:${dutyPct.toFixed(1)}%"></div></div>
+        </div>
+        ${snrHist.length >= 2 ? buildSparklineSVG(snrHist, snrColor(n.snr), -18, 15) : ''}
+      </article>
+    `;
+  }).join('');
+
+  renderNeighborMatrix();
+  renderTrendCharts();
+}
+
+function renderNeighborMatrix() {
+  const wrap = $('neighbor-matrix-wrap');
+  if (!state.neighbors.length) {
+    wrap.innerHTML = '<div class="text-muted small" style="padding:10px;">Waiting for Neighbor Info packets (4h interval over private Ch 0)…</div>';
+    return;
+  }
+  const names = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id.slice(-4)]));
+  const ids = Array.from(new Set([
+    ...state.neighbors.map((x) => x.node_id),
+    ...state.neighbors.map((x) => x.neighbor_id),
+  ])).sort();
+
+  const lookup = new Map();
+  for (const nb of state.neighbors) {
+    lookup.set(`${nb.node_id}|${nb.neighbor_id}`, nb.snr);
+  }
+
+  let html = '<table><thead><tr><th>From \\ To</th>';
+  for (const id of ids) html += `<th style="text-align:center;">${esc(names.get(id) || id)}</th>`;
+  html += '</tr></thead><tbody>';
+  for (const rowId of ids) {
+    html += `<tr><td class="mono"><strong>${esc(names.get(rowId) || rowId)}</strong></td>`;
+    for (const colId of ids) {
+      if (rowId === colId) {
+        html += '<td class="matrix-cell text-muted">—</td>';
+      } else if (lookup.has(`${rowId}|${colId}`)) {
+        const s = Number(lookup.get(`${rowId}|${colId}`));
+        const cls = s > 5 ? 'snr-good' : (s >= -5 ? 'snr-mid' : 'snr-weak');
+        html += `<td class="matrix-cell ${cls}">${s.toFixed(1)}</td>`;
+      } else {
+        html += '<td class="matrix-cell text-muted">·</td>';
+      }
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+}
+
+function renderTrendCharts() {
+  const sel = $('trend-node-select');
+  const prev = sel.value;
+  if (state.nodes.length && sel.options.length !== state.nodes.length) {
+    sel.innerHTML = state.nodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.long_name || n.node_id)}</option>`).join('');
+    if (prev && state.nodes.some((n) => n.node_id === prev)) sel.value = prev;
+  }
+  const nid = sel.value || (state.nodes[0] && state.nodes[0].node_id);
+  if (!nid) return;
+  const rows = state.telemetry.filter((t) => t.node_id === nid).reverse().slice(-30);
+  const el = $('trend-charts');
+  if (!rows.length) {
+    el.innerHTML = '<div class="text-muted small">No telemetry samples logged for this node yet.</div>';
+    return;
+  }
+  const bats = rows.filter((r) => r.battery_level != null).map((r) => Number(r.battery_level));
+  const airs = rows.filter((r) => r.air_util_tx != null).map((r) => Number(r.air_util_tx));
+  el.innerHTML = `
+    <div>
+      <div class="duty-head mb-2"><span>Battery Level (%)</span><span>Latest: ${bats.length ? bats[bats.length - 1].toFixed(1) + '%' : '—'}</span></div>
+      ${bats.length >= 2 ? buildSparklineSVG(bats, '#46a36b', 0, 100) : '<div class="small text-muted">Collecting more points…</div>'}
+    </div>
+    <div>
+      <div class="duty-head mb-2"><span>EU 10% Duty Cycle TX (%)</span><span>Latest: ${airs.length ? airs[airs.length - 1].toFixed(2) + '%' : '—'}</span></div>
+      ${airs.length >= 2 ? buildSparklineSVG(airs, '#d9913b', 0, 10) : '<div class="small text-muted">Collecting more points…</div>'}
+    </div>
+  `;
+}
+
+/* ---------- Tab 2: Map ---------- */
+function renderMap() {
+  convoyMap.init();
+  convoyMap.renderData({
+    nodes: state.nodes,
+    positions: state.positions,
+    neighbors: state.neighbors,
+    rangePoints: state.rangePoints,
+    showTracks: $('chk-tracks').checked,
+    showLinks: $('chk-links').checked,
+    showRange: $('chk-range').checked,
+    autoFollow: $('chk-follow').checked,
+  });
+  convoyMap.renderTrackOverlays(state.tracks);
+}
+
+function renderSavedTracks() {
+  const el = $('saved-tracks-list');
+  if (!state.tracks.length) {
+    el.textContent = 'No route overlays loaded yet.';
+    return;
+  }
+  el.innerHTML = state.tracks.map((t) => `<div>• <code>${esc(t.filename)}</code> (${t.feature_count} features)</div>`).join('');
+}
+
+/* ---------- Tab 3: Fleet Setup & Provisioning ---------- */
+function renderBlueprintForm() {
+  const bp = state.blueprint;
+  if (!bp) return;
+  $('bp-region').value = bp.region;
+  $('bp-slot').value = bp.channel_num;
+  $('bp-ch0-name').value = bp.convoy_channel_name;
+  $('bp-ch1-name').value = bp.public_channel_name;
+  $('bp-pub-preset').value = bp.public_preset;
+  $('bp-sec-preset').value = bp.secure_preset;
+  $('bp-psk').value = bp.convoy_psk;
+  $('bp-pin').value = bp.fixed_ble_pin;
+  $('bp-admin-key').value = bp.admin_public_key || '';
+  $('bp-aead').checked = Boolean(bp.use_aead);
+}
+
+function renderChannelQR() {
+  const url = state.qrMode === 'secure' ? state.channelUrls.secure : state.channelUrls.public;
+  $('channel-url-text').value = url || '';
+  $('btn-qr-public').className = `btn btn-sm ${state.qrMode === 'public' ? 'btn-primary' : ''}`;
+  $('btn-qr-secure').className = `btn btn-sm ${state.qrMode === 'secure' ? 'btn-primary' : ''}`;
+
+  const qrEl = $('channel-qr');
+  qrEl.innerHTML = '';
+  if (!url || typeof window.qrcode !== 'function') {
+    qrEl.textContent = 'QR unavailable';
+    return;
+  }
+  const qr = window.qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  qrEl.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+}
+
+function renderProfilePicker() {
+  const bp = state.blueprint;
+  if (!bp || !bp.profiles) return;
+  const order = ['lead_v4', 'veh2_t114', 'veh3_t114', 'nav_pocket', 'scout_tag'];
+  const wrap = $('profile-picker');
+  wrap.innerHTML = order.filter((k) => bp.profiles[k]).map((k) => {
+    const p = bp.profiles[k];
+    const sel = k === state.selectedProfile ? 'selected' : '';
+    return `
+      <div class="profile-item ${sel}" data-profile="${esc(k)}">
+        <div class="title"><span>${esc(p.label)}</span><span class="badge accent">${esc(p.role)}</span></div>
+        <div class="hw">${esc(p.hw_summary)}</div>
+      </div>
+    `;
+  }).join('');
+  wrap.querySelectorAll('.profile-item').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedProfile = el.dataset.profile;
+      renderProfilePicker();
+      renderProfileDetail();
+    });
+  });
+}
+
+function renderProfileDetail() {
+  const bp = state.blueprint;
+  if (!bp || !bp.profiles[state.selectedProfile]) return;
+  const p = bp.profiles[state.selectedProfile];
+  $('selected-profile-title').textContent = p.label;
+  $('selected-profile-role').textContent = `${p.role} • ${p.has_gps ? 'GPS ON' : 'NO GPS'}`;
+  $('selected-profile-summary').textContent = `${p.vehicle_role} — ${p.hw_summary}`;
+  $('prov-long').value = p.long_name;
+  $('prov-short').value = p.short_name;
+  $('prov-v4-pins').parentElement.style.display = p.key === 'lead_v4' ? 'flex' : 'none';
+  $('profile-advisories').innerHTML = (p.advisories || []).map((a) => `<li>${esc(a)}</li>`).join('');
+}
+
+function renderAudit(audit) {
+  const badge = $('audit-summary-badge');
+  badge.textContent = `${audit.passed}/${audit.total} PASS` + (audit.warned ? ` • ${audit.warned} WARN` : '') + (audit.failed ? ` • ${audit.failed} FAIL` : '');
+  badge.className = `badge ${audit.failed ? 'err' : (audit.warned ? 'warn' : 'ok')}`;
+  $('audit-tbody').innerHTML = (audit.checks || []).map((c) => {
+    const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'warn' : 'err');
+    return `
+      <tr>
+        <td><strong>${esc(c.label)}</strong>${c.note ? `<div class="small text-muted">${esc(c.note)}</div>` : ''}</td>
+        <td class="mono">${esc(c.expected)}</td>
+        <td class="mono">${esc(c.actual)}</td>
+        <td><span class="badge ${cls}">${esc(c.status.toUpperCase())}</span></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function saveBlueprintFromForm() {
+  const bp = JSON.parse(JSON.stringify(state.blueprint));
+  bp.region = $('bp-region').value;
+  bp.channel_num = Number($('bp-slot').value);
+  bp.convoy_channel_name = $('bp-ch0-name').value.trim() || 'Convoy';
+  bp.public_channel_name = $('bp-ch1-name').value.trim() || 'LongFast';
+  bp.public_preset = $('bp-pub-preset').value;
+  bp.secure_preset = $('bp-sec-preset').value;
+  bp.convoy_psk = $('bp-psk').value.trim();
+  bp.fixed_ble_pin = Number($('bp-pin').value);
+  bp.admin_public_key = $('bp-admin-key').value.trim();
+  bp.use_aead = $('bp-aead').checked;
+  try {
+    const res = await api('/api/blueprint', { method: 'PUT', body: JSON.stringify(bp) });
+    state.blueprint = res.blueprint;
+    state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+    renderChannelQR();
+    toast('Convoy blueprint saved & QR updated.', 'ok');
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, 'err');
+  }
+}
+
+/* ---------- Tab 4: Backups & Mode Switch ---------- */
+async function refreshBackups() {
+  const res = await api('/api/backups');
+  state.backups = res.backups || [];
+  const tb = $('backups-tbody');
+  if (!state.backups.length) {
+    tb.innerHTML = '<tr><td colspan="4" class="text-muted">No backups yet. Click <strong>Backup Connected</strong> to snapshot keys + config.</td></tr>';
+  } else {
+    tb.innerHTML = state.backups.map((b) => `
+      <tr>
+        <td><strong>${esc(b.short_name || 'NODE')}</strong><div class="mono small text-muted">${esc(b.node_id)}</div></td>
+        <td>${esc(b.label)}<div class="mono small text-muted">${esc(b.created_at)}</div></td>
+        <td class="mono small">${esc(b.public_key_sha256 || '—')}</td>
+        <td>
+          <div class="inline-row">
+            <button class="btn btn-sm" data-bk-view="${esc(b.filename)}">View</button>
+            <button class="btn btn-sm btn-primary" data-bk-restore="${esc(b.filename)}">Restore</button>
+          </div>
+        </td>
+      </tr>
+    `).join('');
+    tb.querySelectorAll('[data-bk-view]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const d = await api(`/api/backups/file/${encodeURIComponent(btn.dataset.bkView)}`);
+        $('backup-viewer').textContent = d.yaml_text;
+      });
+    });
+    tb.querySelectorAll('[data-bk-restore]').forEach((btn) => {
+      btn.addEventListener('click', () => openRestoreModal(btn.dataset.bkRestore));
+    });
+  }
+
+  for (const id of ['diff-a', 'diff-b']) {
+    const sel = $(id);
+    const prev = sel.value;
+    sel.innerHTML = state.backups.map((b) => `<option value="${esc(b.filename)}">${esc(b.short_name)} (${esc(b.label)})</option>`).join('');
+    if (prev && state.backups.some((b) => b.filename === prev)) sel.value = prev;
+  }
+  if (state.backups.length >= 2 && $('diff-a').value === $('diff-b').value) {
+    $('diff-b').selectedIndex = 1;
+  }
+}
+
+function openRestoreModal(filename) {
+  state.pendingRestoreFile = filename;
+  const bk = state.backups.find((b) => b.filename === filename);
+  const local = (state.status && state.status.local_node) || {};
+  $('restore-modal-info').innerHTML = `
+    Snapshot: <code>${esc(filename)}</code><br/>
+    Backup Node: <strong>${esc(bk ? bk.node_id : '')}</strong> • Key SHA: <code>${esc(bk ? bk.public_key_sha256 : '')}</code><br/>
+    Connected Node: <strong>${esc(local.node_id || 'none')}</strong>
+  `;
+  $('restore-mode-select').value = 'settings_only';
+  $('restore-confirm-overwrite').checked = false;
+  $('restore-confirm-wrap').style.display = 'none';
+  $('restore-modal-warning').textContent = '';
+  $('modal-restore').classList.add('open');
+}
+
+/* ---------- Tab 5: Packet Log, Chat & Tools ---------- */
+function renderNodeSelectors() {
+  const sel = $('tr-dest');
+  const prev = sel.value;
+  sel.innerHTML = state.nodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.long_name || n.node_id)} (${esc(n.node_id)})</option>`).join('');
+  if (prev && state.nodes.some((n) => n.node_id === prev)) sel.value = prev;
+}
+
+function renderPacketsAndChat() {
+  const nameMap = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id]));
+  const tb = $('packets-tbody');
+  tb.innerHTML = state.packets.map((p, idx) => {
+    const t = (p.ts || '').slice(11, 19);
+    const frm = nameMap.get(p.from_id) || p.from_id;
+    const snr = p.snr != null ? `${Number(p.snr).toFixed(1)}` : '—';
+    const rssi = p.rssi != null ? `/${Math.round(p.rssi)}` : '';
+    const hops = p.hops_away != null ? `${p.hops_away}` : '—';
+    return `
+      <tr class="clickable" data-pidx="${idx}">
+        <td class="mono">${esc(t)}</td>
+        <td class="mono">${esc(frm)}</td>
+        <td class="mono">${p.channel}</td>
+        <td><span class="badge">${esc(p.portnum)}</span></td>
+        <td class="mono" style="color:${snrColor(p.snr)}">${snr}${rssi}</td>
+        <td class="mono">${hops}</td>
+        <td>${esc(p.summary)}</td>
+      </tr>
+    `;
+  }).join('');
+  tb.querySelectorAll('tr.clickable').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const p = state.packets[Number(tr.dataset.pidx)];
+      let decoded = p.payload_json;
+      try { decoded = JSON.stringify(JSON.parse(p.payload_json), null, 2); } catch {}
+      $('packet-inspector').textContent = JSON.stringify({
+        ts: p.ts,
+        from: p.from_id,
+        to: p.to_id,
+        channel: p.channel,
+        portnum: p.portnum,
+        snr: p.snr,
+        rssi: p.rssi,
+        hops_away: p.hops_away,
+        distance_m: p.distance_m,
+      }, null, 2) + '\n\n' + decoded;
+    });
+  });
+
+  const texts = state.packets.filter((p) => p.portnum === 'TEXT_MESSAGE_APP').slice(0, 30).reverse();
+  const feedEl = $('chat-feed');
+  feedEl.innerHTML = texts.length ? texts.map((m) => `
+    <div class="chat-msg">
+      <div class="chat-meta">${esc(nameMap.get(m.from_id) || m.from_id)} • Ch ${m.channel} • ${esc((m.ts || '').slice(11, 19))}</div>
+      <div>${esc(m.summary)}</div>
+    </div>
+  `).join('') : '<div class="small text-muted">No messages yet.</div>';
+  feedEl.scrollTop = feedEl.scrollHeight;
+}
+
+function renderTraceroutes() {
+  const nameMap = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id]));
+  const el = $('tr-history');
+  if (!state.traceroutes.length) {
+    el.innerHTML = '<div class="text-muted">No traceroutes run yet.</div>';
+    return;
+  }
+  el.innerHTML = state.traceroutes.slice(0, 5).map((tr) => {
+    const chain = [tr.from_id, ...(tr.route || []), tr.to_id];
+    const parts = [];
+    for (let i = 0; i < chain.length; i++) {
+      parts.push(`<span class="tr-hop">${esc(nameMap.get(chain[i]) || chain[i])}</span>`);
+      if (i < (tr.snr_towards || []).length) {
+        parts.push(`<span class="mono" style="color:${snrColor(tr.snr_towards[i])}">→ ${tr.snr_towards[i]}dB →</span>`);
+      }
+    }
+    return `<div class="tr-path">${parts.join('')}</div>`;
+  }).join('');
+}
+
+/* ---------- Event Wiring ---------- */
+function wireEvents() {
+  $('conn-transport').addEventListener('change', updateTransportInputs);
+  $('btn-refresh-ports').addEventListener('click', scanPorts);
+  $('btn-connect').addEventListener('click', handleConnectToggle);
+  $('btn-poll-all').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/tools/telemetry-poll', { method: 'POST', body: JSON.stringify({ destination: '^local', telemetry_type: 'local_stats' }) });
+      toast(res.message, 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('trend-node-select').addEventListener('change', renderTrendCharts);
+
+  // Map controls
+  $('map-base-select').addEventListener('change', (e) => convoyMap.setBaseLayer(e.target.value));
+  ['chk-tracks', 'chk-links', 'chk-range', 'chk-follow'].forEach((id) => $(id).addEventListener('change', renderMap));
+  $('btn-fit-fleet').addEventListener('click', () => {
+    const pts = state.nodes.filter((n) => n.lat != null && n.lon != null).map((n) => [n.lat, n.lon]);
+    convoyMap.fitBounds(pts);
+  });
+
+  // Track drag & drop
+  const dz = $('track-dropzone');
+  const fi = $('track-file-input');
+  dz.addEventListener('click', () => fi.click());
+  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    if (e.dataTransfer.files.length) await uploadTrack(e.dataTransfer.files[0]);
+  });
+  fi.addEventListener('change', async () => {
+    if (fi.files.length) await uploadTrack(fi.files[0]);
+  });
+
+  // Blueprint & Setup
+  $('btn-save-blueprint').addEventListener('click', saveBlueprintFromForm);
+  $('btn-gen-psk').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/blueprint/generate-psk', { method: 'POST' });
+      state.blueprint.convoy_psk = res.convoy_psk;
+      state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+      $('bp-psk').value = res.convoy_psk;
+      renderChannelQR();
+      toast('Generated new random AES-256 convoy PSK.', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-gen-pin').addEventListener('click', async () => {
+    const res = await api('/api/blueprint/generate-pin', { method: 'POST' });
+    state.blueprint.fixed_ble_pin = res.fixed_ble_pin;
+    $('bp-pin').value = res.fixed_ble_pin;
+    toast(`Generated Fixed BLE PIN: ${res.fixed_ble_pin}`, 'ok');
+  });
+  $('btn-grab-admin').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/blueprint/grab-admin-key', { method: 'POST' });
+      state.blueprint.admin_public_key = res.admin_public_key;
+      $('bp-admin-key').value = res.admin_public_key;
+      toast('Admin public key grabbed from connected radio.', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-qr-public').addEventListener('click', () => { state.qrMode = 'public'; renderChannelQR(); });
+  $('btn-qr-secure').addEventListener('click', () => { state.qrMode = 'secure'; renderChannelQR(); });
+  $('btn-copy-url').addEventListener('click', () => {
+    navigator.clipboard.writeText($('channel-url-text').value).then(() => toast('Channel URL copied.', 'ok')).catch(() => {});
+  });
+
+  // Guided Provisioning Buttons
+  $('btn-step-backup').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/backups/create', { method: 'POST', body: JSON.stringify({ label: `pre_${state.selectedProfile}` }) });
+      toast(`Backup saved: ${res.backup.filename}`, 'ok');
+      await refreshBackups();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-step-reset').addEventListener('click', () => {
+    $('reset-phrase').value = '';
+    $('reset-wipe-keys').checked = false;
+    $('modal-reset').classList.add('open');
+  });
+  $('btn-step-provision').addEventListener('click', async () => {
+    try {
+      const favIds = state.selectedProfile === 'lead_v4'
+        ? state.nodes.filter((n) => n.node_id !== (state.status.local_node && state.status.local_node.node_id)).map((n) => n.node_id)
+        : [];
+      const res = await api('/api/provision', {
+        method: 'POST',
+        body: JSON.stringify({
+          profile_key: state.selectedProfile,
+          override_long_name: $('prov-long').value.trim(),
+          override_short_name: $('prov-short').value.trim(),
+          auto_backup: $('prov-auto-backup').checked,
+          set_admin_key: $('prov-admin-key').checked,
+          apply_v4_gps_pins: $('prov-v4-pins').checked,
+          favorite_node_ids: favIds,
+        }),
+      });
+      renderAudit(res.audit);
+      toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      await refreshBackups();
+      await refreshLiveData();
+    } catch (e) { toast(`Provision failed: ${e.message}`, 'err'); }
+  });
+  $('btn-step-audit').addEventListener('click', async () => {
+    try {
+      const audit = await api('/api/audit', { method: 'POST', body: JSON.stringify({ profile_key: state.selectedProfile }) });
+      renderAudit(audit);
+      toast(`Audit complete: ${audit.passed}/${audit.total} PASS`, audit.failed ? 'warn' : 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  // Backups & Mode Switch
+  $('btn-refresh-backups').addEventListener('click', refreshBackups);
+  $('btn-create-backup').addEventListener('click', async () => {
+    try {
+      const label = $('backup-label-input').value.trim() || 'manual';
+      const res = await api('/api/backups/create', { method: 'POST', body: JSON.stringify({ label }) });
+      toast(`Saved ${res.backup.filename}`, 'ok');
+      await refreshBackups();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-run-diff').addEventListener('click', async () => {
+    const a = $('diff-a').value, b = $('diff-b').value;
+    if (!a || !b) return;
+    try {
+      const res = await api('/api/backups/diff', { method: 'POST', body: JSON.stringify({ file_a: a, file_b: b }) });
+      if (!res.has_changes) {
+        $('backup-viewer').textContent = 'No differences between selected snapshots (ignoring timestamp).';
+        return;
+      }
+      $('backup-viewer').innerHTML = res.diff.split('\n').map((ln) => {
+        if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@')) return `<span class="diff-hdr">${esc(ln)}</span>`;
+        if (ln.startsWith('+')) return `<span class="diff-add">${esc(ln)}</span>`;
+        if (ln.startsWith('-')) return `<span class="diff-del">${esc(ln)}</span>`;
+        return esc(ln);
+      }).join('\n');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  document.querySelectorAll('[data-mode-switch]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const mode = btn.dataset.modeSwitch;
+      const target = btn.dataset.target;
+      try {
+        const res = await api('/api/mode-switch', {
+          method: 'POST',
+          body: JSON.stringify({ target, mode }),
+        });
+        const resEl = $('mode-switch-result');
+        resEl.textContent = JSON.stringify(res.results, null, 2);
+        resEl.style.display = 'block';
+        toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
+        await refreshAllData();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  });
+
+  // Restore Modal
+  $('restore-mode-select').addEventListener('change', (e) => {
+    $('restore-confirm-wrap').style.display = e.target.value === 'full_with_keys' ? 'flex' : 'none';
+  });
+  $('btn-restore-cancel').addEventListener('click', () => $('modal-restore').classList.remove('open'));
+  $('btn-restore-apply').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/backups/restore', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: state.pendingRestoreFile,
+          mode: $('restore-mode-select').value,
+          confirm_key_overwrite: $('restore-confirm-overwrite').checked,
+        }),
+      });
+      if (res.blocked) {
+        $('restore-modal-warning').textContent = res.message;
+        $('restore-confirm-wrap').style.display = 'flex';
+        toast('Key-Guard blocked identity overwrite.', 'warn');
+        return;
+      }
+      $('modal-restore').classList.remove('open');
+      toast(res.message, 'ok');
+      await refreshLiveData();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  // Reset Modal
+  $('btn-reset-cancel').addEventListener('click', () => $('modal-reset').classList.remove('open'));
+  $('btn-reset-confirm').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirm_phrase: $('reset-phrase').value,
+          wipe_keys: $('reset-wipe-keys').checked,
+        }),
+      });
+      $('modal-reset').classList.remove('open');
+      toast(res.message, res.ok ? 'ok' : 'err');
+      await refreshLiveData();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  // Chat & Field Tools
+  $('btn-send-chat').addEventListener('click', sendChat);
+  $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
+  $('btn-run-tr').addEventListener('click', async () => {
+    const dest = $('tr-dest').value;
+    if (!dest) return;
+    try {
+      await api('/api/tools/traceroute', { method: 'POST', body: JSON.stringify({ destination: dest }) });
+      toast(`Traceroute sent to ${dest}`, 'ok');
+      await refreshLiveData();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-pull-v4').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/tools/pull-v4-csv', { method: 'POST', body: JSON.stringify({ host: $('v4-host').value.trim() }) });
+      toast(`Imported ${res.imported} range points (${res.saved_file})`, 'ok');
+      await refreshLiveData();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-rt-on').addEventListener('click', async () => {
+    try {
+      await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: true, save: true, sender_interval: 0 }) });
+      toast('RangeTest RX + Flash Save enabled (ESP32 V4).', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-rt-off').addEventListener('click', async () => {
+    try {
+      await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: false, save: false, sender_interval: 0 }) });
+      toast('RangeTest disabled.', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  $('btn-sf-sync').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/tools/store-forward', { method: 'POST', body: JSON.stringify({ window_mins: 240 }) });
+      toast(res.message, 'ok');
+      await refreshLiveData();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  $('pkt-filter-port').addEventListener('change', refreshLiveData);
+  $('pkt-filter-search').addEventListener('input', () => scheduleRefresh());
+  $('btn-refresh-pkts').addEventListener('click', refreshLiveData);
+}
+
+async function sendChat() {
+  const text = $('chat-input').value.trim();
+  if (!text) return;
+  try {
+    await api('/api/messages/send', {
+      method: 'POST',
+      body: JSON.stringify({ text, channel: Number($('chat-channel').value) }),
+    });
+    $('chat-input').value = '';
+    await refreshLiveData();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function uploadTrack(file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const res = await api('/api/tracks/upload', { method: 'POST', body: fd });
+    toast(`Loaded route overlay: ${res.filename}`, 'ok');
+    const trkRes = await api('/api/tracks');
+    state.tracks = trkRes.tracks || [];
+    renderSavedTracks();
+    renderMap();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+/* ---------- Boot ---------- */
+async function boot() {
+  initThemeAndTabs();
+  wireEvents();
+  updateTransportInputs();
+  await scanPorts();
+  await refreshAllData();
+  connectWebSocket();
+}
+
+boot().catch((e) => toast(`Init error: ${e.message}`, 'err'));

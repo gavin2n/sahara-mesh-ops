@@ -1,0 +1,31 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime secrets, backups, logs, maps, and database
+data/backups/*.yaml
+data/backups/*.yml
+data/logs/*
+!data/logs/.gitkeep
+data/tiles/*.mbtiles
+data/tiles/*.sqlite
+data/tracks/*
+!data/tracks/.gitkeep
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/fleet_blueprint.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

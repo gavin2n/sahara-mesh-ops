@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sahara Mesh Ops — Meshtastic 2.8 &amp; ATAK Fleet Console</title>
+  <meta name="description" content="Offline-first Windows &amp; Web fleet provisioner, key backup vault, RF telemetry logger, and Sahara convoy map for Meshtastic 2.8 and ATAK." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23d9913b'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='800' font-size='14' text-anchor='middle' fill='%23111418'%3ESM%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP COMMAND BAR -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">SM</div>
+        <div>
+          <h1 class="brand-title">Sahara Mesh Ops</h1>
+          <div class="brand-sub">EU_868 • Meshtastic 2.8 + ATAK V2 • Offline Ready</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <select id="conn-transport" aria-label="Connection Transport" style="width:128px;">
+          <option value="serial">USB Serial</option>
+          <option value="tcp">Wi-Fi / TCP</option>
+          <option value="ble">Bluetooth LE</option>
+          <option value="demo">Demo Sim</option>
+        </select>
+        <select id="conn-port" aria-label="Serial Port" style="width:185px;"></select>
+        <input id="conn-host" type="text" placeholder="192.168.x.x" value="meshtastic.local" style="width:140px;display:none;" aria-label="TCP Host" />
+        <button id="btn-refresh-ports" class="btn btn-sm" title="Rescan USB Serial Ports">Scan</button>
+        <button id="btn-connect" class="btn btn-primary btn-sm">Connect</button>
+        <span id="chip-conn" class="status-chip"><span class="dot"></span>Disconnected</span>
+        <span id="chip-mode" class="status-chip">PUBLIC + CONVOY</span>
+        <span id="chip-db" class="status-chip mono">0 pkts</span>
+        <button id="btn-theme" class="btn btn-sm" title="Switch Night / Sahara Daylight Theme">Day Mode</button>
+      </div>
+    </header>
+
+    <!-- NAVIGATION TABS -->
+    <nav class="tabbar" aria-label="Primary workspaces">
+      <button class="tab-btn active" data-tab="monitor">Monitor</button>
+      <button class="tab-btn" data-tab="map">Offline Map</button>
+      <button class="tab-btn" data-tab="setup">Fleet Setup</button>
+      <button class="tab-btn" data-tab="vault">Backups &amp; Mode</button>
+      <button class="tab-btn" data-tab="tools">Packet Log &amp; Tools</button>
+    </nav>
+
+    <main class="main-content">
+      <!-- ==================== TAB 1: MONITOR ==================== -->
+      <section id="tab-monitor" class="tab-panel active">
+        <div class="section-header">
+          <h2>Convoy Fleet Telemetry</h2>
+          <div class="inline-row">
+            <span id="monitor-meta" class="meta">EU_868 • Slot 1 (869.525 MHz) • 10% Hourly Duty Limit</span>
+            <button id="btn-poll-all" class="btn btn-sm">Poll Local Stats</button>
+          </div>
+        </div>
+
+        <div id="fleet-cards" class="grid-cards">
+          <div class="panel text-muted">Connect a radio over USB/TCP/BLE or switch to <strong>Demo Sim</strong> in the top bar to stream live convoy telemetry.</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">
+              <span>Neighbor Info 0-Hop SNR Matrix</span>
+              <span class="badge info">Private Ch 0</span>
+            </div>
+            <div class="table-wrap" id="neighbor-matrix-wrap">
+              <div class="text-muted small" style="padding:10px;">Waiting for Neighbor Info packets…</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <span>Battery &amp; EU 10% Airtime Trends</span>
+              <select id="trend-node-select" style="width:160px;padding:3px 6px;font-size:11.5px;"></select>
+            </div>
+            <div id="trend-charts" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="text-muted small">Telemetry samples appear automatically as packets arrive.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: OFFLINE MAP ==================== -->
+      <section id="tab-map" class="tab-panel">
+        <div class="map-layout">
+          <div id="convoy-map"></div>
+
+          <aside class="map-sidebar">
+            <div class="panel">
+              <div class="panel-title">Map Layers</div>
+              <div class="form-row">
+                <label for="map-base-select">Base Map Source</label>
+                <select id="map-base-select">
+                  <option value="offline_graticule">Offline Sahara Graticule</option>
+                  <option value="online_osm">Online OSM (internet)</option>
+                  <option value="online_sat">Online Satellite (internet)</option>
+                </select>
+              </div>
+              <label class="check-row"><input type="checkbox" id="chk-tracks" checked /> Convoy Breadcrumb Trails</label>
+              <label class="check-row"><input type="checkbox" id="chk-links" checked /> Neighbor SNR Link Lines</label>
+              <label class="check-row"><input type="checkbox" id="chk-range" checked /> SNR / rangetest.csv Dots</label>
+              <label class="check-row"><input type="checkbox" id="chk-follow" /> Auto-Center on Fleet</label>
+              <button id="btn-fit-fleet" class="btn btn-sm mt-2" style="width:100%;justify-content:center;">Fit Convoy Bounds</button>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Planned Route Overlay</div>
+              <div id="track-dropzone" class="drop-zone">
+                Drop <strong>.GPX</strong> or <strong>.KML</strong> route here<br />or click to browse
+                <input type="file" id="track-file-input" accept=".gpx,.kml" style="display:none;" />
+              </div>
+              <div id="saved-tracks-list" class="mt-2 small text-muted"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Export Tracks</div>
+              <div class="inline-row">
+                <a class="btn btn-sm" href="/api/exports/gpx" style="flex:1;justify-content:center;text-decoration:none;">GPX</a>
+                <a class="btn btn-sm" href="/api/exports/kml" style="flex:1;justify-content:center;text-decoration:none;">ATAK KML</a>
+              </div>
+              <div class="small text-muted mt-2">
+                Drop <code>.mbtiles</code> packs or XYZ folders inside <code>data/tiles/</code> to enable offline satellite/topo imagery.
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">SNR Legend</div>
+              <div class="small" style="display:flex;flex-direction:column;gap:4px;">
+                <div><span class="badge ok">&gt; +5 dB</span> Strong direct LoRa link</div>
+                <div><span class="badge warn">-5 to +5 dB</span> Marginal / dune ridge</div>
+                <div><span class="badge err">&lt; -5 dB</span> Fringe — expect relay hop</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: FLEET SETUP ==================== -->
+      <section id="tab-setup" class="tab-panel">
+        <div class="section-header">
+          <h2>5-Radio Provisioning &amp; 2.8 Verification Wizard</h2>
+          <div class="inline-row">
+            <button id="btn-save-blueprint" class="btn btn-primary btn-sm">Save Blueprint</button>
+          </div>
+        </div>
+
+        <div class="grid-setup">
+          <!-- Left: Shared Blueprint + Hardware Picker -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <div class="panel">
+              <div class="panel-title">
+                <span>Shared Convoy Blueprint</span>
+                <span class="badge accent">Private Ch 0</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label for="bp-region">LoRa Region</label>
+                  <select id="bp-region">
+                    <option value="EU_868">EU_868 (869.525 MHz)</option>
+                    <option value="EU_433">EU_433 (433 MHz)</option>
+                    <option value="EU_866">EU_866 (866 MHz)</option>
+                    <option value="US">US (915 MHz)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="bp-slot">Frequency Slot Pin</label>
+                  <input id="bp-slot" type="number" min="0" max="32" class="mono" />
+                </div>
+                <div class="form-row">
+                  <label for="bp-ch0-name">Ch 0 Private Name (&lt;12B)</label>
+                  <input id="bp-ch0-name" type="text" maxlength="11" />
+                </div>
+                <div class="form-row">
+                  <label for="bp-ch1-name">Ch 1 Public Name</label>
+                  <input id="bp-ch1-name" type="text" maxlength="11" />
+                </div>
+                <div class="form-row">
+                  <label for="bp-pub-preset">Public Mode Preset</label>
+                  <select id="bp-pub-preset">
+                    <option value="LONG_FAST">LONG_FAST</option>
+                    <option value="MEDIUM_FAST">MEDIUM_FAST</option>
+                    <option value="LONG_MODERATE">LONG_MODERATE</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="bp-sec-preset">Off-Grid Secure Preset</label>
+                  <select id="bp-sec-preset">
+                    <option value="LONG_FAST">LONG_FAST</option>
+                    <option value="MEDIUM_FAST">MEDIUM_FAST (3× faster ATAK)</option>
+                    <option value="LONG_MODERATE">LONG_MODERATE (max range)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="bp-psk">Ch 0 AES-256 PSK (Base64)</label>
+                <div class="inline-row">
+                  <input id="bp-psk" type="text" class="mono" />
+                  <button id="btn-gen-psk" class="btn btn-sm">New Key</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="bp-pin">Fleet Fixed BLE PIN (replaces 123456 on RAK Tag)</label>
+                <div class="inline-row">
+                  <input id="bp-pin" type="number" min="100000" max="999999" class="mono" />
+                  <button id="btn-gen-pin" class="btn btn-sm">Random</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="bp-admin-key">Remote Admin Public Key (for OTA Mode Switch)</label>
+                <div class="inline-row">
+                  <input id="bp-admin-key" type="text" class="mono" placeholder="Auto-grab from Lead radio" />
+                  <button id="btn-grab-admin" class="btn btn-sm">Grab Connected</button>
+                </div>
+              </div>
+
+              <label class="check-row"><input type="checkbox" id="bp-aead" /> Enable experimental AES-CCM AEAD (firmware 2.8.1+, all 5 must match)</label>
+
+              <div class="mt-3" style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;">
+                <div class="qr-box">
+                  <div id="channel-qr"></div>
+                  <span class="small mono" style="color:#16181c;">Scan on Phones</span>
+                </div>
+                <div style="flex:1;min-width:140px;">
+                  <div class="inline-row mb-2">
+                    <button id="btn-qr-public" class="btn btn-sm btn-primary">Public+Convoy QR</button>
+                    <button id="btn-qr-secure" class="btn btn-sm">Secure QR</button>
+                  </div>
+                  <textarea id="channel-url-text" class="mono" rows="4" readonly aria-label="Meshtastic Channel URL"></textarea>
+                  <button id="btn-copy-url" class="btn btn-sm mt-2">Copy Channel URL</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Select Radio Hardware Profile</div>
+              <div id="profile-picker" class="profile-list"></div>
+            </div>
+          </div>
+
+          <!-- Right: Guided Provisioning + Verification Audit + ATAK Checklist -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <div class="panel">
+              <div class="panel-title">
+                <span id="selected-profile-title">Selected Profile</span>
+                <span id="selected-profile-role" class="badge accent"></span>
+              </div>
+              <div id="selected-profile-summary" class="small text-muted mb-2"></div>
+
+              <div class="form-grid">
+                <div class="form-row">
+                  <label for="prov-long">Long Name / ATAK Callsign (≤24B)</label>
+                  <input id="prov-long" type="text" maxlength="24" />
+                </div>
+                <div class="form-row">
+                  <label for="prov-short">Short Name (≤4 chars)</label>
+                  <input id="prov-short" type="text" maxlength="4" />
+                </div>
+              </div>
+
+              <div class="inline-row mb-2" style="flex-wrap:wrap;">
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-auto-backup" checked /> Auto-backup before writing</label>
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-admin-key" checked /> Write Admin Key</label>
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-v4-pins" /> Apply Heltec V4 L76K pins (39/38/34)</label>
+              </div>
+
+              <div class="step-bar">
+                <button id="btn-step-backup" class="btn">1. Backup Current</button>
+                <button id="btn-step-reset" class="btn btn-danger">2. Reset Radio…</button>
+                <button id="btn-step-provision" class="btn btn-primary">3. Provision Profile</button>
+                <button id="btn-step-audit" class="btn btn-ok">4. Verify 2.8 Audit</button>
+              </div>
+
+              <ul id="profile-advisories" class="advisory-list"></ul>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">
+                <span>Meshtastic 2.8 Configuration Audit</span>
+                <span id="audit-summary-badge" class="badge">Not run</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Setting</th><th>Expected</th><th>Actual</th><th>Status</th></tr>
+                  </thead>
+                  <tbody id="audit-tbody">
+                    <tr><td colspan="4" class="text-muted">Click <strong>3. Provision Profile</strong> or <strong>4. Verify 2.8 Audit</strong> to inspect the connected radio.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">ATAK-CIV 2.8 Native Pairing Checklist (No Legacy Plugin)</div>
+              <ol class="small" style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
+                <li><strong>Uninstall</strong> the old Meshtastic ATAK Plugin (AIDL API was removed in app 2.8).</li>
+                <li>Pair Android phone to T114 / V4 / MeshPocket (prefer USB-OTG inside vehicles).</li>
+                <li>Meshtastic App → <code>Settings → Advanced → TAK Server</code> → <strong>Enable Local TAK Server</strong> (<code>127.0.0.1:8089</code>).</li>
+                <li>Set <strong>TAK Mesh Channel</strong> = <code>Ch 0 (Convoy)</code> and toggle <strong>Mesh to CoT Converter = ON</strong>.</li>
+                <li>Tap <strong>Export TAK Data Package</strong> → import <code>.zip</code> into ATAK-CIV Import Manager.</li>
+                <li>Verify green TAK connection; pre-cache Sahara satellite tiles &amp; SRTM elevation before departure.</li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: BACKUPS & MODE SWITCH ==================== -->
+      <section id="tab-vault" class="tab-panel">
+        <div class="section-header">
+          <h2>Backup Vault (Key-Guard) &amp; Fleet Mode Switch</h2>
+          <div class="inline-row">
+            <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
+          </div>
+        </div>
+
+        <div class="panel mb-2" style="margin-bottom:14px;">
+          <div class="panel-title">
+            <span>One-Click Operating Mode Switcher</span>
+            <span id="vault-mode-badge" class="badge accent">PUBLIC + CONVOY</span>
+          </div>
+          <div class="mode-banner">
+            <div>
+              <strong>Mode A — Public + Convoy (Transit / Towns)</strong><br />
+              <span class="small text-muted">Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • EU_868 Slot 1</span>
+            </div>
+            <div class="inline-row">
+              <button class="btn btn-sm" data-mode-switch="public_convoy" data-target="local">Local USB → Mode A</button>
+              <button class="btn btn-sm btn-primary" data-mode-switch="public_convoy" data-target="ota_fleet">OTA Fleet → Mode A</button>
+            </div>
+          </div>
+          <div class="mode-banner" style="margin-bottom:0;">
+            <div>
+              <strong>Mode B — Off-Grid Secure (Deep Sahara)</strong><br />
+              <span class="small text-muted">Ch 1 LongFast DISABLED • Rebroadcast LOCAL_ONLY • Optional AEAD / MEDIUM_FAST • Zero public surface</span>
+            </div>
+            <div class="inline-row">
+              <button class="btn btn-sm" data-mode-switch="offgrid_secure" data-target="local">Local USB → Mode B</button>
+              <button class="btn btn-sm btn-danger" data-mode-switch="offgrid_secure" data-target="ota_fleet">OTA Fleet → Mode B</button>
+            </div>
+          </div>
+          <pre id="mode-switch-result" class="code-view mt-2" style="display:none;max-height:190px;"></pre>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">
+              <span>Per-Node YAML Snapshots</span>
+              <div class="inline-row">
+                <input id="backup-label-input" type="text" placeholder="label (e.g. pre-trip)" style="width:140px;padding:3px 6px;font-size:11.5px;" />
+                <button id="btn-create-backup" class="btn btn-primary btn-sm">Backup Connected</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Node</th><th>Label</th><th>Key SHA-256</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="backups-tbody">
+                  <tr><td colspan="4" class="text-muted">No backups yet. Click <strong>Backup Connected</strong> to snapshot keys + config.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <span>YAML Inspector &amp; Side-by-Side Diff</span>
+              <div class="inline-row">
+                <select id="diff-a" style="width:130px;padding:3px 5px;font-size:11px;"></select>
+                <select id="diff-b" style="width:130px;padding:3px 5px;font-size:11px;"></select>
+                <button id="btn-run-diff" class="btn btn-sm">Diff</button>
+              </div>
+            </div>
+            <pre id="backup-viewer" class="code-view">Select a backup snapshot to inspect its YAML or compare two snapshots with Diff.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 5: PACKET LOG & FIELD TOOLS ==================== -->
+      <section id="tab-tools" class="tab-panel">
+        <div class="grid-tools">
+          <!-- Left: Chat + Active Field Tools + Exports -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <div class="panel">
+              <div class="panel-title">Convoy Messaging</div>
+              <div id="chat-feed" class="chat-feed"></div>
+              <div class="inline-row mb-2">
+                <select id="chat-channel" style="max-width:130px;">
+                  <option value="0">Ch 0: Convoy</option>
+                  <option value="1">Ch 1: LongFast</option>
+                </select>
+                <input id="chat-input" type="text" placeholder="Message convoy…" maxlength="220" />
+                <button id="btn-send-chat" class="btn btn-primary btn-sm">Send</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Active RF &amp; Field Tools</div>
+
+              <div class="form-row">
+                <label for="tr-dest">Traceroute Target Node</label>
+                <div class="inline-row">
+                  <select id="tr-dest"></select>
+                  <button id="btn-run-tr" class="btn btn-sm">Traceroute</button>
+                </div>
+              </div>
+              <div id="tr-history" class="small"></div>
+
+              <hr style="border:none;border-top:1px solid var(--border);margin:10px 0;" />
+
+              <div class="form-row">
+                <label for="v4-host">Pull Heltec V4 Wi-Fi <code>rangetest.csv</code></label>
+                <div class="inline-row">
+                  <input id="v4-host" type="text" class="mono" value="meshtastic.local" />
+                  <button id="btn-pull-v4" class="btn btn-sm">Pull CSV</button>
+                </div>
+              </div>
+
+              <div class="inline-row mt-2" style="flex-wrap:wrap;">
+                <button id="btn-rt-on" class="btn btn-sm">RangeTest RX+Save ON</button>
+                <button id="btn-rt-off" class="btn btn-sm">RangeTest OFF</button>
+                <button id="btn-sf-sync" class="btn btn-sm">S&amp;F Sync (4h)</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Offline Export Center</div>
+              <div class="export-grid">
+                <a class="btn btn-sm" href="/api/exports/packets-csv" style="text-decoration:none;justify-content:center;">Packets CSV</a>
+                <a class="btn btn-sm" href="/api/exports/packets-jsonl" style="text-decoration:none;justify-content:center;">Packets JSONL</a>
+                <a class="btn btn-sm" href="/api/exports/telemetry-csv" style="text-decoration:none;justify-content:center;">Telemetry CSV</a>
+                <a class="btn btn-sm" href="/api/exports/rangetest-csv" style="text-decoration:none;justify-content:center;">RangeTest CSV</a>
+                <a class="btn btn-sm" href="/api/exports/gpx" style="text-decoration:none;justify-content:center;">Convoy GPX</a>
+                <a class="btn btn-sm" href="/api/exports/kml" style="text-decoration:none;justify-content:center;">ATAK KML</a>
+                <a class="btn btn-sm" href="/api/exports/sqlite" style="text-decoration:none;justify-content:center;">Full SQLite DB</a>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Live Packet Sniffer & Inspector -->
+          <div class="panel" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="panel-title">
+              <span>Live RF Packet Logger</span>
+              <span class="badge ok">SQLite WAL + Daily JSONL</span>
+            </div>
+            <div class="inline-row" style="flex-wrap:wrap;">
+              <select id="pkt-filter-port" style="max-width:170px;">
+                <option value="">All Portnums</option>
+                <option value="TEXT_MESSAGE_APP">TEXT_MESSAGE_APP</option>
+                <option value="POSITION_APP">POSITION_APP</option>
+                <option value="ATAK_PLUGIN">ATAK_PLUGIN</option>
+                <option value="TELEMETRY_APP">TELEMETRY_APP</option>
+                <option value="NEIGHBORINFO_APP">NEIGHBORINFO_APP</option>
+                <option value="TRACEROUTE_APP">TRACEROUTE_APP</option>
+                <option value="STORE_FORWARD_APP">STORE_FORWARD_APP</option>
+                <option value="RANGE_TEST_APP">RANGE_TEST_APP</option>
+              </select>
+              <input id="pkt-filter-search" type="text" placeholder="Search node ID or summary…" />
+              <button id="btn-refresh-pkts" class="btn btn-sm">Refresh</button>
+            </div>
+
+            <div class="table-wrap" style="max-height:380px;">
+              <table>
+                <thead>
+                  <tr><th>Time</th><th>From</th><th>Ch</th><th>Port</th><th>SNR/RSSI</th><th>Hops</th><th>Summary</th></tr>
+                </thead>
+                <tbody id="packets-tbody"></tbody>
+              </table>
+            </div>
+
+            <div>
+              <div class="panel-title" style="margin-bottom:6px;">Decoded Packet Inspector</div>
+              <pre id="packet-inspector" class="code-view" style="max-height:170px;">Click any packet row above to inspect decoded JSON fields.</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- KEY-GUARD RESTORE MODAL -->
+  <div id="modal-restore" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
+    <div class="modal">
+      <h3 id="restore-modal-title">Key-Guard Backup Restore</h3>
+      <div id="restore-modal-info" class="small text-muted mb-2"></div>
+      <div class="form-row">
+        <label for="restore-mode-select">Restore Mode</label>
+        <select id="restore-mode-select">
+          <option value="settings_only">Settings Only (Safe — strips private/public keys &amp; owner)</option>
+          <option value="full_with_keys">Full Identity Recovery (includes private key &amp; owner)</option>
+        </select>
+      </div>
+      <label class="check-row" id="restore-confirm-wrap" style="display:none;">
+        <input type="checkbox" id="restore-confirm-overwrite" />
+        I understand overwriting another node's private key clones its 2.8 Node ID.
+      </label>
+      <div id="restore-modal-warning" class="small mb-2" style="color:var(--warn);"></div>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-restore-cancel" class="btn btn-sm">Cancel</button>
+        <button id="btn-restore-apply" class="btn btn-primary btn-sm">Restore Snapshot</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RESET CONFIRM MODAL -->
+  <div id="modal-reset" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+    <div class="modal">
+      <h3 id="reset-modal-title">Factory Reset Connected Radio</h3>
+      <p class="small text-muted">
+        Always take a backup first. For a clean flash-level wipe on Windows (especially nRF52 T114 / MeshPocket / RAK Tag), use <strong>flasher.meshtastic.org</strong> Erase UF2 or Full Erase &amp; Install.
+      </p>
+      <label class="check-row"><input type="checkbox" id="reset-wipe-keys" /> Wipe private/public keys &amp; BLE bonds (generates brand-new 2.8 Node ID)</label>
+      <div class="form-row mt-2">
+        <label for="reset-phrase">Type <code>RESET</code> to confirm</label>
+        <input id="reset-phrase" type="text" class="mono" placeholder="RESET" />
+      </div>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-reset-cancel" class="btn btn-sm">Cancel</button>
+        <button id="btn-reset-confirm" class="btn btn-danger btn-sm">Execute Reset</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script src="/static/vendor/qrcode.js"></script>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,187 @@
+"""Pydantic models for Sahara Mesh Ops API and configuration blueprints."""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+OperatingMode = Literal["public_convoy", "offgrid_secure"]
+ModemPreset = Literal[
+    "LONG_FAST",
+    "MEDIUM_FAST",
+    "MEDIUM_SLOW",
+    "LONG_MODERATE",
+    "SHORT_FAST",
+    "SHORT_SLOW",
+]
+RestoreMode = Literal["settings_only", "full_with_keys"]
+TransportType = Literal["serial", "tcp", "ble", "demo"]
+
+
+class GpsPinConfig(BaseModel):
+    rx_gpio: int = 39
+    tx_gpio: int = 38
+    gps_en_gpio: int = 34
+
+
+class NodeProfile(BaseModel):
+    key: str
+    label: str
+    hw_summary: str
+    vehicle_role: str
+    long_name: str = Field(..., min_length=1, max_length=24)
+    short_name: str = Field(..., min_length=1, max_length=4)
+    role: str = "CLIENT"
+    rebroadcast_mode: str = "ALL"
+    secure_rebroadcast_mode: str = "LOCAL_ONLY"
+    tx_power: int = 0
+    rx_boosted_gain: bool = True
+    has_gps: bool = True
+    gps_mode: str = "ENABLED"
+    gps_update_interval: int = 30
+    smart_min_dist: int = 100
+    smart_min_interval: int = 30
+    position_broadcast_secs: int = 900
+    device_telemetry_interval: int = 1800
+    neighbor_info_lora: bool = False
+    neighbor_info_interval: int = 14400
+    store_forward_server: bool = False
+    sf_records: int = 200
+    sf_history_return_max: int = 25
+    sf_history_return_window: int = 240
+    sf_heartbeat: bool = False
+    tak_role: str = "TeamMember"
+    tak_team: str = "Blue"
+    screen_on_secs: int = 60
+    wifi_enabled_default: bool = False
+    range_test_supported: bool = False
+    gps_pins: Optional[GpsPinConfig] = None
+    favorite_other_convoy_nodes: bool = False
+    advisories: List[str] = Field(default_factory=list)
+
+
+class FleetBlueprint(BaseModel):
+    region: str = "EU_868"
+    mode: OperatingMode = "public_convoy"
+    convoy_channel_name: str = Field(default="Convoy", min_length=1, max_length=11)
+    convoy_psk: str = ""
+    public_channel_name: str = Field(default="LongFast", min_length=1, max_length=11)
+    public_psk: str = "AQ=="
+    channel_num: int = Field(default=1, ge=0, le=32)
+    hop_limit: int = Field(default=3, ge=1, le=7)
+    public_preset: ModemPreset = "LONG_FAST"
+    secure_preset: ModemPreset = "LONG_FAST"
+    use_aead: bool = False
+    fixed_ble_pin: int = Field(default=749281, ge=100000, le=999999)
+    admin_public_key: str = ""
+    ignore_mqtt: bool = True
+    config_ok_to_mqtt: bool = False
+    override_duty_cycle: bool = False
+    profiles: Dict[str, NodeProfile] = Field(default_factory=dict)
+
+
+class ConnectionRequest(BaseModel):
+    transport: TransportType = "demo"
+    port: Optional[str] = None
+    host: Optional[str] = None
+    tcp_port: int = 4403
+    ble_address: Optional[str] = None
+
+
+class ProvisionRequest(BaseModel):
+    profile_key: str
+    mode: Optional[OperatingMode] = None
+    override_long_name: Optional[str] = None
+    override_short_name: Optional[str] = None
+    auto_backup: bool = True
+    favorite_node_ids: List[str] = Field(default_factory=list)
+    set_admin_key: bool = True
+    apply_v4_gps_pins: bool = False
+
+
+class AuditRequest(BaseModel):
+    profile_key: str
+    mode: Optional[OperatingMode] = None
+
+
+class ModeSwitchRequest(BaseModel):
+    target: Literal["local", "ota_fleet"] = "local"
+    mode: OperatingMode
+    preset: Optional[ModemPreset] = None
+    use_aead: Optional[bool] = None
+    node_ids: List[str] = Field(default_factory=list)
+
+
+class ResetRequest(BaseModel):
+    confirm_phrase: str = ""
+    wipe_keys: bool = False
+
+
+class BackupCreateRequest(BaseModel):
+    label: str = "manual"
+    profile_key: Optional[str] = None
+
+
+class BackupDiffRequest(BaseModel):
+    file_a: str
+    file_b: str
+
+
+class RestoreRequest(BaseModel):
+    filename: str
+    mode: RestoreMode = "settings_only"
+    confirm_key_overwrite: bool = False
+
+
+class MessageSendRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=220)
+    channel: int = Field(default=0, ge=0, le=7)
+    destination: str = "^all"
+    want_ack: bool = True
+
+
+class TracerouteRequest(BaseModel):
+    destination: str
+    hop_limit: int = Field(default=3, ge=1, le=7)
+
+
+class TelemetryPollRequest(BaseModel):
+    destination: str = "^local"
+    telemetry_type: Literal["device_metrics", "local_stats", "environment_metrics", "power_metrics"] = "device_metrics"
+
+
+class RangeTestControlRequest(BaseModel):
+    enabled: bool = True
+    save: bool = False
+    sender_interval: int = Field(default=0, ge=0, le=600)
+    clear_on_reboot: bool = False
+
+
+class V4PullRequest(BaseModel):
+    host: str = "meshtastic.local"
+    scheme: Literal["http", "https"] = "http"
+    timeout_secs: float = Field(default=8.0, ge=1.0, le=30.0)
+
+
+class StoreForwardRequest(BaseModel):
+    server_node_id: Optional[str] = None
+    window_mins: int = Field(default=240, ge=1, le=1440)
+
+
+class PacketFilter(BaseModel):
+    portnum: Optional[str] = None
+    channel: Optional[int] = None
+    node_id: Optional[str] = None
+    search: Optional[str] = None
+    limit: int = 200
+
+
+class ChannelUrlRequest(BaseModel):
+    mode: OperatingMode = "public_convoy"
+    include_public: bool = True
+
+
+class GenericActionResult(BaseModel):
+    ok: bool
+    message: str
+    data: Dict[str, Any] = Field(default_factory=dict)
