@@ -14,9 +14,9 @@ By the end, your radio will be running the exact matching **Meshtastic `2.8.4` f
 - **Data-capable USB cable** (charge-only cables won't show a COM port).
   - *RAK WisMesh Tag*: uses its **proprietary magnetic data+charge cable**.
 - **Browser for flashing**: **Chrome** or **Edge** (Web Serial is required by `flasher.meshtastic.org`).
-- **Windows drivers** (usually only needed for ESP32-S3 / Heltec V4 if Windows doesn't auto-detect):
+- **Windows drivers** (usually only needed for ESP32 / ESP32-S3 boards if Windows doesn't auto-detect):
   - **Silicon Labs CP210x** or **WCH CH340 / CH9102**
-  - nRF52840 boards (*Heltec T114, Heltec MeshPocket, RAK WisMesh Tag*) use native Windows USB CDC — no driver needed.
+  - nRF52840 boards (*Heltec T114, MeshPocket, RAK4631 / WisMesh Tag, LilyGO T-Echo, Seeed T1000-E*) use native Windows USB CDC — no driver needed.
 - **Private file ready**: `sahara_guest_invite.json` (contains the shared AES-256 `convoy_psk`, `fixed_ble_pin`, optional admin public key, and isolated guest profiles — no other vehicles' names, Wi-Fi passwords, or private keys).
 
 ---
@@ -27,7 +27,7 @@ By the end, your radio will be running the exact matching **Meshtastic `2.8.4` f
 
 Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in Chrome or Edge.
 
-### Option 1: nRF52840 Boards (*Heltec T114, Heltec MeshPocket, RAK WisMesh Tag*)
+### Option 1: nRF52840 Boards (*Heltec T114, MeshPocket, RAK4631 / WisMesh Tag, LilyGO T-Echo, Seeed T1000-E*)
 
 1. Select your exact **Target** device and firmware version **`2.8.4`**.
 2. Click the **trash-can icon** (*Factory Erase*) and download the **Factory Erase `.uf2`** file.
@@ -37,7 +37,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 6. In the Web Flasher, click **Flash → Download UF2** for **`2.8.4`** and copy that `.uf2` onto the drive.
 7. Wait ~15–20 seconds after reboot so the radio generates its fresh X25519 keypair before connecting over USB.
 
-### Option 2: ESP32-S3 Boards (*Heltec WiFi LoRa 32 V4 / V3*)
+### Option 2: ESP32 / ESP32-S3 Boards (*Heltec V4 / V3, LilyGO T-Beam / T-Beam Supreme / TTGO LoRa32 / T3-S3 / T-Deck, B&Q Station G2*)
 
 1. Plug the radio in over USB with its **868 MHz antenna attached**.
 2. Select your exact **Target** device and firmware version **`2.8.4`**.
@@ -74,7 +74,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
    - **Fleet Fixed BLE PIN:** custom 6-digit PIN *(not `123456`)*
 
 > [!NOTE]
-> The convoy owner can generate a fresh guest invite anytime from **Backups & Mode → Export Guest Invite JSON**. Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`) — never clone another radio's YAML backup with "Full Identity Recovery".
+> The convoy owner can generate a fresh guest invite anytime from **Backups & Mode → Export Guest Invite JSON** (standard 2-profile GPS / No-GPS pack) or **Tailor Guest Invite…** (single pre-tuned profile for a specific radio). Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`) — never clone another radio's YAML backup with "Full Identity Recovery".
 
 ---
 
@@ -107,7 +107,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
    - `Bluetooth Security PIN = FIXED_PIN` (matching the fleet PIN)
 6. **Back up your new radio & share your Node ID:**
    - In **Backups & Mode**, click **Backup Connected** (label it e.g. `golden_<SHORT>`) and save your exported YAML (or your own `sahara_secrets_bundle.json`) into 1Password / encrypted USB.
-   - Send your **`!xxxxxxxx` Node ID** to the convoy lead so they can mark you as a **Favorite** on **`SCV4`** (gives you priority relaying through the lead roof antenna) and confirm `SCV4`'s Admin Public Key is written to your radio if you want OTA Fleet Mode Switching.
+   - Send your **`!xxxxxxxx` Node ID** to the convoy lead so they can mark you as a **Favorite** on **the group lead's base relay (e.g. `SCV4`)** for priority relaying, and confirm their Admin Public Key is written to your radio if you want OTA Fleet Mode Switching.
 
 ---
 

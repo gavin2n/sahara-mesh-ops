@@ -77,26 +77,27 @@ Before leaving internet:
 
 ---
 
-## 4. Fresh 5-Radio Provisioning Workflow (Meshtastic 2.8)
+## 4. Provisioning a Closed Group (Meshtastic 2.8)
 
-1. **Clean Wipe First**:
-   - **Heltec V4**: `https://flasher.meshtastic.org/` → **Full Erase and Install** (2.8.x build).
-   - **T114 / MeshPocket / RAK Tag**: `https://flasher.meshtastic.org/` → Trash-can **Factory Erase UF2** → flash matching 2.8.x `.uf2`.
+1. **Clean Wipe First** (`https://flasher.meshtastic.org/`):
+   - **nRF52840 boards** (*Heltec T114, MeshPocket, RAK4631 / WisMesh Tag, LilyGO T-Echo, Seeed T1000-E*): Trash-can **Factory Erase UF2** → flash matching **2.8.4** `.uf2`.
+   - **ESP32 / ESP32-S3 boards** (*Heltec V4 / V3, LilyGO T-Beam / T-Beam Supreme / TTGO LoRa32 / T3-S3 / T-Deck, B&Q Station G2*): **Full Erase and Install** (**2.8.4** build).
    - Forget old Bluetooth pairings on all phones.
 2. Open **Fleet Setup** tab in Sahara Mesh Ops:
    - Verify **Region = `EU_868`**, **Frequency Slot Pin = `1`** (`869.525 MHz`).
    - Click **New Key** to generate a random 32-byte AES-256 PSK for `Ch 0 (Convoy)`.
-   - Click **Random** for your fleet **Fixed BLE PIN** (replaces `123456` on the screenless RAK Tag).
+   - Click **Random** for your fleet **Fixed BLE PIN** (replaces `123456` on screenless devices like the RAK Tag / T1000-E).
    - Click **Save Blueprint**.
 3. Connect each radio one by one over USB (`USB Serial → Scan → Connect`):
-   - Select its matching profile (`lead_v4`, `veh2_t114`, `veh3_t114`, `nav_pocket`, `scout_tag`).
-   - On **Lead V4** first: click **Grab Connected** next to *Remote Admin Public Key* and **Save Blueprint** so OTA Fleet Mode Switching works later.
+   - Pick one of the 5 pre-loaded profiles (`lead_v4`, `veh2_t114`, `veh3_t114`, `nav_pocket`, `scout_tag`) **or** click **`+ Add Connected Radio`** / **`+ Add Device`** to auto-detect the **Hardware Class**, choose a **Role Sub-Profile** (`CLIENT`, `CLIENT_MUTE`, Low-Power Tracker, `CLIENT_BASE`, or fixed-camp `ROUTER_LATE`), and optionally fine-tune TX power / RX boost / GPS / cadence in the collapsible **RF, GPS & Power Tuning** drawer.
+   - On your **base relay (`CLIENT_BASE`)** first: click **Grab Connected** next to *Remote Admin Public Key* and **Save Blueprint** so OTA Fleet Mode Switching works later.
    - Click **1. Backup Current** → **3. Provision Profile** → confirm all rows show **PASS** in the **2.8 Configuration Audit** table.
    - *(On Heltec V4, tick `Apply Heltec V4 L76K pins (39/38/34)` only if your V4 reports `No GPS present`.)*
-   - *(If connecting to the Heltec V4 over **Wi-Fi / TCP**, tick **Enable / Keep V4 Wi-Fi ON** in Fleet Setup; leave SSID/password blank to preserve credentials already saved on the V4. Provisioning refuses to disable Wi-Fi while connected over TCP.)*
-4. **Never clone backups across radios**:
-   - Backups live in `data/backups/` (ignored by git so secrets never leak).
-   - The **Key-Guard** modal defaults to **Settings Only** (stripping `private_key`, `public_key`, and owner names) and blocks cross-node private key overwrites unless explicitly overridden.
+   - *(If connecting to a PA base over **Wi-Fi / TCP**, tick **Enable / Keep V4 Wi-Fi ON** in Fleet Setup; leave SSID/password blank to preserve saved credentials. Provisioning refuses to disable Wi-Fi while connected over TCP.)*
+4. **Secrets & Guest Invites (Never Commit to Git)**:
+   - Backups live in `data/backups/` (gitignored). **Key-Guard** defaults to **Settings Only** (stripping `private_key`, `public_key`, and owner names) and blocks cross-node private key cloning.
+   - **Export 1Password JSON** (`sahara_secrets_bundle.json`): full owner backup (all profiles, bindings, Wi-Fi creds, and YAML private-key backups) for your own 1Password vault.
+   - **Export Guest Invite JSON** / **Tailor Guest Invite…** (`sahara_guest_invite.json`): sanitized invite containing **only** shared RF settings, `Ch 0` PSK, Fixed BLE PIN, and isolated guest profile(s) — zero other node names, IDs, Wi-Fi creds, or private keys.
 5. **Phone QR Pairing**:
    - Click **Public+Convoy QR** (or **Secure QR**) in Fleet Setup and scan straight from the Meshtastic Android/iOS app — 100% offline SVG QR generation.
 
@@ -106,7 +107,7 @@ Before leaving internet:
 
 1. Uninstall the old **Meshtastic ATAK Plugin** (broken on app 2.8+ since AIDL was removed).
 2. In Meshtastic Android App 2.8+: `Settings → Advanced → TAK Server` → **Enable Local TAK Server** (`127.0.0.1:8089`).
-3. Set **TAK Mesh Channel** = `Ch 0 (Convoy)` and **Mesh to CoT Converter = ON** (so `LEAD-V4` and `NAV-PKT` appear alongside `TAK`/`TAK_TRACKER` nodes).
+3. Set **TAK Mesh Channel** = `Ch 0 (Convoy)` and **Mesh to CoT Converter = ON** (so `CLIENT`, `CLIENT_BASE`, and `CLIENT_MUTE` nodes appear seamlessly on ATAK).
 4. Tap **Export TAK Data Package** → import the `.zip` into **ATAK-CIV** Import Manager.
 
 ---
