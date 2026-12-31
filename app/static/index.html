@@ -425,7 +425,10 @@
       <section id="tab-vault" class="tab-panel">
         <div class="section-header">
           <h2>Backup Vault (Key-Guard) &amp; Fleet Mode Switch</h2>
-          <div class="inline-row">
+          <div class="inline-row" style="flex-wrap:wrap;">
+            <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export Secrets JSON</a>
+            <button id="btn-copy-secrets" class="btn btn-sm">Copy for 1Password</button>
+            <button id="btn-import-secrets" class="btn btn-sm">Import Secrets JSON…</button>
             <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
           </div>
         </div>
@@ -615,6 +618,28 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- IMPORT SECRETS JSON MODAL -->
+  <div id="modal-import-secrets" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="secrets-modal-title">
+    <div class="modal">
+      <h3 id="secrets-modal-title">Import 1Password / Secrets JSON</h3>
+      <p class="small text-muted">
+        Choose a saved <code>sahara_secrets_bundle.json</code> (blueprint + YAML backups) or paste JSON from 1Password directly below. Raw <code>fleet_blueprint.json</code> is also supported.
+      </p>
+      <div class="form-row">
+        <label for="secrets-file-input">Load JSON File</label>
+        <input id="secrets-file-input" type="file" accept=".json" />
+      </div>
+      <div class="form-row">
+        <label for="secrets-json-input">Or Paste JSON</label>
+        <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste sahara_secrets_bundle.json or fleet_blueprint.json from 1Password…"></textarea>
+      </div>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-secrets-cancel" class="btn btn-sm">Cancel</button>
+        <button id="btn-secrets-apply" class="btn btn-primary btn-sm">Import Settings &amp; Backups</button>
+      </div>
+    </div>
   </div>
 
   <!-- KEY-GUARD RESTORE MODAL -->

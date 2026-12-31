@@ -269,11 +269,11 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
     # 2. API tests: bind-node, request-nodeinfo, convoy-exercise (demo mode)
     app = create_app(start_demo=True, data_dir=tmp_path)
     with TestClient(app) as client:
-        b = client.post("/api/blueprint/bind-node", json={"profile_key": "veh2_t114", "node_id": "!7aa7833c"})
+        b = client.post("/api/blueprint/bind-node", json={"profile_key": "veh2_t114", "node_id": "!11223344"})
         assert b.status_code == 200
-        assert b.json()["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!7aa7833c"
+        assert b.json()["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!11223344"
 
-        ni = client.post("/api/tools/request-nodeinfo", json={"destination": "!7aa7833c"})
+        ni = client.post("/api/tools/request-nodeinfo", json={"destination": "!11223344"})
         assert ni.status_code == 200 and ni.json()["ok"] is True
 
         ex = client.post("/api/tools/convoy-exercise", json={})
@@ -326,3 +326,59 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
         assert "!deadbeef" not in [r["node_id"] for r in res["results"]]
     finally:
         db.close()
+
+
+def test_secrets_bundle_export_and_import(tmp_path: Path):
+    from app.backups import save_backup
+
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+
+    # Seed source app with bound node + 1 YAML backup
+    app1 = create_app(start_demo=True, data_dir=src_dir)
+    with TestClient(app1) as c1:
+        bp1 = c1.post(
+            "/api/blueprint/bind-node",
+            json={"profile_key": "veh2_t114", "node_id": "!11223344", "public_key_sha256": "deadbeef12345678"},
+        ).json()["blueprint"]
+        save_backup(
+            {"owner": "SC Test", "security": {"private_key": "TEST_PRIV==", "public_key": "TEST_PUB=="}},
+            {"node_id": "!11223344", "short_name": "SCT1", "public_key": "TEST_PUB=="},
+            label="golden",
+            backups_dir=src_dir / "backups",
+        )
+        exp = c1.get("/api/secrets/export")
+        assert exp.status_code == 200
+        bundle = exp.json()
+        assert bundle["schema_version"] == 1
+        assert len(bundle["backups"]) == 1
+
+        dl = c1.get("/api/secrets/export?download=true")
+        assert dl.status_code == 200
+        assert "sahara_secrets_bundle.json" in dl.headers.get("content-disposition", "")
+
+    # Import into fresh destination app and verify full round-trip
+    app2 = create_app(start_demo=True, data_dir=dst_dir)
+    with TestClient(app2) as c2:
+        imp = c2.post("/api/secrets/import", json=bundle)
+        assert imp.status_code == 200
+        body = imp.json()
+        assert body["ok"] is True
+        assert body["backups_imported"] == 1
+        assert body["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
+        assert body["blueprint"]["fixed_ble_pin"] == bp1["fixed_ble_pin"]
+        assert body["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!11223344"
+        assert len(c2.get("/api/backups").json()["backups"]) == 1
+
+        # Reject path traversal backup filename
+        bad = c2.post(
+            "/api/secrets/import",
+            json={"blueprint": bp1, "backups": {"../evil.yaml": "x: 1"}},
+        )
+        assert bad.status_code == 400
+
+        # Also accept raw fleet_blueprint.json directly
+        raw_imp = c2.post("/api/secrets/import", json=bp1)
+        assert raw_imp.status_code == 200
+        assert raw_imp.json()["backups_imported"] == 0
+        assert raw_imp.json()["blueprint"]["convoy_psk"] == bp1["convoy_psk"]

@@ -13,7 +13,9 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, 
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .backups import diff_backups, list_backups, read_backup, sha256_short
+import re
+
+from .backups import DEFAULT_BACKUPS_DIR, diff_backups, list_backups, read_backup, sha256_short
 from .database import MeshDatabase, utc_now_iso
 from .mesh_service import RadioManager, list_serial_ports
 from .models import (
@@ -124,6 +126,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     db_path = (data_dir / "sahara_mesh_ops.db") if data_dir else None
     logs_dir = (data_dir / "logs") if data_dir else None
     bp_path = (data_dir / "fleet_blueprint.json") if data_dir else None
+    backups_dir = (data_dir / "backups") if data_dir else None
 
     db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
     blueprint_holder: Dict[str, FleetBlueprint] = {"bp": load_blueprint(bp_path)}
@@ -410,12 +413,12 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.get("/api/backups")
     def api_list_backups() -> Dict[str, Any]:
-        return {"backups": list_backups()}
+        return {"backups": list_backups(backups_dir)}
 
     @app.get("/api/backups/file/{filename}")
     def api_read_backup(filename: str) -> Dict[str, Any]:
         try:
-            return read_backup(filename)
+            return read_backup(filename, backups_dir)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -430,7 +433,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     @app.post("/api/backups/diff")
     def api_diff_backups(req: BackupDiffRequest) -> Dict[str, Any]:
         try:
-            return diff_backups(req.file_a, req.file_b)
+            return diff_backups(req.file_a, req.file_b, backups_dir)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -444,6 +447,94 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             )
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    # ---------------- Single-File 1Password JSON Secrets Bundle ----------------
+
+    _SAFE_BACKUP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:yaml|yml)$")
+
+    @app.get("/api/secrets/export")
+    def api_secrets_export(download: bool = False) -> Any:
+        bundle = {
+            "schema_version": 1,
+            "exported_at": utc_now_iso(),
+            "note": (
+                "CONTAINS SECRETS (Ch 0 AES-256 PSK, Fixed BLE PIN, V4 Wi-Fi PSK, and per-node radio YAML "
+                "backups with private keys). Store ONLY in 1Password or an encrypted USB — never commit to Git."
+            ),
+            "blueprint": blueprint_holder["bp"].model_dump(),
+            "backups": {
+                item["filename"]: read_backup(item["filename"], backups_dir)["yaml_text"]
+                for item in list_backups(backups_dir)
+            },
+        }
+        if download:
+            return Response(
+                content=json.dumps(bundle, indent=2),
+                media_type="application/json",
+                headers={"Content-Disposition": 'attachment; filename="sahara_secrets_bundle.json"'},
+            )
+        return bundle
+
+    @app.post("/api/secrets/import")
+    def api_secrets_import(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Secrets payload must be a JSON object.")
+
+        if "blueprint" in payload:
+            bp_raw = payload.get("blueprint")
+            if not isinstance(bp_raw, dict):
+                raise HTTPException(status_code=400, detail="'blueprint' field must be a JSON object.")
+            backups_raw = payload.get("backups") or {}
+            if not isinstance(backups_raw, dict):
+                raise HTTPException(status_code=400, detail="'backups' field must be a filename->YAML object.")
+        elif "profiles" in payload or "convoy_psk" in payload:
+            bp_raw = payload
+            backups_raw = {}
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Unrecognized JSON format. Expected sahara_secrets_bundle.json or fleet_blueprint.json.",
+            )
+
+        # Validate all backup filenames BEFORE writing anything
+        target_dir = Path(backups_dir) if backups_dir else DEFAULT_BACKUPS_DIR
+        validated_backups: List[tuple[Path, str]] = []
+        for fname, yaml_text in backups_raw.items():
+            if (
+                not isinstance(fname, str)
+                or "/" in fname
+                or "\\" in fname
+                or ".." in fname
+                or not _SAFE_BACKUP_NAME_RE.match(fname)
+            ):
+                raise HTTPException(status_code=400, detail=f"Invalid backup filename: {fname!r}")
+            if not isinstance(yaml_text, str):
+                raise HTTPException(status_code=400, detail=f"Backup content for {fname!r} must be a string.")
+            dest = (target_dir / fname).resolve()
+            if dest.parent != target_dir.resolve():
+                raise HTTPException(status_code=400, detail=f"Invalid backup path: {fname!r}")
+            validated_backups.append((dest, yaml_text))
+
+        try:
+            bp = FleetBlueprint.model_validate(bp_raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid blueprint data: {exc}")
+
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+
+        if validated_backups:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for dest, yaml_text in validated_backups:
+                dest.write_text(yaml_text, encoding="utf-8")
+
+        return {
+            "ok": True,
+            "blueprint": saved.model_dump(),
+            "channel_url_public": encode_channel_url(saved, mode="public_convoy", include_public=True),
+            "channel_url_secure": encode_channel_url(saved, mode="offgrid_secure", include_public=False),
+            "backups_imported": len(validated_backups),
+        }
 
     # ---------------- Messaging & Active Field Tools ----------------
 

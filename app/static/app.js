@@ -1673,6 +1673,51 @@ function wireEvents() {
     });
   });
 
+  // Secrets Bundle (1Password single-file JSON export/import)
+  $('btn-copy-secrets').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/secrets/export');
+      await navigator.clipboard.writeText(JSON.stringify(res, null, 2));
+      const bCount = Object.keys(res.backups || {}).length;
+      toast(`Copied full secrets JSON (blueprint + ${bCount} backup(s)) — paste into 1Password.`, 'ok');
+    } catch (e) { toast(`Copy failed: ${e.message}`, 'err'); }
+  });
+  $('btn-import-secrets').addEventListener('click', () => {
+    $('secrets-file-input').value = '';
+    $('secrets-json-input').value = '';
+    $('modal-import-secrets').classList.add('open');
+  });
+  $('secrets-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    $('secrets-json-input').value = await file.text();
+  });
+  $('btn-secrets-cancel').addEventListener('click', () => $('modal-import-secrets').classList.remove('open'));
+  $('btn-secrets-apply').addEventListener('click', async () => {
+    const raw = $('secrets-json-input').value.trim();
+    if (!raw) { toast('Paste JSON or choose a .json file first.', 'warn'); return; }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      toast(`Invalid JSON: ${e.message}`, 'err');
+      return;
+    }
+    try {
+      const res = await api('/api/secrets/import', { method: 'POST', body: JSON.stringify(parsed) });
+      state.blueprint = res.blueprint;
+      state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+      renderBlueprintForm();
+      renderChannelQR();
+      renderProfilePicker();
+      renderProfileDetail();
+      await refreshBackups();
+      renderMonitor();
+      $('modal-import-secrets').classList.remove('open');
+      toast(`Imported blueprint + ${res.backups_imported} YAML backup(s).`, 'ok');
+    } catch (e) { toast(`Import failed: ${e.message}`, 'err'); }
+  });
+
   // Restore Modal
   $('restore-mode-select').addEventListener('change', (e) => {
     $('restore-confirm-wrap').style.display = e.target.value === 'full_with_keys' ? 'flex' : 'none';
