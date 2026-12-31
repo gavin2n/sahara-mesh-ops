@@ -57,9 +57,13 @@
           <h2>Convoy Fleet Telemetry</h2>
           <div class="inline-row">
             <span id="monitor-meta" class="meta">EU_868 • Slot 1 (869.525 MHz) • 10% Hourly Duty Limit</span>
+            <button id="btn-convoy-filter" class="btn btn-sm">Convoy Only</button>
+            <button id="btn-run-exercise" class="btn btn-sm btn-primary">Convoy RF Check</button>
             <button id="btn-poll-all" class="btn btn-sm">Poll Local Stats</button>
           </div>
         </div>
+
+        <div id="exercise-result" class="panel" style="display:none;margin-bottom:14px;"></div>
 
         <div id="fleet-cards" class="grid-cards">
           <div class="panel text-muted">Connect a radio over USB/TCP/BLE or switch to <strong>Demo Sim</strong> in the top bar to stream live convoy telemetry.</div>
@@ -105,6 +109,7 @@
                   <option value="online_sat">Online Satellite (internet)</option>
                 </select>
               </div>
+              <label class="check-row"><input type="checkbox" id="chk-convoy-only" /> Convoy Nodes Only</label>
               <label class="check-row"><input type="checkbox" id="chk-tracks" checked /> Convoy Breadcrumb Trails</label>
               <label class="check-row"><input type="checkbox" id="chk-links" checked /> Neighbor SNR Link Lines</label>
               <label class="check-row"><input type="checkbox" id="chk-range" checked /> SNR / rangetest.csv Dots</label>
@@ -513,6 +518,7 @@
                 <label for="tr-dest">Traceroute Target Node</label>
                 <div class="inline-row">
                   <select id="tr-dest"></select>
+                  <button id="btn-req-nodeinfo" class="btn btn-sm">NodeInfo</button>
                   <button id="btn-run-tr" class="btn btn-sm">Traceroute</button>
                 </div>
               </div>
@@ -560,7 +566,9 @@
                 <option value="">All Portnums</option>
                 <option value="TEXT_MESSAGE_APP">TEXT_MESSAGE_APP</option>
                 <option value="POSITION_APP">POSITION_APP</option>
+                <option value="ATAK_PLUGIN_V2">ATAK_PLUGIN_V2</option>
                 <option value="ATAK_PLUGIN">ATAK_PLUGIN</option>
+                <option value="NODEINFO_APP">NODEINFO_APP</option>
                 <option value="TELEMETRY_APP">TELEMETRY_APP</option>
                 <option value="NEIGHBORINFO_APP">NEIGHBORINFO_APP</option>
                 <option value="TRACEROUTE_APP">TRACEROUTE_APP</option>

@@ -32,9 +32,35 @@ const state = {
   opsElapsedTimer: null,
   opsStartMs: 0,
   btnOrigHtml: {},
+  convoyOnly: false,
   ws: null,
   refreshTimer: null,
 };
+
+function getConvoyProfilesByNodeId() {
+  const map = new Map();
+  const profiles = (state.blueprint && state.blueprint.profiles) || {};
+  for (const p of Object.values(profiles)) {
+    if (p && p.bound_node_id) map.set(p.bound_node_id, p);
+  }
+  return map;
+}
+
+function getConvoyIdSet() {
+  const boundMap = getConvoyProfilesByNodeId();
+  if (boundMap.size > 0) return new Set(boundMap.keys());
+  const ids = new Set();
+  for (const n of state.nodes) {
+    if ((n.short_name || '').toUpperCase().startsWith('SC')) ids.add(n.node_id);
+  }
+  return ids;
+}
+
+function getFilteredNodes(forceConvoy) {
+  if (!forceConvoy) return state.nodes;
+  const ids = getConvoyIdSet();
+  return state.nodes.filter((n) => ids.has(n.node_id));
+}
 
 const OTM_SCOPE_ROUTES = {
   hybrid: ['Morocco_2027_OSM_Hybrid_v3.gpx'],
@@ -394,12 +420,24 @@ function buildSparklineSVG(values, color, minVal, maxVal) {
 
 function renderMonitor() {
   const wrap = $('fleet-cards');
-  if (!state.nodes.length) {
-    wrap.innerHTML = '<div class="panel text-muted">No nodes heard yet. Connect a radio or start <strong>Demo Sim</strong> in the top bar.</div>';
+  const convoyIds = getConvoyIdSet();
+  const filterBtn = $('btn-convoy-filter');
+  if (filterBtn) {
+    const cCount = state.nodes.filter((n) => convoyIds.has(n.node_id)).length;
+    filterBtn.textContent = state.convoyOnly ? `Convoy Only (${cCount})` : `All Mesh (${state.nodes.length})`;
+    filterBtn.className = `btn btn-sm ${state.convoyOnly ? 'btn-primary' : ''}`;
+  }
+
+  const visibleNodes = getFilteredNodes(state.convoyOnly);
+  if (!visibleNodes.length) {
+    wrap.innerHTML = state.convoyOnly
+      ? '<div class="panel text-muted">No bound convoy nodes heard yet. Click <strong>Convoy Only</strong> to show all mesh nodes.</div>'
+      : '<div class="panel text-muted">No nodes heard yet. Connect a radio or start <strong>Demo Sim</strong> in the top bar.</div>';
     return;
   }
 
-  wrap.innerHTML = state.nodes.map((n) => {
+  const boundMap = getConvoyProfilesByNodeId();
+  wrap.innerHTML = visibleNodes.map((n) => {
     const bat = n.battery_level != null ? `${Math.round(n.battery_level)}%` : '—';
     const volt = n.voltage != null ? `${Number(n.voltage).toFixed(2)}V` : '';
     const snr = n.snr != null ? `${Number(n.snr).toFixed(1)} dB` : 'LOCAL';
@@ -411,6 +449,12 @@ function renderMonitor() {
     const dutyPct = Math.min(100, (airTx / 10) * 100);
     const dutyCls = airTx >= 8.5 ? 'err' : (airTx >= 6.5 ? 'warn' : '');
     const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok');
+
+    const alerts = [];
+    if (airTx >= 8.5) alerts.push('<span class="badge err">Near 10% Lockout</span>');
+    else if (airTx >= 6.5) alerts.push('<span class="badge warn">High AirTX</span>');
+    const prof = boundMap.get(n.node_id);
+    if (prof && prof.has_gps && n.lat == null) alerts.push('<span class="badge warn">No GPS Fix</span>');
 
     const snrHist = state.positions
       .filter((p) => p.node_id === n.node_id && p.snr != null)
@@ -426,6 +470,7 @@ function renderMonitor() {
           </div>
           <span class="badge ${roleCls}">${esc(n.role || 'CLIENT')}</span>
         </div>
+        ${alerts.length ? `<div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">${alerts.join('')}</div>` : ''}
         <div class="node-metrics">
           <div>
             <div class="metric-lbl">Battery</div>
@@ -526,8 +571,9 @@ function renderTrendCharts() {
 /* ---------- Tab 2: Map, Morocco Routes & Offline OpenTopoMap ---------- */
 function renderMap() {
   convoyMap.init();
+  const mapConvoyOnly = Boolean($('chk-convoy-only') && $('chk-convoy-only').checked);
   convoyMap.renderData({
-    nodes: state.nodes,
+    nodes: getFilteredNodes(mapConvoyOnly),
     positions: state.positions,
     neighbors: state.neighbors,
     rangePoints: state.rangePoints,
@@ -1088,10 +1134,13 @@ function renderProfilePicker() {
   wrap.innerHTML = order.filter((k) => bp.profiles[k]).map((k) => {
     const p = bp.profiles[k];
     const sel = k === state.selectedProfile ? 'selected' : '';
+    const boundBadge = p.bound_node_id
+      ? `<span class="badge ${p.last_audit_ready === false ? 'warn' : 'ok'}">${esc(p.bound_node_id)} • ${p.last_audit_ready === false ? 'CHECK' : 'READY'}</span>`
+      : '';
     return `
       <div class="profile-item ${sel}" data-profile="${esc(k)}">
         <div class="title"><span>${esc(p.label)}</span><span class="badge accent">${esc(p.role)}</span></div>
-        <div class="hw">${esc(p.hw_summary)}</div>
+        <div class="hw">${esc(p.hw_summary)}${boundBadge ? ` <span style="margin-left:6px;">${boundBadge}</span>` : ''}</div>
       </div>
     `;
   }).join('');
@@ -1311,6 +1360,42 @@ function wireEvents() {
   $('conn-transport').addEventListener('change', updateTransportInputs);
   $('btn-refresh-ports').addEventListener('click', scanPorts);
   $('btn-connect').addEventListener('click', handleConnectToggle);
+  $('btn-convoy-filter').addEventListener('click', () => {
+    state.convoyOnly = !state.convoyOnly;
+    renderMonitor();
+  });
+  $('btn-run-exercise').addEventListener('click', async () => {
+    const btn = $('btn-run-exercise');
+    const panel = $('exercise-result');
+    btn.disabled = true;
+    panel.style.display = 'block';
+    panel.innerHTML = '<div class="small text-muted">Running Convoy RF Exercise (local_stats + Ch 0 DM ACKs + telemetry polls)…</div>';
+    try {
+      const res = await api('/api/tools/convoy-exercise', { method: 'POST', body: JSON.stringify({}) });
+      const rows = (res.targets || []).map((t) => {
+        const ackBadge = t.ack_ok
+          ? '<span class="badge ok">ACK OK</span>'
+          : `<span class="badge err">${esc(t.ack_error || 'FAIL')}</span>`;
+        const snr = t.snr != null ? `${Number(t.snr).toFixed(1)} dB` : '—';
+        const bat = t.battery_level != null ? `${Math.round(t.battery_level)}%` : '—';
+        const air = t.air_util_tx != null ? `${Number(t.air_util_tx).toFixed(2)}%` : '—';
+        const gps = t.has_gps_fix ? '<span class="badge ok">FIX</span>' : '<span class="badge warn">NO FIX</span>';
+        return `<tr><td class="mono"><strong>${esc(t.short_name)}</strong> <span class="text-muted">${esc(t.node_id)}</span></td><td>${ackBadge}</td><td class="mono">${snr}</td><td class="mono">${bat}</td><td class="mono">${air}</td><td>${gps}</td></tr>`;
+      }).join('');
+      panel.innerHTML = `
+        <div class="panel-title"><span>Convoy RF Exercise Scorecard</span><span class="badge info">${esc(res.summary || '')}</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Node</th><th>ACK</th><th>SNR</th><th>Bat</th><th>AirTX</th><th>GPS</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="text-muted">No bound remote convoy nodes yet.</td></tr>'}</tbody></table></div>
+      `;
+      toast(`Convoy RF check: ${res.summary}`, 'ok');
+      await refreshLiveData();
+    } catch (e) {
+      panel.innerHTML = `<div class="small" style="color:var(--err);">Exercise failed: ${esc(e.message)}</div>`;
+      toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+      await refreshOpsStatus();
+    }
+  });
   $('btn-poll-all').addEventListener('click', async () => {
     try {
       const res = await api('/api/tools/telemetry-poll', { method: 'POST', body: JSON.stringify({ destination: '^local', telemetry_type: 'local_stats' }) });
@@ -1325,7 +1410,10 @@ function wireEvents() {
     state.mapBaseApplied = true;
     convoyMap.setBaseLayer(e.target.value);
   });
-  ['chk-tracks', 'chk-links', 'chk-range', 'chk-follow'].forEach((id) => $(id).addEventListener('change', renderMap));
+  ['chk-convoy-only', 'chk-tracks', 'chk-links', 'chk-range', 'chk-follow'].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener('change', renderMap);
+  });
   $('btn-fit-fleet').addEventListener('click', () => {
     const pts = state.nodes.filter((n) => n.lat != null && n.lon != null).map((n) => [n.lat, n.lon]);
     convoyMap.fitBounds(pts);
@@ -1638,6 +1726,14 @@ function wireEvents() {
   // Chat & Field Tools
   $('btn-send-chat').addEventListener('click', sendChat);
   $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
+  $('btn-req-nodeinfo').addEventListener('click', async () => {
+    const dest = $('tr-dest').value;
+    if (!dest) return;
+    try {
+      await api('/api/tools/request-nodeinfo', { method: 'POST', body: JSON.stringify({ destination: dest }) });
+      toast(`NodeInfo requested from ${dest}`, 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
   $('btn-run-tr').addEventListener('click', async () => {
     const dest = $('tr-dest').value;
     if (!dest) return;

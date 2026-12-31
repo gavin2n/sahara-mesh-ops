@@ -10,7 +10,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
-DEFAULT_BACKUPS_DIR = Path(__file__).resolve().parent.parent / "data" / "backups"
+from .paths import DATA_DIR
+
+DEFAULT_BACKUPS_DIR = DATA_DIR / "backups"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 

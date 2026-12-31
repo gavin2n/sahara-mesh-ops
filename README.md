@@ -23,6 +23,15 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
 4. Test offline immediately with **`start_demo.bat`** — simulates all 5 moving radios along the Merzouga → Ouzina → Zagora → Erg Chigaga corridor.
 5. For real radios, double-click **`start.bat`**.
 
+### Portable Windows EXE (No Python / No `.venv`)
+
+To build a standalone folder you can copy straight onto a USB stick or another Windows laptop without installing Python:
+
+1. Double-click **`build_portable.bat`** (runs PyInstaller using `sahara_mesh_ops.spec`).
+2. Copy the entire **`dist\SaharaMeshOps\`** folder to the target Windows machine.
+3. Run **`SaharaMeshOps.exe`** — it auto-opens `http://127.0.0.1:8765` in your browser and stores all writable runtime data (`data\backups\`, `data\logs\`, `data\tiles\`, `data\fleet_blueprint.json`, SQLite DB) right next to the EXE.
+   - Pass `--demo` to launch the 5-radio simulator or `--no-browser` for headless runs.
+
 ---
 
 ## 2. Field Documentation (Why Every Setting Is Chosen)

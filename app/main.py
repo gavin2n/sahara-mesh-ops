@@ -13,18 +13,21 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, 
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .backups import diff_backups, list_backups, read_backup
-from .database import MeshDatabase
+from .backups import diff_backups, list_backups, read_backup, sha256_short
+from .database import MeshDatabase, utc_now_iso
 from .mesh_service import RadioManager, list_serial_ports
 from .models import (
     AuditRequest,
     BackupCreateRequest,
     BackupDiffRequest,
+    BindNodeRequest,
     ChannelUrlRequest,
     ConnectionRequest,
+    ConvoyExerciseRequest,
     FleetBlueprint,
     MessageSendRequest,
     ModeSwitchRequest,
+    NodeInfoRequest,
     ProvisionRequest,
     RangeTestControlRequest,
     ResetRequest,
@@ -61,9 +64,14 @@ from .tile_downloader import (
 )
 from pydantic import BaseModel, Field
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-DOCS_DIR = REPO_ROOT / "docs"
+import threading
+import webbrowser
+
+from .paths import BUNDLE_ROOT, is_frozen
+
+REPO_ROOT = BUNDLE_ROOT
+STATIC_DIR = BUNDLE_ROOT / "app" / "static"
+DOCS_DIR = BUNDLE_ROOT / "docs"
 
 DOC_META = [
     ("README", "Field Manual Index", "60-second fleet cheat sheet & top Meshtastic 2.8 gotchas"),
@@ -277,6 +285,34 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         blueprint_holder["bp"] = saved
         return {"admin_public_key": pk}
 
+    def _record_profile_binding(profile_key: str, audit: Dict[str, Any]) -> None:
+        if radio.transport == "demo" or profile_key not in blueprint_holder["bp"].profiles:
+            return
+        local = (radio.status().get("local_node") or {})
+        nid = local.get("node_id") or ""
+        if not nid:
+            return
+        bp = blueprint_holder["bp"].model_copy(deep=True)
+        prof = bp.profiles[profile_key]
+        prof.bound_node_id = nid
+        prof.bound_public_key_sha256 = sha256_short(local.get("public_key") or "")
+        prof.last_verified_at = utc_now_iso()
+        prof.last_audit_ready = bool(audit.get("ready"))
+        blueprint_holder["bp"] = save_blueprint(bp, bp_path)
+
+    @app.post("/api/blueprint/bind-node")
+    def api_bind_node(req: BindNodeRequest) -> Dict[str, Any]:
+        bp = blueprint_holder["bp"].model_copy(deep=True)
+        if req.profile_key not in bp.profiles:
+            raise HTTPException(status_code=404, detail=f"Unknown profile: {req.profile_key}")
+        prof = bp.profiles[req.profile_key]
+        prof.bound_node_id = req.node_id.strip()
+        if req.public_key_sha256:
+            prof.bound_public_key_sha256 = req.public_key_sha256.strip()
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+        return {"ok": True, "blueprint": saved.model_dump()}
+
     @app.post("/api/channel-url")
     def api_channel_url(req: ChannelUrlRequest) -> Dict[str, Any]:
         url = encode_channel_url(blueprint_holder["bp"], mode=req.mode, include_public=req.include_public)
@@ -287,13 +323,20 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     @app.post("/api/provision")
     def api_provision(req: ProvisionRequest) -> Dict[str, Any]:
         try:
+            favs = list(req.favorite_node_ids or [])
+            if req.profile_key == "lead_v4" and not favs:
+                favs = [
+                    p.bound_node_id
+                    for k, p in blueprint_holder["bp"].profiles.items()
+                    if k != "lead_v4" and p.bound_node_id
+                ]
             res = radio.provision(
                 profile_key=req.profile_key,
                 mode=req.mode,
                 override_long_name=req.override_long_name,
                 override_short_name=req.override_short_name,
                 auto_backup=req.auto_backup,
-                favorite_node_ids=req.favorite_node_ids,
+                favorite_node_ids=favs,
                 set_admin_key=req.set_admin_key,
                 apply_v4_gps_pins=req.apply_v4_gps_pins,
                 v4_wifi_enabled=req.v4_wifi_enabled,
@@ -308,7 +351,8 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 if req.v4_wifi_psk:
                     bp.v4_wifi_psk = req.v4_wifi_psk
                 blueprint_holder["bp"] = save_blueprint(bp, bp_path)
-                res["blueprint"] = blueprint_holder["bp"].model_dump()
+            _record_profile_binding(req.profile_key, res.get("audit") or {})
+            res["blueprint"] = blueprint_holder["bp"].model_dump()
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -316,7 +360,9 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     @app.post("/api/audit")
     def api_audit(req: AuditRequest) -> Dict[str, Any]:
         try:
-            return radio.audit(profile_key=req.profile_key, mode=req.mode)
+            audit = radio.audit(profile_key=req.profile_key, mode=req.mode)
+            _record_profile_binding(req.profile_key, audit)
+            return audit
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -413,6 +459,20 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     def api_traceroute(req: TracerouteRequest) -> Dict[str, Any]:
         try:
             return {"ok": True, "traceroute": radio.send_traceroute(req.destination, hop_limit=req.hop_limit)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tools/request-nodeinfo")
+    def api_request_nodeinfo(req: NodeInfoRequest) -> Dict[str, Any]:
+        try:
+            return radio.request_nodeinfo(req.destination)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/tools/convoy-exercise")
+    def api_convoy_exercise(req: ConvoyExerciseRequest) -> Dict[str, Any]:
+        try:
+            return radio.run_convoy_exercise(req.node_ids or None)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -673,9 +733,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--demo", action="store_true", help="Auto-start 5-radio Moroccan Sahara simulator")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when running as a packaged executable")
     args = parser.parse_args()
 
     application = create_app(start_demo=args.demo)
+    if is_frozen() and not args.no_browser:
+        url = f"http://{args.host}:{args.port}"
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(application, host=args.host, port=args.port, log_level="info")
 
 

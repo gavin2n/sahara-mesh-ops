@@ -10,11 +10,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_TILES_DIR = REPO_ROOT / "data" / "tiles"
-DEFAULT_TRACKS_DIR = REPO_ROOT / "data" / "tracks"
-DEFAULT_ROUTES_DIR = REPO_ROOT / "routes"
-DEFAULT_STARTER_MBTILES = REPO_ROOT / "assets" / "morocco_opentopo_starter.mbtiles"
+from .paths import BUNDLE_ROOT, DATA_DIR
+
+REPO_ROOT = BUNDLE_ROOT
+DEFAULT_TILES_DIR = DATA_DIR / "tiles"
+DEFAULT_TRACKS_DIR = DATA_DIR / "tracks"
+DEFAULT_ROUTES_DIR = BUNDLE_ROOT / "routes"
+DEFAULT_STARTER_MBTILES = BUNDLE_ROOT / "assets" / "morocco_opentopo_starter.mbtiles"
 DEFAULT_ACTIVE_OPENTOPO = DEFAULT_TILES_DIR / "morocco_opentopo.mbtiles"
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")

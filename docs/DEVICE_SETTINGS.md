@@ -8,10 +8,10 @@ Every value in this table matches [`app/profiles.py`](../app/profiles.py) and is
 
 | Setting | `lead_v4` (Heltec V4) | `veh2_t114` (T114 #1) | `veh3_t114` (T114 #2) | `nav_pocket` (MeshPocket) | `scout_tag` (RAK Tag) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Long Name / ATAK Callsign** | `LEAD-V4` | `VEH2-T114` | `VEH3-T114` | `NAV-PKT` | `SCOUT-TAG` |
-| **Short Name** | `LEAD` | `VEH2` | `VEH3` | `PKT` | `TAG` |
+| **Long Name / ATAK Callsign** | `SC Excess Thermal Margin` | `SC Minimal Current Draw` | `SC Last Over The Dune` | `SC No Fixed Coordinates` | `SC Quietly Confident` |
+| **Short Name** | `SCV4` | `SCT1` | `SCT2` | `SCPK` | `SCTK` |
 | **Hardware Platform** | ESP32-S3 + 2MB PSRAM + GC1109 PA + LNA | nRF52840 + SX1262 + TFT | nRF52840 + SX1262 + TFT | nRF52840 + SX1262 + E-ink + Qi2 | nRF52840 + SX1262 + IP66 + 1000mAh |
-| **`device.role`** | **`CLIENT_BASE`** | **`TAK`** | **`TAK`** | **`CLIENT_MUTE`** | **`TAK_TRACKER`** |
+| **`device.role`** | **`CLIENT_BASE`** | **`CLIENT`** | **`CLIENT`** | **`CLIENT_MUTE`** | **`CLIENT_MUTE`** |
 | **`rebroadcast_mode` (Mode A / B)** | `ALL` / `LOCAL_ONLY` | `ALL` / `LOCAL_ONLY` | `ALL` / `LOCAL_ONLY` | `ALL` *(muted)* | **`NONE` / `NONE`** |
 | **`lora.tx_power`** | **`22` dBm** *(capped)* | `0` *(22 dBm max)* | `0` *(22 dBm max)* | `0` *(22 dBm max)* | `0` *(22 dBm max)* |
 | **`lora.sx126x_rx_boosted_gain`** | **`true`** | **`true`** | **`true`** | **`true`** | **`false`** *(battery)* |
@@ -38,7 +38,7 @@ Every value in this table matches [`app/profiles.py`](../app/profiles.py) and is
 
 ## 2. Detailed Hardware-by-Hardware Rationale
 
-### A. Heltec WiFi LoRa 32 V4 (`LEAD-V4`) — Command Vehicle Base
+### A. Heltec WiFi LoRa 32 V4 (`SCV4` — `SC Excess Thermal Margin`) — Command Vehicle Base
 - **Why `CLIENT_BASE` instead of `ROUTER`?**
   `ROUTER` aggressively rebroadcasts *every* packet immediately, causing collisions and wasting hops near towns. `CLIENT_BASE` behaves politely like `CLIENT` for strangers, **while prioritizing rebroadcasts for nodes marked as Favorites** — so your weaker internal-antenna **MeshPocket** and **RAK Tag** automatically piggyback on the V4's roof antenna + PA! *(Always mark the other 4 convoy nodes as Favorites on `LEAD-V4`.)*
 - **Why `tx_power = 22` dBm instead of `0` (27–28 dBm max)?**
@@ -50,10 +50,9 @@ Every value in this table matches [`app/profiles.py`](../app/profiles.py) and is
 - **GPS pin fallback:** If a fresh wipe shows `"No GPS present"`, tick *Apply Heltec V4 L76K pins* in Fleet Setup (`rx_gpio=39`, `tx_gpio=38`, `gps_en_gpio=34`).
 - **Safety:** **Never power on a V4 without an 868 MHz antenna attached** — transmitting into an open SMA can damage the GC1109 PA.
 
-### B. 2× Heltec Mesh Node T114 (`VEH2-T114`, `VEH3-T114`) — Vehicle EUDs
-- **Why `TAK` role?**
-  Each T114 pairs directly to a vehicle's Android phone/tablet running **ATAK-CIV** + **Meshtastic 2.8 Local TAK Server**. `TAK` throttles redundant routine Meshtastic position/nodeinfo broadcasts so ATAK controls CoT PLI cleanly without double-broadcasting.
-  *(If Vehicle #3 ever drives unattended without a phone attached, switch `VEH3-T114` to `TAK_TRACKER`.)*
+### B. 2× Heltec Mesh Node T114 (`SCT1`, `SCT2`) — Vehicle EUDs
+- **Why `CLIENT` instead of `TAK`?**
+  With only 5 radios, `TAK`'s broadcast pruning isn't needed — and `TAK` suppresses standard `NodeInfo` and onboard GPS reporting when a phone isn't attached. **`CLIENT`** keeps full visibility on T114 screens, the laptop map, and GPX logs (even if a cab phone disconnects), while still pairing seamlessly with **ATAK-CIV** via Meshtastic 2.8 **Local TAK Server (`127.0.0.1:8089`, Mesh to CoT Converter = ON)**.
 - **Why `tx_power = 0` & `sx126x_rx_boosted_gain = true`?**
   On nRF52840 + SX1262, `0` selects max legal **22 dBm** with negligible heat, and RX boosted gain adds **~2–3 dB receive sensitivity** for ~2 mA — trivial on vehicle USB or a multi-day T114 battery.
 - **Why external antenna outside the steel cab?**
@@ -61,16 +60,16 @@ Every value in this table matches [`app/profiles.py`](../app/profiles.py) and is
 - **Display & Cab Link:** `screen_on_secs = 60` cuts night glare and battery draw. Use **USB-OTG** between the T114 and cab tablet on corrugated *piste* if Bluetooth ever drops.
 - **Range Test caveat:** On-flash `rangetest.csv` is **ESP32-only** — T114s cannot save CSV to flash. Use Sahara Mesh Ops on the laptop or Android Debug Log export instead.
 
-### C. Heltec MeshPocket (`NAV-PKT`) — Navigator / Walkabout
+### C. Heltec MeshPocket (`SCPK` — `SC No Fixed Coordinates`) — Navigator / Walkabout
 - **Why `CLIENT_MUTE`?**
   The MeshPocket lives inside the Lead Vehicle next to the V4's stronger roof antenna (or in your pocket at camp). `CLIENT_MUTE` stops it from rebroadcasting packets in competition with `LEAD-V4` and wasting hops; `LEAD-V4` relays it via `CLIENT_BASE` Favorites.
 - **Why `gps_mode = NOT_PRESENT`?**
   The MeshPocket has **no onboard GPS**. Leaving GPS enabled wastes polling cycles. Instead, turn ON **"Provide phone location to mesh"** in the paired Meshtastic Android app and grant **"Allow all the time" + Precise location** so background updates don't freeze when the screen locks.
 - **Desert Heat Warning:** The MeshPocket LiPo cell is rated to **45°C max**. **Do not use Qi2 wireless charging in a hot cab or direct sun** — wireless charging adds substantial coil heat. Charge your phone via USB-C instead when cabin temps climb.
 
-### D. RAK WisMesh Tag (`SCOUT-TAG`) — Standalone IP66 Beacon
-- **Why `TAK_TRACKER` + `rebroadcast_mode = NONE`?**
-  Designed to clip onto a backpack, recovery crew, quad/moto, or spare vehicle with **no paired phone**. `TAK_TRACKER` emits compact encrypted PLI automatically onto Ch 0 (showing straight up on ATAK!), while `NONE` stops it from draining its **1000 mAh** battery relaying other vehicles' messages.
+### D. RAK WisMesh Tag (`SCTK` — `SC Quietly Confident`) — Standalone IP66 Beacon
+- **Why `CLIENT_MUTE` + `rebroadcast_mode = NONE`?**
+  Designed to clip onto a backpack, recovery crew, quad/moto, or spare vehicle. **`CLIENT_MUTE`** emits full `POSITION_APP` + `NodeInfo` on encrypted Ch 0 (logged on the laptop map *and* bridged into ATAK via Mesh-to-CoT), while keeping BLE/OTA always awake and preventing the 1000 mAh battery from draining on relays.
 - **Why `sx126x_rx_boosted_gain = false` & longer intervals?**
   Turning RX boost OFF + `gps_update_interval=60s` + `smart_min_interval=120s` + `position_broadcast_secs=1800s` + `device_update_interval=3600s` stretches runtime to **2–3 full days** between magnetic charges. *(Drop `smart_min_interval` to `60s` for short active dune-scouting walks if desired.)*
 - **Mandatory BLE Security:** Because the Tag has **no screen**, it defaults to well-known PIN `123456`. Always apply your fleet's random 6-digit `FIXED_PIN`.

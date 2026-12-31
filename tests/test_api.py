@@ -196,3 +196,133 @@ def test_ops_progress_debug_logs_redaction_and_tak_write(tmp_path: Path):
     assert sent_admin.set_module_config.WhichOneof("payload_variant") == "tak"
 
 
+
+
+def test_stale_link_guard_and_reread_and_heal(tmp_path: Path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from app.database import MeshDatabase
+    from app.mesh_service import RadioManager
+    from app.profiles import build_desired_config, create_default_blueprint
+
+    db = MeshDatabase(db_path=tmp_path / "heal.db", logs_dir=tmp_path / "logs")
+    try:
+        bp = create_default_blueprint()
+        rm = RadioManager(db=db, blueprint_getter=lambda: bp)
+
+        # 1. Dead link raises instead of returning stale SDK cache
+        dead_iface = MagicMock()
+        dead_iface.isConnected.is_set.return_value = False
+        rm.iface = dead_iface
+        rm.transport = "serial"
+        with pytest.raises(RuntimeError, match="link is down"):
+            rm.export_current_config()
+
+        # 2. _reread_and_heal rewrites only dropped sections and verifies pass 2
+        desired = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+        partial = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+        partial["device"]["role"] = "TAK"
+        partial["bluetooth"]["mode"] = "RANDOM_PIN"
+        clean = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+
+        live_iface = MagicMock()
+        live_iface.isConnected.is_set.return_value = True
+        live_iface.localNode = object()
+        rm.iface = live_iface
+
+        reads = [partial, clean]
+        rewritten = []
+        monkeypatch.setattr(rm, "_reopen_iface", lambda *a, **k: True)
+        monkeypatch.setattr(rm, "export_current_config", lambda: reads.pop(0))
+        monkeypatch.setattr(
+            rm,
+            "_apply_config_to_node",
+            lambda _node, patch, _notes, **_kw: rewritten.append(patch),
+        )
+        monkeypatch.setattr("app.mesh_service.time.sleep", lambda _s: None)
+
+        notes = []
+        healed = rm._reread_and_heal(desired, notes)
+        assert set(healed) == {"device", "bluetooth"}
+        assert len(rewritten) == 1
+        assert set(rewritten[0].keys()) == {"device", "bluetooth"}
+        assert notes == []
+    finally:
+        db.close()
+
+
+def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from app.database import MeshDatabase
+    from app.mesh_service import RadioManager, _summarize_atak_packet
+
+    # 1. _summarize_atak_packet extracts byte length + callsign hint
+    payload_bytes = b"\x00\x00H\r\x04DIR5 Group SCTK - test"
+    s = _summarize_atak_packet("ATAK_PLUGIN_V2", {"payload": payload_bytes})
+    assert "TAK V2" in s and f"({len(payload_bytes)} B)" in s and "SCTK" in s
+    s_hex = _summarize_atak_packet("ATAK_PLUGIN_V2", {"payload": payload_bytes.hex()})
+    assert s_hex == s
+
+    # 2. API tests: bind-node, request-nodeinfo, convoy-exercise (demo mode)
+    app = create_app(start_demo=True, data_dir=tmp_path)
+    with TestClient(app) as client:
+        b = client.post("/api/blueprint/bind-node", json={"profile_key": "veh2_t114", "node_id": "!7aa7833c"})
+        assert b.status_code == 200
+        assert b.json()["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!7aa7833c"
+
+        ni = client.post("/api/tools/request-nodeinfo", json={"destination": "!7aa7833c"})
+        assert ni.status_code == 200 and ni.json()["ok"] is True
+
+        ex = client.post("/api/tools/convoy-exercise", json={})
+        assert ex.status_code == 200 and ex.json()["ok"] is True
+        assert len(ex.json()["targets"]) == 4
+        assert all(t["ack_ok"] for t in ex.json()["targets"])
+
+    # 3. Live NODEINFO_APP clears stale TAK -> CLIENT when role is omitted,
+    #    and OTA mode_switch targets only bound nodes with remote before ^local.
+    db = MeshDatabase(db_path=tmp_path / "ni.db", logs_dir=tmp_path / "logs")
+    try:
+        from app.profiles import create_default_blueprint
+
+        bp = create_default_blueprint()
+        bp.profiles["lead_v4"].bound_node_id = "!aaaa0001"
+        bp.profiles["veh2_t114"].bound_node_id = "!bbbb0002"
+        rm = RadioManager(db=db, blueprint_getter=lambda: bp)
+
+        db.upsert_node({"node_id": "!bbbb0002", "long_name": "Meshtastic 0002", "short_name": "0002", "role": "TAK"})
+        rm._on_receive({
+            "fromId": "!bbbb0002",
+            "toId": "^all",
+            "channel": 0,
+            "rxSnr": 6.0,
+            "rxRssi": -30,
+            "decoded": {
+                "portnum": "NODEINFO_APP",
+                "user": {"longName": "SC Minimal Current Draw", "shortName": "SCT1", "hwModel": "HELTEC_MESH_NODE_T114"},
+            },
+        })
+        updated = db.get_node("!bbbb0002")
+        assert updated["long_name"] == "SC Minimal Current Draw"
+        assert updated["short_name"] == "SCT1"
+        assert updated["role"] == "CLIENT"
+
+        # Add a stranger public node to verify OTA mode_switch skips it
+        db.upsert_node({"node_id": "!deadbeef", "long_name": "Stranger", "short_name": "PUB"})
+        order = []
+        mock_iface = MagicMock()
+        mock_iface.myInfo.my_node_num = int("aaaa0001", 16)
+        mock_iface.nodesByNum = {int("aaaa0001", 16): {"user": {"id": "!aaaa0001"}}}
+        mock_iface.localNode = object()
+        mock_iface.getNode.side_effect = lambda d: (order.append(d) or object())
+        rm.iface = mock_iface
+        rm.transport = "serial"
+        monkeypatch.setattr(rm, "_apply_config_to_node", lambda node, _patch, _notes: order.append("^local") if node is mock_iface.localNode else None)
+        res = rm.mode_switch(target="ota_fleet", mode="offgrid_secure", preset="MEDIUM_FAST")
+        assert res["ok"] is True
+        assert [r["node_id"] for r in res["results"]] == ["!bbbb0002", "^local"]
+        assert "!deadbeef" not in [r["node_id"] for r in res["results"]]
+    finally:
+        db.close()

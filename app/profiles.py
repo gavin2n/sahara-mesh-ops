@@ -10,9 +10,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from meshtastic.protobuf import apponly_pb2, channel_pb2, config_pb2
 
 from .models import FleetBlueprint, GpsPinConfig, NodeProfile, OperatingMode
+from .paths import DATA_DIR
 
-DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-BLUEPRINT_PATH = DEFAULT_DATA_DIR / "fleet_blueprint.json"
+DEFAULT_DATA_DIR = DATA_DIR
+BLUEPRINT_PATH = DATA_DIR / "fleet_blueprint.json"
 
 # Meshtastic 2.8 PositionFlags bitmask: ALTITUDE | ALTITUDE_MSL | SATINVIEW | TIMESTAMP | HEADING | SPEED
 POSITION_FLAGS_LIST = ["ALTITUDE", "ALTITUDE_MSL", "SATINVIEW", "TIMESTAMP", "HEADING", "SPEED"]
@@ -45,8 +46,8 @@ def default_profiles() -> Dict[str, NodeProfile]:
             label="Heltec V4 (Lead Base)",
             hw_summary="ESP32-S3 • 2MB PSRAM • GC1109 PA (28 dBm) • L76K GPS • Wi-Fi",
             vehicle_role="Lead / Command Vehicle Base Relay & Store-Forward Server",
-            long_name="LEAD-V4",
-            short_name="LEAD",
+            long_name="SC Excess Thermal Margin",
+            short_name="SCV4",
             role="CLIENT_BASE",
             rebroadcast_mode="ALL",
             secure_rebroadcast_mode="LOCAL_ONLY",
@@ -85,9 +86,9 @@ def default_profiles() -> Dict[str, NodeProfile]:
             label="Heltec T114 #1 (Vehicle 2)",
             hw_summary="nRF52840 • SX1262 (22 dBm) • TFT • L76K GPS",
             vehicle_role="Vehicle #2 • Paired to Android ATAK EUD",
-            long_name="VEH2-T114",
-            short_name="VEH2",
-            role="TAK",
+            long_name="SC Minimal Current Draw",
+            short_name="SCT1",
+            role="CLIENT",
             rebroadcast_mode="ALL",
             secure_rebroadcast_mode="LOCAL_ONLY",
             tx_power=0,
@@ -109,7 +110,7 @@ def default_profiles() -> Dict[str, NodeProfile]:
             range_test_supported=False,
             advisories=[
                 "Run an external mag-mount or window-edge 868 MHz antenna outside the steel cab (+10–15 dB).",
-                "TAK role pairs with Meshtastic Android 2.8 Local TAK Server (127.0.0.1:8089); uninstall legacy plugin.",
+                "CLIENT role keeps NodeInfo & onboard L76K GPS active even without a phone; pairs with Meshtastic Android 2.8 Local TAK Server (127.0.0.1:8089, Mesh to CoT Converter = ON).",
                 "On-flash rangetest.csv is ESP32-only; use Android Debug Log or this laptop logger for SNR logs.",
             ],
         ),
@@ -118,9 +119,9 @@ def default_profiles() -> Dict[str, NodeProfile]:
             label="Heltec T114 #2 (Tail / Veh 3)",
             hw_summary="nRF52840 • SX1262 (22 dBm) • TFT • L76K GPS",
             vehicle_role="Vehicle #3 / Tail-End Charlie • Paired to ATAK EUD",
-            long_name="VEH3-T114",
-            short_name="VEH3",
-            role="TAK",
+            long_name="SC Last Over The Dune",
+            short_name="SCT2",
+            role="CLIENT",
             rebroadcast_mode="ALL",
             secure_rebroadcast_mode="LOCAL_ONLY",
             tx_power=0,
@@ -141,7 +142,7 @@ def default_profiles() -> Dict[str, NodeProfile]:
             wifi_enabled_default=False,
             range_test_supported=False,
             advisories=[
-                "If Vehicle #3 runs unattended without a phone, switch role to TAK_TRACKER.",
+                "CLIENT role keeps onboard L76K GPS & NodeInfo active even if Vehicle #3 runs unattended without a phone.",
                 "External 868 MHz antenna strongly recommended when trailing across dune crests.",
                 "Pair USB-OTG to ATAK tablet on bumpy pistes to avoid Bluetooth disconnects.",
             ],
@@ -151,8 +152,8 @@ def default_profiles() -> Dict[str, NodeProfile]:
             label="Heltec MeshPocket (Navigator)",
             hw_summary="nRF52840 • SX1262 • E-ink • Qi2 Powerbank • NO GPS",
             vehicle_role="Lead Navigator / Camp Walkabout (snapped to phone)",
-            long_name="NAV-PKT",
-            short_name="PKT",
+            long_name="SC No Fixed Coordinates",
+            short_name="SCPK",
             role="CLIENT_MUTE",
             rebroadcast_mode="ALL",
             secure_rebroadcast_mode="LOCAL_ONLY",
@@ -184,9 +185,9 @@ def default_profiles() -> Dict[str, NodeProfile]:
             label="RAK WisMesh Tag (Scout Beacon)",
             hw_summary="nRF52840 • SX1262 • IP66 • 1000mAh • AT6558R GPS",
             vehicle_role="Standalone Unattended Beacon (foot scout / recovery / moto)",
-            long_name="SCOUT-TAG",
-            short_name="TAG",
-            role="TAK_TRACKER",
+            long_name="SC Quietly Confident",
+            short_name="SCTK",
+            role="CLIENT_MUTE",
             rebroadcast_mode="NONE",
             secure_rebroadcast_mode="NONE",
             tx_power=0,
@@ -250,6 +251,16 @@ def save_blueprint(bp: FleetBlueprint, path: Optional[Path] = None) -> FleetBlue
     return bp
 
 
+def psk_fingerprint(psk_str: str) -> str:
+    """Short SHA-256 fingerprint of a base64 PSK (safe to display/log; not reversible)."""
+    import hashlib
+
+    s = (psk_str or "").strip()
+    if not s:
+        return "none"
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:8]
+
+
 def _decode_psk_bytes(psk_str: str) -> bytes:
     s = (psk_str or "").strip()
     if s.startswith("base64:"):
@@ -281,7 +292,7 @@ def build_desired_config(
 
     preset = blueprint.secure_preset if is_secure else blueprint.public_preset
     rebroadcast = p.secure_rebroadcast_mode if is_secure else p.rebroadcast_mode
-    if p.role in ("CLIENT_MUTE",):
+    if p.role in ("CLIENT_MUTE",) and rebroadcast != "NONE":
         rebroadcast = "ALL"  # mute ignores rebroadcasting regardless
     if p.role == "TAK_TRACKER":
         rebroadcast = "NONE"
@@ -568,14 +579,22 @@ def audit_node_config(
         and ch0_psk_len == 32
         and ch0_s.get("psk") == blueprint.convoy_psk
     )
+    # Show a short, non-reversible fingerprint so a PSK mismatch between radios is visible
+    # (radios with different Ch 0 PSKs silently cannot decode each other).
+    ch0_note = "Private Ch 0 encrypts telemetry, Neighbor Info, and Store & Forward."
+    if not ch0_ok and ch0_s.get("name") == blueprint.convoy_channel_name[:11] and ch0_psk_len == 32:
+        ch0_note = (
+            "PSK DIFFERS from the blueprint — this radio cannot decode the rest of the convoy. "
+            "Re-provision (or paste the same PSK on every radio)."
+        )
     checks.append(
         _chk(
             "ch0_private",
             "Ch 0 Private Convoy (AES-256)",
-            f"{blueprint.convoy_channel_name} (32B PSK)",
-            f"{ch0_s.get('name') or '(empty)'} ({ch0_psk_len}B PSK)",
+            f"{blueprint.convoy_channel_name} (32B PSK #{psk_fingerprint(blueprint.convoy_psk)})",
+            f"{ch0_s.get('name') or '(empty)'} ({ch0_psk_len}B PSK #{psk_fingerprint(ch0_s.get('psk', ''))})",
             "pass" if ch0_ok else "fail",
-            "Private Ch 0 encrypts telemetry, Neighbor Info, and Store & Forward.",
+            ch0_note,
         )
     )
     prec0 = ch0_ms.get("position_precision")
@@ -604,19 +623,25 @@ def audit_node_config(
             )
         )
     else:
+        want_pub_psk = blueprint.public_psk or "AQ=="
         ch1_ok = (
             ch1.get("role") == "SECONDARY"
             and ch1_s.get("name") == blueprint.public_channel_name[:11]
+            and ch1_s.get("psk") == want_pub_psk
             and ch1_ms.get("position_precision") in (0, None)
         )
+        # Name + PSK must match the public mesh or this radio will never see public nodes.
         checks.append(
             _chk(
                 "ch1_public",
                 "Ch 1 Public LongFast Leak Guard",
-                "SECONDARY, precision=0",
-                f"{ch1.get('role', 'MISSING')}, precision={ch1_ms.get('position_precision')}",
+                f"SECONDARY '{blueprint.public_channel_name[:11]}' PSK #{psk_fingerprint(want_pub_psk)}, precision=0",
+                (
+                    f"{ch1.get('role', 'MISSING')} '{ch1_s.get('name', '')}' "
+                    f"PSK #{psk_fingerprint(ch1_s.get('psk', ''))}, precision={ch1_ms.get('position_precision')}"
+                ),
                 "pass" if ch1_ok else "fail",
-                "Position precision MUST be 0 on public LongFast.",
+                "Position precision MUST be 0 on public LongFast; name+PSK must match the public mesh to see public nodes.",
             )
         )
 
@@ -810,3 +835,112 @@ def audit_node_config(
         "ready": failed == 0,
         "checks": checks,
     }
+
+
+# ---------------------------------------------------------------------------
+# Write-verification diff: which sections did the radio NOT keep?
+# ---------------------------------------------------------------------------
+
+# Fields we actively manage and can reliably read back with the installed SDK.
+# (tx_power is deliberately excluded: 0 = "region max" and firmware substitutes its own value;
+#  the 2.8 'tak' module is excluded: the pinned SDK wheel cannot read it back.)
+_DIFF_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "lora": ("region", "use_preset", "modem_preset", "channel_num", "hop_limit", "sx126x_rx_boosted_gain", "ignore_mqtt", "config_ok_to_mqtt"),
+    "device": ("role", "rebroadcast_mode"),
+    "position": (
+        "gps_mode",
+        "gps_update_interval",
+        "fixed_position",
+        "position_broadcast_smart_enabled",
+        "broadcast_smart_minimum_distance",
+        "broadcast_smart_minimum_interval_secs",
+        "position_broadcast_secs",
+        "position_flags",
+    ),
+    "display": ("screen_on_secs",),
+    "bluetooth": ("enabled", "mode", "fixed_pin"),
+    "network": ("wifi_enabled",),
+}
+_DIFF_MODULE_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "telemetry": ("device_telemetry_enabled", "device_update_interval"),
+    "neighbor_info": ("enabled", "transmit_over_lora", "update_interval"),
+    "store_forward": ("enabled", "is_server"),
+}
+
+
+def _same_value(want: Any, got: Any) -> bool:
+    """Compare a desired value with a read-back value (protobuf JSON omits default values)."""
+    if got is None:
+        return want in (None, 0, 0.0, "", False, [])
+    if isinstance(want, bool) or isinstance(got, bool):
+        return bool(want) == bool(got)
+    if isinstance(want, (int, float)) and isinstance(got, (int, float)):
+        return float(want) == float(got)
+    return want == got
+
+
+def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a patch (same shape as a desired config) containing only the parts the radio did not keep.
+
+    ``actual`` MUST come from a fresh read of the radio (after a reconnect), never from the SDK's
+    in-memory copy that we just mutated ourselves. An empty dict means everything stuck.
+    """
+    patch: Dict[str, Any] = {}
+
+    if desired.get("owner") and (actual.get("owner") != desired.get("owner") or actual.get("owner_short") != desired.get("owner_short")):
+        patch["owner"] = desired.get("owner")
+        patch["owner_short"] = desired.get("owner_short")
+
+    for section, fields in _DIFF_FIELDS.items():
+        want_sec = desired.get(section)
+        if not isinstance(want_sec, dict):
+            continue
+        got_sec = actual.get(section) or {}
+        check_fields = list(fields)
+        # Optional GPS pin overrides (Heltec V4) are only compared when requested.
+        if section == "position":
+            check_fields += [f for f in ("rx_gpio", "tx_gpio", "gps_en_gpio") if f in want_sec and want_sec.get(f)]
+        if section == "network" and want_sec.get("wifi_ssid"):
+            check_fields.append("wifi_ssid")
+        if any(f in want_sec and not _same_value(want_sec.get(f), got_sec.get(f)) for f in check_fields):
+            patch[section] = want_sec
+
+    want_keys = (desired.get("security") or {}).get("admin_keys") or []
+    if want_keys:
+        got_keys = (actual.get("security") or {}).get("admin_keys") or []
+        if set(want_keys) - set(got_keys):
+            patch["security"] = desired["security"]
+
+    mods_patch: Dict[str, Any] = {}
+    for m_name, fields in _DIFF_MODULE_FIELDS.items():
+        want_mod = (desired.get("modules") or {}).get(m_name)
+        if not isinstance(want_mod, dict):
+            continue
+        got_mod = (actual.get("modules") or {}).get(m_name) or {}
+        if any(f in want_mod and not _same_value(want_mod.get(f), got_mod.get(f)) for f in fields):
+            mods_patch[m_name] = want_mod
+    if mods_patch:
+        patch["modules"] = mods_patch
+
+    ch_patch: List[Dict[str, Any]] = []
+    got_channels = {c.get("index"): c for c in (actual.get("channels") or [])}
+    for want_ch in desired.get("channels") or []:
+        idx = want_ch.get("index")
+        got_ch = got_channels.get(idx) or {}
+        w, g = want_ch.get("settings") or {}, got_ch.get("settings") or {}
+        w_ms, g_ms = w.get("module_settings") or {}, g.get("module_settings") or {}
+        mismatch = want_ch.get("role") != got_ch.get("role", "DISABLED")
+        if want_ch.get("role") != "DISABLED":
+            mismatch = (
+                mismatch
+                or w.get("name", "") != g.get("name", "")
+                or (w.get("psk", "") or "") != (g.get("psk", "") or "")
+                or not _same_value(w_ms.get("position_precision", 0), g_ms.get("position_precision"))
+                or not _same_value(w_ms.get("is_muted", False), g_ms.get("is_muted"))
+            )
+        if mismatch:
+            ch_patch.append(want_ch)
+    if ch_patch:
+        patch["channels"] = ch_patch
+
+    return patch

@@ -57,6 +57,10 @@ class NodeProfile(BaseModel):
     range_test_supported: bool = False
     gps_pins: Optional[GpsPinConfig] = None
     favorite_other_convoy_nodes: bool = False
+    bound_node_id: str = ""
+    bound_public_key_sha256: str = ""
+    last_verified_at: str = ""
+    last_audit_ready: Optional[bool] = None
     advisories: List[str] = Field(default_factory=list)
 
 
@@ -149,6 +153,20 @@ class MessageSendRequest(BaseModel):
 class TracerouteRequest(BaseModel):
     destination: str
     hop_limit: int = Field(default=3, ge=1, le=7)
+
+
+class BindNodeRequest(BaseModel):
+    profile_key: str
+    node_id: str = ""
+    public_key_sha256: str = ""
+
+
+class NodeInfoRequest(BaseModel):
+    destination: str
+
+
+class ConvoyExerciseRequest(BaseModel):
+    node_ids: List[str] = Field(default_factory=list)
 
 
 class TelemetryPollRequest(BaseModel):

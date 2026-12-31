@@ -31,8 +31,11 @@ def test_hardware_specific_rules_and_audit_catches_28_gotchas():
     assert pocket["position"]["gps_mode"] == "NOT_PRESENT"
     assert pocket["device"]["role"] == "CLIENT_MUTE"
 
+    t114 = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    assert t114["device"]["role"] == "CLIENT"
+
     tag = build_desired_config(bp, "scout_tag", mode="offgrid_secure")
-    assert tag["device"]["role"] == "TAK_TRACKER"
+    assert tag["device"]["role"] == "CLIENT_MUTE"
     assert tag["device"]["rebroadcast_mode"] == "NONE"
     assert tag["lora"]["sx126x_rx_boosted_gain"] is False
     assert tag["bluetooth"]["fixed_pin"] != 123456
@@ -125,3 +128,44 @@ def test_v4_wifi_config_and_audit():
     a6 = audit_node_config(v4_on_blank, bp, "lead_v4")
     assert next(c for c in a6["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
 
+
+
+def test_psk_fingerprints_and_diff_config_for_rewrite():
+    import base64
+    from app.profiles import diff_config_for_rewrite, psk_fingerprint
+
+    bp = create_default_blueprint()
+    desired = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+
+    # Fingerprints surfaced on ch0_private and ch1_public
+    a_ok = audit_node_config(desired, bp, "veh2_t114", mode="public_convoy")
+    c0_ok = next(c for c in a_ok["checks"] if c["key"] == "ch0_private")
+    c1_ok = next(c for c in a_ok["checks"] if c["key"] == "ch1_public")
+    assert psk_fingerprint(bp.convoy_psk) in c0_ok["expected"]
+    assert psk_fingerprint(bp.convoy_psk) in c0_ok["actual"]
+    assert psk_fingerprint(bp.public_psk or "AQ==") in c1_ok["expected"]
+
+    # Different 32B PSK fails ch0_private with explicit mismatch guidance
+    wrong_psk = base64.b64encode(b"\x42" * 32).decode("ascii")
+    mismatched = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    mismatched["channels"][0]["settings"]["psk"] = wrong_psk
+    a_bad = audit_node_config(mismatched, bp, "veh2_t114", mode="public_convoy")
+    c0_bad = next(c for c in a_bad["checks"] if c["key"] == "ch0_private")
+    assert c0_bad["status"] == "fail"
+    assert "DIFFERS" in c0_bad["note"]
+    assert psk_fingerprint(wrong_psk) in c0_bad["actual"]
+
+    # diff_config_for_rewrite ignores protobuf-omitted defaults (None vs False/0)
+    actual_same = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    actual_same["lora"]["override_duty_cycle"] = None
+    actual_same["channels"][1]["settings"]["module_settings"]["position_precision"] = None
+    assert diff_config_for_rewrite(desired, actual_same) == {}
+
+    # diff_config_for_rewrite flags only the sections the radio failed to persist
+    actual_partial = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    actual_partial["device"]["role"] = "TAK"
+    actual_partial["bluetooth"]["mode"] = "RANDOM_PIN"
+    actual_partial["channels"][1]["settings"]["name"] = ""
+    patch = diff_config_for_rewrite(desired, actual_partial)
+    assert set(patch.keys()) == {"device", "bluetooth", "channels"}
+    assert [c["index"] for c in patch["channels"]] == [1]
