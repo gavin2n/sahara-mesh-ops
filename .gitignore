@@ -27,6 +27,11 @@ data/*.db-shm
 data/fleet_blueprint.json
 *secrets_bundle*.json
 *guest_invite*.json
+# Damaged/backup copies and atomic-save temp files may contain keys
+*.corrupt.*
+*.bak.*
+.fleet_blueprint.json.*.tmp
+data/auth_token
 
 # OS / Editor
 .DS_Store

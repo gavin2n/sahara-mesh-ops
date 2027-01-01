@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
+from helpers import AuthedTestClient as TestClient
 from meshtastic.protobuf import admin_pb2, channel_pb2, config_pb2, localonly_pb2
 
 from app import mesh_service

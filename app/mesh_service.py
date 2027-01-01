@@ -30,10 +30,56 @@ DEFAULT_LOGS_DIR = DATA_DIR / "logs"
 _REMOTE_ADMIN_TIMEOUT_SECS = 60.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SECRET_KEY_TOKENS = ("psk", "private_key", "password", "secret")
-_INLINE_SECRET_RE = re.compile(
-    r'((?:wifi_psk|private_key|psk|password|secret)["\']?\s*[:=]\s*["\']?)([^"\'\s,}]+)',
-    re.IGNORECASE,
+_SECRET_KEY_TOKENS = ("psk", "privatekey", "adminkey", "passkey", "password", "secret", "fixedpin")
+
+# Quoted values, tolerating escapes and a missing closing quote.
+_DQ = r'"(?:\\.|[^"\\])*(?:"|\\?$)'
+_SQ = r"'(?:\\.|[^'\\])*(?:'|\\?$)"
+
+# Applied in order to every piece of free text that reaches the ops log.
+_SCRUB_RULES: Tuple[Tuple["re.Pattern[str]", str], ...] = (
+    # Python bytes reprs (raw SDK / protobuf payloads)
+    (re.compile(rf"(?<![A-Za-z0-9_])b(?:{_SQ}|{_DQ})", re.DOTALL), "<bytes-redacted>"),
+    # BLE transport hex dumps of any length
+    (re.compile(r"((?:FROMRADIO read|TORADIO write):\s*)[0-9a-fA-F]+"), r"\1<hex-redacted>"),
+    # Quoted protobuf payload / encrypted fields
+    (
+        re.compile(
+            rf"((?<![A-Za-z0-9_])[\"']?(?:payload|encrypted)[\"']?\s*[:=]\s*)(?:{_DQ}|{_SQ})",
+            re.DOTALL,
+        ),
+        r"\1***",
+    ),
+    # Named secret fields
+    (
+        re.compile(
+            r"((?:psk|private_?key|admin_?keys?|session_?passkey|password|secret|fixed_?pin)"
+            r"[\"']?\s*[:=]\s*)"
+            # leave values that are already redacted summaries alone
+            r"(?!\*\*\*|\(empty\)|default(?![^\s,}\])])|\[\d+ (?:key|item)\(s\)\]|<(?:bytes|hex|key)-redacted>)"
+            rf"(?:{_DQ}|{_SQ}|\[(?:{_DQ}|{_SQ}|[^\]\"'])*\]?|[^\s,}}\])\"']+)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        r"\1***",
+    ),
+    # Channel-set share URLs carry the PSK in the fragment
+    (re.compile(r"(meshtastic\.org/e/[^#\s]*#)[A-Za-z0-9_\-=+/]+"), r"\1***"),
+    # Long contiguous or byte-separated hex
+    (re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"), "<hex-redacted>"),
+    (
+        re.compile(
+            r"(?<![0-9A-Fa-f])(?:(?:0x)?[0-9A-Fa-f]{2}(?:\s*,\s*|[\s:\-])){15,}"
+            r"(?:0x)?[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+        ),
+        "<hex-redacted>",
+    ),
+    # Standalone base64 encodings of 16- or 32-byte keys
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/_\-]{43}=|[A-Za-z0-9+/_\-]{22}==)(?![A-Za-z0-9+/_\-=])"
+        ),
+        "<key-redacted>",
+    ),
 )
 
 # Modules supported directly by meshtastic-2.7.11 Node.writeConfig()
@@ -56,12 +102,48 @@ _SDK_WRITE_CONFIG_MODULES = {
 
 
 def _scrub_inline_secrets(text: str) -> str:
-    return _INLINE_SECRET_RE.sub(r"\1***", text)
+    for pattern, replacement in _SCRUB_RULES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _is_secret_key(key: str) -> bool:
+    normalized = key.lower().replace("_", "").replace("-", "")
+    return any(tok in normalized for tok in _SECRET_KEY_TOKENS)
+
+
+def _redact_secret_fields(value: Any) -> Any:
+    """Return a redacted copy; the input (shared with the SDK) is never modified."""
+    if isinstance(value, dict):
+        return {k: "***" if _is_secret_key(str(k)) else _redact_secret_fields(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_secret_fields(v) for v in value]
+    return value
+
+
+def _sanitize_packet_payload(portnum: str, decoded: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of a decoded packet that is safe to persist to SQLite / JSONL."""
+    data = dict(decoded)
+    if portnum in ("ADMIN_APP", "6") or "admin" in data:
+        if "payload" in data:
+            payload = data["payload"]
+            size = f" {len(payload)}B" if isinstance(payload, (bytes, bytearray)) else ""
+            data["payload"] = f"<redacted{size}>"
+        admin = data.get("admin")
+        if isinstance(admin, dict):
+            data["admin"] = {k: "<redacted>" if k == "raw" else v for k, v in admin.items()}
+        elif admin is not None:
+            data["admin"] = "<redacted>"
+    return _redact_secret_fields(data)
 
 
 def _redact_value(key: str, value: Any) -> str:
     lk = key.lower()
-    if any(tok in lk for tok in _SECRET_KEY_TOKENS):
+    if isinstance(value, list):
+        if "key" in lk:
+            return f"[{len(value)} key(s)]"
+        return f"[{len(value)} item(s)]"
+    if _is_secret_key(key):
         if value is None or value == "" or value == b"":
             return "(empty)"
         if isinstance(value, (bytes, bytearray)):
@@ -76,10 +158,6 @@ def _redact_value(key: str, value: Any) -> str:
         except Exception:
             pass
         return "*** (set)"
-    if isinstance(value, list):
-        if any(tok in lk for tok in ("admin_key", "key")):
-            return f"[{len(value)} key(s)]"
-        return f"[{len(value)} item(s)]"
     if isinstance(value, (bytes, bytearray)):
         return f"<{len(value)}B>"
     return str(value)
@@ -382,6 +460,9 @@ class RadioManager:
         detail: str = "",
         verbose: bool = False,
     ) -> Dict[str, Any]:
+        # Scrub before truncating: a cut-off key would no longer match the patterns.
+        message = _scrub_inline_secrets(str(message))[:400]
+        detail = _scrub_inline_secrets(str(detail))[:500] if detail else ""
         with self._ops_lock:
             self._ops_seq += 1
             entry = {
@@ -389,8 +470,8 @@ class RadioManager:
                 "ts": utc_now_iso(),
                 "level": level,  # info | ok | warn | error | debug
                 "stage": stage,
-                "message": str(message)[:400],
-                "detail": str(detail)[:500] if detail else "",
+                "message": message,
+                "detail": detail,
                 "verbose": bool(verbose),
             }
             self._ops_logs.append(entry)
@@ -760,7 +841,7 @@ class RadioManager:
                 distance_m = round(haversine_m(local_coords[0], local_coords[1], from_coords[0], from_coords[1]), 1)
 
             summary = ""
-            payload_obj: Dict[str, Any] = dict(decoded)
+            payload_obj: Dict[str, Any] = _sanitize_packet_payload(portnum, decoded)
             if "text" in decoded:
                 summary = str(decoded["text"])
             elif "position" in decoded:

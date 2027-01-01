@@ -20,6 +20,14 @@ Supported boards include **Heltec V4 / V3 / Wireless Tracker / T114 / MeshPocket
 
 Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies** and automatic **SQLite WAL + daily JSONL** logging.
 
+### Access token & recovery
+
+- The app requires a login token. It is generated into `data/auth_token` on first run; `python -m app.main` prints a `http://…/#token=…` link, or paste the token when the browser asks (the login cookie lasts 30 days).
+- Set `SAHARA_AUTH_TOKEN` to use your own token. API clients can send `Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
+- Only loopback `Host` names (and an explicit `--host` value) are accepted. For LAN access or `0.0.0.0` / `::` binds, list the names/IPs in `SAHARA_ALLOWED_HOSTS` (comma-separated).
+- A damaged `fleet_blueprint.json` stops startup; a `.corrupt.<timestamp>` copy is kept and no keys are regenerated. Restore a good blueprint or secrets bundle, or deliberately move the damaged file away to start with new keys.
+- Packet database/JSONL files and debug logs written by earlier versions may still contain keys. Rotate keys if any were shared.
+
 > **Joining a closed convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the universal **`convoy_guest_invite.json`** in **Fleet Setup → Import Group Invite…** *(use `convoy_secrets_bundle.json` in Backups & Mode for your own 1Password backup)*, **(C)** click **Auto-Configure** (or pick your Device + Use Case) & verify `PASS`, and **(D)** pair ATAK-CIV `2.8`.
 
 ---

@@ -4,9 +4,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -55,6 +58,7 @@ from .device_catalog import (
     slugify_profile_key,
 )
 from .profiles import (
+    BlueprintRecoveryError,
     apply_profile_tuning,
     create_default_blueprint,
     default_profiles,
@@ -87,7 +91,14 @@ from pydantic import BaseModel, Field
 import threading
 import webbrowser
 
-from .paths import BUNDLE_ROOT, is_frozen
+from .paths import BUNDLE_ROOT, DATA_DIR, is_frozen
+from .security import (
+    SESSION_COOKIE,
+    LocalAccessMiddleware,
+    load_or_create_token,
+    session_value,
+    token_matches,
+)
 
 REPO_ROOT = BUNDLE_ROOT
 STATIC_DIR = BUNDLE_ROOT / "app" / "static"
@@ -109,6 +120,10 @@ class TilePlanRequest(BaseModel):
     minzoom: int = Field(default=10, ge=5, le=13)
     maxzoom: int = Field(default=11, ge=5, le=13)
     pad: int = Field(default=0, ge=0, le=1)
+
+
+class LoginRequest(BaseModel):
+    token: str
 
 
 class WebSocketHub:
@@ -143,14 +158,26 @@ class WebSocketHub:
             self._clients.discard(ws)
 
 
-def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> FastAPI:
+def create_app(
+    start_demo: bool = False,
+    data_dir: Optional[Path] = None,
+    auth_token: Optional[str] = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
+) -> FastAPI:
     db_path = (data_dir / "sahara_mesh_ops.db") if data_dir else None
     logs_dir = (data_dir / "logs") if data_dir else None
     bp_path = (data_dir / "fleet_blueprint.json") if data_dir else None
     backups_dir = (data_dir / "backups") if data_dir else None
 
-    db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
+    # Load first: a damaged blueprint must abort before any database handle is opened.
     blueprint_holder: Dict[str, FleetBlueprint] = {"bp": load_blueprint(bp_path)}
+    token = (
+        auth_token
+        or os.environ.get("SAHARA_AUTH_TOKEN", "").strip()
+        or load_or_create_token(data_dir or DATA_DIR)
+    )
+    hosts = list(allowed_hosts or []) + os.environ.get("SAHARA_ALLOWED_HOSTS", "").split(",")
+    db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
     ws_hub = WebSocketHub()
     radio = RadioManager(
         db=db,
@@ -184,12 +211,37 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    # Added last so that it is the outermost user middleware.
+    app.add_middleware(LocalAccessMiddleware, token=token, allowed_hosts=hosts)
+
+    app.state.auth_token = token
     app.state.db = db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
     app.state.bp_path = bp_path
     app.state.tile_dl = tile_dl
     app.state.tiles_dir = tiles_dir
+
+    # ---------------- Access ----------------
+
+    @app.get("/api/health")
+    def api_health() -> Dict[str, Any]:
+        return {"ok": True}
+
+    @app.post("/api/auth/login")
+    def api_login(req: LoginRequest, response: Response) -> Dict[str, Any]:
+        if not token_matches(req.token, token):
+            raise HTTPException(status_code=401, detail="Invalid access token.")
+        # No Secure flag: the app is served over local HTTP.
+        response.set_cookie(
+            SESSION_COOKIE,
+            session_value(token),
+            max_age=30 * 24 * 3600,
+            path="/",
+            httponly=True,
+            samesite="strict",
+        )
+        return {"ok": True}
 
     # ---------------- Core Status & Connections ----------------
 
@@ -1172,7 +1224,13 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     return app
 
 
-app = create_app(start_demo=False)
+def __getattr__(name: str) -> Any:
+    """Build ``app.main:app`` on first access, so that importing this module has no side effects."""
+    if name == "app":
+        application = create_app(start_demo=False)
+        globals()["app"] = application
+        return application
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -1184,9 +1242,24 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when running as a packaged executable")
     args = parser.parse_args()
 
-    application = create_app(start_demo=args.demo, data_dir=Path(args.data_dir) if args.data_dir else None)
+    wildcard = args.host in ("", "0.0.0.0", "::")
+    try:
+        application = create_app(
+            start_demo=args.demo,
+            data_dir=Path(args.data_dir) if args.data_dir else None,
+            allowed_hosts=[] if wildcard else [args.host],
+        )
+    except BlueprintRecoveryError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    url_host = "127.0.0.1" if wildcard else (f"[{args.host}]" if ":" in args.host else args.host)
+    url = f"http://{url_host}:{args.port}"
+    if os.environ.get("SAHARA_AUTH_TOKEN", "").strip():
+        print(f"Open {url} and log in with the token from SAHARA_AUTH_TOKEN.")
+    else:
+        url = f"{url}/#token={quote(application.state.auth_token, safe='')}"
+        print(f"Open {url}")
     if is_frozen() and not args.no_browser:
-        url = f"http://{args.host}:{args.port}"
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(application, host=args.host, port=args.port, log_level="info")
 
