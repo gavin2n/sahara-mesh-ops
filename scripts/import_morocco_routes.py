@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,28 +138,54 @@ def compute_gpx_stats(gpx_path: Path) -> Dict[str, Any]:
     }
 
 
+def _validate_route_payload(data: bytes, staged: Path) -> Dict[str, Any]:
+    """Validate a downloaded GPX payload by writing it to a staging path; raise ValueError if unusable."""
+    if not data.strip():
+        raise ValueError(f"{staged.name}: empty payload")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"{staged.name}: malformed XML ({exc})") from exc
+    if _strip_ns(root.tag) != "gpx":
+        raise ValueError(f"{staged.name}: root element is not <gpx>")
+    staged.write_bytes(data)
+    try:
+        stats = compute_gpx_stats(staged)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"{staged.name}: invalid GPX coordinates ({exc})") from exc
+    if stats["points"] + stats["waypoints"] == 0:
+        raise ValueError(f"{staged.name}: no track, route or waypoint points")
+    return stats
+
+
 def sync_morocco_routes(routes_dir: Path = ROUTES_DIR, timeout: float = 30.0) -> Dict[str, Any]:
     routes_dir.mkdir(parents=True, exist_ok=True)
     entries: List[Dict[str, Any]] = []
-    with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "SaharaMeshOps/1.0"}) as client:
-        for spec in MOROCCO_ROUTE_SPECS:
-            url = f"{RAW_BASE}/{spec['id']}"
-            resp = client.get(url)
-            resp.raise_for_status()
-            target = routes_dir / spec["id"]
-            target.write_bytes(resp.content)
-            # Validate XML and gather stats
-            stats = compute_gpx_stats(target)
-            entries.append({**spec, "source_repo": "gavin2n/morocco-2027", "source_url": url, **stats})
+    # Stage inside routes_dir so the final os.replace stays on one filesystem.
+    with tempfile.TemporaryDirectory(prefix=".sync-", dir=routes_dir) as staging_name:
+        staging = Path(staging_name)
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "SaharaMeshOps/1.0"}) as client:
+            for spec in MOROCCO_ROUTE_SPECS:
+                url = f"{RAW_BASE}/{spec['id']}"
+                resp = client.get(url)
+                resp.raise_for_status()
+                stats = _validate_route_payload(resp.content, staging / spec["id"])
+                entries.append({**spec, "source_repo": "gavin2n/morocco-2027", "source_url": url, **stats})
 
-    manifest = {
-        "source_repo": "gavin2n/morocco-2027",
-        "source_pages": "https://gavin2n.github.io/morocco-2027/",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "routes": entries,
-    }
-    manifest_file = routes_dir / "manifest.json"
-    manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        manifest = {
+            "source_repo": "gavin2n/morocco-2027",
+            "source_pages": "https://gavin2n.github.io/morocco-2027/",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "routes": entries,
+        }
+        staged_manifest = staging / "manifest.json"
+        staged_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        json.loads(staged_manifest.read_text(encoding="utf-8"))  # well-formed JSON before any swap
+
+        # Every payload validated: only now replace the bundled files.
+        for spec in MOROCCO_ROUTE_SPECS:
+            os.replace(staging / spec["id"], routes_dir / spec["id"])
+        os.replace(staged_manifest, routes_dir / "manifest.json")
     return manifest
 
 

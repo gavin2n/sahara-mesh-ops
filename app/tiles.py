@@ -20,6 +20,7 @@ DEFAULT_STARTER_MBTILES = BUNDLE_ROOT / "assets" / "morocco_opentopo_starter.mbt
 DEFAULT_ACTIVE_OPENTOPO = DEFAULT_TILES_DIR / "morocco_opentopo.mbtiles"
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MAX_TRACK_UPLOAD_BYTES = 20 * 1024 * 1024
 _GEOJSON_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
@@ -444,11 +445,23 @@ def save_and_parse_track(
 ) -> Dict[str, Any]:
     target_dir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = _SAFE_RE.sub("_", Path(filename).name).strip("_") or "route.gpx"
-    out_path = target_dir / safe_name
-    out_path.write_bytes(content_bytes)
+    # Strip dots/underscores at the ends so names like ".." or "../x" can never resolve outside target_dir.
+    safe_name = _SAFE_RE.sub("_", Path(filename).name).strip("._") or "route.gpx"
+    stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
+    # Never overwrite an existing track: take the first free "<stem>_<n><suffix>" name.
+    for n in range(1000):
+        candidate = safe_name if n == 0 else f"{stem}_{n}{suffix}"
+        out_path = target_dir / candidate
+        try:
+            with out_path.open("xb") as fh:
+                fh.write(content_bytes)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"Too many tracks already saved as {safe_name!r}")
     geo = _load_parsed_file(out_path)
-    return {"id": safe_name, "filename": safe_name, "geojson": geo, **_geojson_stats(geo)}
+    return {"id": out_path.name, "filename": out_path.name, "geojson": geo, **_geojson_stats(geo)}
 
 
 def list_saved_tracks(tracks_dir: Optional[Path] = None) -> List[Dict[str, Any]]:

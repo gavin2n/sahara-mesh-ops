@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import base64
+import glob
 import hashlib
 import json
+import os
 import secrets
+import tempfile
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -167,30 +172,89 @@ def create_default_blueprint(pack: str = "generic", region: str = "EU_868") -> F
     )
 
 
+class BlueprintRecoveryError(RuntimeError):
+    """The saved blueprint cannot be used and needs manual recovery (keys are never regenerated)."""
+
+
+_SAVE_LOCK = threading.Lock()
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Replace ``target`` so that it always holds either the old or the new complete content."""
+    with _SAVE_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+
+
+def _preserve_corrupt_blueprint(target: Path, raw: bytes) -> BlueprintRecoveryError:
+    """Copy a damaged blueprint aside (the original stays put) and describe how to recover."""
+    copy: Optional[Path] = None
+    failure = ""
+    try:
+        for existing in sorted(target.parent.glob(f"{glob.escape(target.name)}.corrupt.*")):
+            if existing.is_file() and existing.read_bytes() == raw:
+                copy = existing
+                break
+        if copy is None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            candidate = target.with_name(f"{target.name}.corrupt.{stamp}")
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(candidate, flags, 0o600), "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            copy = candidate
+    except OSError as exc:
+        failure = str(exc)
+    preserved = f"A copy was preserved at {copy}." if copy else f"A backup copy could NOT be written ({failure})."
+    return BlueprintRecoveryError(
+        f"Blueprint file {target} is damaged and was not loaded. {preserved} No keys were changed. "
+        "Restore a good fleet_blueprint.json or secrets bundle, or deliberately move the damaged file "
+        "away to start with new keys."
+    )
+
+
 def load_blueprint(path: Optional[Path] = None) -> FleetBlueprint:
     target = Path(path) if path else BLUEPRINT_PATH
-    if target.exists():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            bp = FleetBlueprint.model_validate(data)
-            if not bp.convoy_psk:
-                bp.convoy_psk = generate_psk_b64()
-            if not bp.profiles:
-                bp.profiles = default_profiles(bp.region)
-            return bp
-        except Exception:
-            pass
-    bp = create_default_blueprint()
-    save_blueprint(bp, target)
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        bp = create_default_blueprint()
+        save_blueprint(bp, target)
+        return bp
+    except OSError as exc:
+        raise BlueprintRecoveryError(
+            f"Blueprint file {target} could not be read ({exc.strerror or type(exc).__name__}). "
+            "No keys were changed."
+        ) from exc
+    try:
+        bp = FleetBlueprint.model_validate(json.loads(raw.decode("utf-8")))
+        if not bp.convoy_psk.strip():
+            raise ValueError("convoy_psk is missing")
+    except Exception as exc:
+        raise _preserve_corrupt_blueprint(target, raw) from exc
+    if not bp.profiles:
+        bp.profiles = default_profiles(bp.region)
     return bp
 
 
 def save_blueprint(bp: FleetBlueprint, path: Optional[Path] = None) -> FleetBlueprint:
     target = Path(path) if path else BLUEPRINT_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
     if not bp.convoy_psk:
         bp.convoy_psk = generate_psk_b64()
-    target.write_text(bp.model_dump_json(indent=2), encoding="utf-8")
+    _atomic_write_bytes(target, bp.model_dump_json(indent=2).encode("utf-8"))
     return bp
 
 
@@ -481,6 +545,10 @@ def build_desired_config(
         "position_broadcast_secs": p.position_broadcast_secs,
         "position_flags": compute_position_flags_mask(),
     }
+    if p.fixed_latitude is not None and p.fixed_longitude is not None:
+        pos_cfg["fixed_latitude"] = float(p.fixed_latitude)
+        pos_cfg["fixed_longitude"] = float(p.fixed_longitude)
+        pos_cfg["fixed_altitude"] = float(p.fixed_altitude or 0)
     if apply_v4_gps_pins and p.gps_pins and device_supports_v4_pins(p):
         pos_cfg["rx_gpio"] = p.gps_pins.rx_gpio
         pos_cfg["tx_gpio"] = p.gps_pins.tx_gpio

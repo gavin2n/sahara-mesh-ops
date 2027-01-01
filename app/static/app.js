@@ -102,12 +102,60 @@ function toast(msg, kind = 'info') {
   setTimeout(() => el.remove(), 4200);
 }
 
+/* ---------- Local access login ---------- */
+let authGeneration = 0;
+let loginPromise = null;
+let loginCancelled = false;
+let bootToken = readFragmentToken();
+
+function readFragmentToken() {
+  const m = /^#token=(.*)$/.exec(location.hash);
+  if (!m) return '';
+  history.replaceState(null, '', location.pathname + location.search);
+  try { return decodeURIComponent(m[1]); } catch { return ''; }
+}
+
+function login() {
+  if (!loginPromise) {
+    loginPromise = (async () => {
+      let token = bootToken;
+      bootToken = '';
+      for (;;) {
+        if (!token && !loginCancelled) {
+          token = (window.prompt('Paste the access token from the console window or the data/auth_token file:') || '').trim();
+        }
+        if (!token) {
+          loginCancelled = true;
+          throw new Error('Login cancelled — reload the page and paste the access token to continue.');
+        }
+        const resp = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (resp.ok) {
+          authGeneration += 1;
+          return;
+        }
+        token = '';
+        toast('Access token rejected', 'err');
+      }
+    })().finally(() => { loginPromise = null; });
+  }
+  return loginPromise;
+}
+
 async function api(url, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const resp = await fetch(url, { ...opts, headers });
+  const generation = authGeneration;
+  let resp = await fetch(url, { ...opts, headers });
+  if (resp.status === 401) {
+    if (generation === authGeneration) await login();
+    resp = await fetch(url, { ...opts, headers });
+  }
   const text = await resp.text();
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
@@ -302,7 +350,11 @@ function connectWebSocket() {
     } catch {}
   };
   ws.onclose = () => {
-    setTimeout(connectWebSocket, 3000);
+    setTimeout(async () => {
+      // Re-authenticate if needed; network errors are ignored and we simply retry.
+      try { await api('/api/status'); } catch {}
+      if (!loginCancelled) connectWebSocket();
+    }, 3000);
   };
 }
 
@@ -1749,6 +1801,10 @@ function renderAudit(audit) {
   const badge = $('audit-summary-badge');
   badge.textContent = `${audit.passed}/${audit.total} PASS` + (audit.warned ? ` • ${audit.warned} WARN` : '') + (audit.failed ? ` • ${audit.failed} FAIL` : '');
   badge.className = `badge ${audit.failed ? 'err' : (audit.warned ? 'warn' : 'ok')}`;
+  if (audit.skipped) {
+    badge.textContent = 'NOT VERIFIED';
+    badge.className = 'badge warn';
+  }
   $('audit-tbody').innerHTML = (audit.checks || []).map((c) => {
     const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'warn' : 'err');
     return `
@@ -2320,7 +2376,13 @@ function wireEvents() {
         renderProfileDetail();
       }
       renderAudit(res.audit);
-      toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      if (res.verified === false) {
+        toast(res.audit.skipped
+          ? `Provisioned ${state.selectedProfile}: written, not verified`
+          : `Provisioned ${state.selectedProfile}: verification did not pass (${res.audit.passed}/${res.audit.total} PASS, ${res.audit.failed} FAIL)`, 'warn');
+      } else {
+        toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      }
       if (res.notes && res.notes.length) {
         toast(res.notes[0], 'info');
       }
@@ -2413,7 +2475,17 @@ function wireEvents() {
         const resEl = $('mode-switch-result');
         resEl.textContent = JSON.stringify(res.results, null, 2);
         resEl.style.display = 'block';
-        toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
+        if (res.ok) {
+          toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
+        } else {
+          const results = res.results || [];
+          const failed = results.filter((r) => !r.ok);
+          const reasons = failed.map((r) => `${r.node_id}: ${r.error}`).join('; ');
+          toast(
+            `Mode switch ${res.partial ? 'partially failed' : 'failed'}: ${results.length - failed.length}/${results.length} succeeded; fleet mode not saved. ${reasons}`,
+            res.partial ? 'warn' : 'err',
+          );
+        }
         await refreshAllData();
       } catch (e) { toast(e.message, 'err'); }
     });
@@ -2603,6 +2675,7 @@ async function boot() {
   initThemeAndTabs();
   wireEvents();
   updateTransportInputs();
+  await api('/api/status'); // log in once before any parallel requests
   await scanPorts();
   await refreshAllData();
   connectWebSocket();

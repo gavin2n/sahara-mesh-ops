@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import base64
 import csv
+import functools
 import io
+import ipaddress
 import logging
+import os
 import re
+import socket
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 from google.protobuf.json_format import MessageToDict
@@ -20,17 +25,120 @@ from pubsub import pub
 from .backups import prepare_restore, save_backup
 from .database import MeshDatabase, haversine_m, utc_now_iso
 from .models import FleetBlueprint, OperatingMode
-from .paths import DATA_DIR
-from .profiles import audit_node_config, build_desired_config, diff_config_for_rewrite
+from .profiles import _same_value, audit_node_config, build_desired_config, diff_config_for_rewrite
 from .simulator import SaharaSimulator
 
-DEFAULT_LOGS_DIR = DATA_DIR / "logs"
+# How long to wait for a remote radio to confirm each over-the-air admin request.
+_REMOTE_ADMIN_TIMEOUT_SECS = 60.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SECRET_KEY_TOKENS = ("psk", "private_key", "password", "secret")
-_INLINE_SECRET_RE = re.compile(
-    r'((?:wifi_psk|private_key|psk|password|secret)["\']?\s*[:=]\s*["\']?)([^"\'\s,}]+)',
-    re.IGNORECASE,
+
+logger = logging.getLogger(__name__)
+
+# V4 rangetest.csv pull hardening (SSRF mitigation).
+_V4_DEFAULT_ALLOWED_HOSTS = ("meshtastic.local",)
+_V4_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_V4_METADATA_IPS = frozenset({ipaddress.ip_address("169.254.169.254"), ipaddress.ip_address("fd00:ec2::254")})
+
+
+def _v4_allowed_entries() -> set:
+    """Hosts/IPs exempt from the private-address check: defaults plus SAHARA_V4_ALLOWED_HOSTS (comma list)."""
+    extra = os.environ.get("SAHARA_V4_ALLOWED_HOSTS", "").split(",")
+    return {e.strip().lower() for e in (*_V4_DEFAULT_ALLOWED_HOSTS, *extra) if e.strip()}
+
+
+def _validated_v4_url(scheme: str, host: str) -> str:
+    """Return the rangetest.csv URL for an allowed scheme/host, or raise ValueError."""
+    scheme = (scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Only http and https are allowed for V4 pulls.")
+    host = (host or "").strip()
+    parts = urlsplit(f"{scheme}://{host}")
+    # Reject userinfo, paths, queries and fragments smuggled into the host field.
+    if not parts.hostname or parts.netloc != host or parts.username is not None or parts.password is not None:
+        raise ValueError(f"Invalid V4 host: {host!r}")
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve V4 host {parts.hostname!r}: {exc}") from exc
+    ips = {ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos}
+    if ips & _V4_METADATA_IPS:
+        raise ValueError("V4 host resolves to a cloud metadata address; refusing.")
+    allowed = _v4_allowed_entries()
+    if parts.hostname.lower() not in allowed and not any(str(ip) in allowed for ip in ips):
+        for ip in ips:
+            # not is_global also covers shared/CGNAT space (100.64.0.0/10), which is_private misses.
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise ValueError(
+                    f"V4 host {parts.hostname!r} resolves to non-public address {ip}; "
+                    "add it to SAHARA_V4_ALLOWED_HOSTS to permit it."
+                )
+    return f"{scheme}://{parts.netloc}/rangetest.csv"
+
+
+def _fetch_v4_csv(url: str, timeout_secs: float) -> str:
+    """GET the CSV with an overall deadline and a hard response-size cap."""
+    deadline = time.monotonic() + timeout_secs
+    buf = bytearray()
+    with httpx.stream("GET", url, timeout=timeout_secs) as resp:
+        resp.raise_for_status()
+        for chunk in resp.iter_bytes():
+            buf.extend(chunk)
+            if len(buf) > _V4_MAX_RESPONSE_BYTES:
+                raise ValueError(f"V4 response exceeds {_V4_MAX_RESPONSE_BYTES} bytes.")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"V4 pull exceeded {timeout_secs}s.")
+    return buf.decode("utf-8", errors="replace")
+_SECRET_KEY_TOKENS = ("psk", "privatekey", "adminkey", "passkey", "password", "secret", "fixedpin")
+
+# Quoted values, tolerating escapes and a missing closing quote.
+_DQ = r'"(?:\\.|[^"\\])*(?:"|\\?$)'
+_SQ = r"'(?:\\.|[^'\\])*(?:'|\\?$)"
+
+# Applied in order to every piece of free text that reaches the ops log.
+_SCRUB_RULES: Tuple[Tuple["re.Pattern[str]", str], ...] = (
+    # Python bytes reprs (raw SDK / protobuf payloads)
+    (re.compile(rf"(?<![A-Za-z0-9_])b(?:{_SQ}|{_DQ})", re.DOTALL), "<bytes-redacted>"),
+    # BLE transport hex dumps of any length
+    (re.compile(r"((?:FROMRADIO read|TORADIO write):\s*)[0-9a-fA-F]+"), r"\1<hex-redacted>"),
+    # Quoted protobuf payload / encrypted fields
+    (
+        re.compile(
+            rf"((?<![A-Za-z0-9_])[\"']?(?:payload|encrypted)[\"']?\s*[:=]\s*)(?:{_DQ}|{_SQ})",
+            re.DOTALL,
+        ),
+        r"\1***",
+    ),
+    # Named secret fields
+    (
+        re.compile(
+            r"((?:psk|private_?key|admin_?keys?|session_?passkey|password|secret|fixed_?pin)"
+            r"[\"']?\s*[:=]\s*)"
+            # leave values that are already redacted summaries alone
+            r"(?!\*\*\*|\(empty\)|default(?![^\s,}\])])|\[\d+ (?:key|item)\(s\)\]|<(?:bytes|hex|key)-redacted>)"
+            rf"(?:{_DQ}|{_SQ}|\[(?:{_DQ}|{_SQ}|[^\]\"'])*\]?|[^\s,}}\])\"']+)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        r"\1***",
+    ),
+    # Channel-set share URLs carry the PSK in the fragment
+    (re.compile(r"(meshtastic\.org/e/[^#\s]*#)[A-Za-z0-9_\-=+/]+"), r"\1***"),
+    # Long contiguous or byte-separated hex
+    (re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"), "<hex-redacted>"),
+    (
+        re.compile(
+            r"(?<![0-9A-Fa-f])(?:(?:0x)?[0-9A-Fa-f]{2}(?:\s*,\s*|[\s:\-])){15,}"
+            r"(?:0x)?[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+        ),
+        "<hex-redacted>",
+    ),
+    # Standalone base64 encodings of 16- or 32-byte keys
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9+/_\-])(?:[A-Za-z0-9+/_\-]{43}=|[A-Za-z0-9+/_\-]{22}==)(?![A-Za-z0-9+/_\-=])"
+        ),
+        "<key-redacted>",
+    ),
 )
 
 # Modules supported directly by meshtastic-2.7.11 Node.writeConfig()
@@ -53,12 +161,48 @@ _SDK_WRITE_CONFIG_MODULES = {
 
 
 def _scrub_inline_secrets(text: str) -> str:
-    return _INLINE_SECRET_RE.sub(r"\1***", text)
+    for pattern, replacement in _SCRUB_RULES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _is_secret_key(key: str) -> bool:
+    normalized = key.lower().replace("_", "").replace("-", "")
+    return any(tok in normalized for tok in _SECRET_KEY_TOKENS)
+
+
+def _redact_secret_fields(value: Any) -> Any:
+    """Return a redacted copy; the input (shared with the SDK) is never modified."""
+    if isinstance(value, dict):
+        return {k: "***" if _is_secret_key(str(k)) else _redact_secret_fields(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_secret_fields(v) for v in value]
+    return value
+
+
+def _sanitize_packet_payload(portnum: str, decoded: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of a decoded packet that is safe to persist to SQLite / JSONL."""
+    data = dict(decoded)
+    if portnum in ("ADMIN_APP", "6") or "admin" in data:
+        if "payload" in data:
+            payload = data["payload"]
+            size = f" {len(payload)}B" if isinstance(payload, (bytes, bytearray)) else ""
+            data["payload"] = f"<redacted{size}>"
+        admin = data.get("admin")
+        if isinstance(admin, dict):
+            data["admin"] = {k: "<redacted>" if k == "raw" else v for k, v in admin.items()}
+        elif admin is not None:
+            data["admin"] = "<redacted>"
+    return _redact_secret_fields(data)
 
 
 def _redact_value(key: str, value: Any) -> str:
     lk = key.lower()
-    if any(tok in lk for tok in _SECRET_KEY_TOKENS):
+    if isinstance(value, list):
+        if "key" in lk:
+            return f"[{len(value)} key(s)]"
+        return f"[{len(value)} item(s)]"
+    if _is_secret_key(key):
         if value is None or value == "" or value == b"":
             return "(empty)"
         if isinstance(value, (bytes, bytearray)):
@@ -73,10 +217,6 @@ def _redact_value(key: str, value: Any) -> str:
         except Exception:
             pass
         return "*** (set)"
-    if isinstance(value, list):
-        if any(tok in lk for tok in ("admin_key", "key")):
-            return f"[{len(value)} key(s)]"
-        return f"[{len(value)} item(s)]"
     if isinstance(value, (bytes, bytearray)):
         return f"<{len(value)}B>"
     return str(value)
@@ -280,6 +420,46 @@ def _safe_set_proto_field(msg: Any, field_name: str, value: Any) -> bool:
         return False
 
 
+def _module_dict(msg: Any) -> Dict[str, Any]:
+    """Serialize a protobuf message keeping explicit False/0/default values (needed for backups)."""
+    try:
+        out = MessageToDict(msg, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    except TypeError:  # older protobuf without always_print_fields_with_no_presence
+        out = MessageToDict(msg, preserving_proto_field_name=True, including_default_value_fields=True)
+    # Fields with explicit presence (proto3 optional) are still omitted when unset; add them back.
+    for field in msg.DESCRIPTOR.fields:
+        if field.name in out or field.label == field.LABEL_REPEATED or field.message_type is not None:
+            continue
+        value = getattr(msg, field.name)
+        if field.enum_type is not None:
+            enum_val = field.enum_type.values_by_number.get(int(value))
+            value = enum_val.name if enum_val else int(value)
+        elif isinstance(value, (bytes, bytearray)):
+            value = base64.b64encode(bytes(value)).decode("ascii")
+        out[field.name] = value
+    return out
+
+
+def _restore_mismatches(want: Dict[str, Any], got: Dict[str, Any]) -> List[str]:
+    """Sections of a restored snapshot that differ on read-back, checking every restored value."""
+
+    def differs(w: Dict[str, Any], g: Dict[str, Any]) -> bool:
+        # An empty admin key list is never written, so there is nothing to verify for it.
+        return any(k in g and not (k == "admin_keys" and not v) and not _same_value(v, g[k]) for k, v in w.items())
+
+    bad = set(diff_config_for_rewrite(want, got))
+    for section, values in want.items():
+        if not isinstance(values, dict):
+            continue
+        got_sec = got.get(section) or {}
+        if section == "modules":
+            if any(isinstance(v, dict) and differs(v, got_sec.get(m) or {}) for m, v in values.items()):
+                bad.add(section)
+        elif differs(values, got_sec):
+            bad.add(section)
+    return sorted(bad)
+
+
 def _enum_name(enum_cls: Any, number: Any) -> str:
     try:
         return enum_cls.Name(int(number))
@@ -326,6 +506,28 @@ def _connection_error_hint(transport: str, exc: Exception) -> str:
     return ""
 
 
+class RadioBusyError(RuntimeError):
+    """Another mutually exclusive radio operation is still running."""
+
+
+def _exclusive_radio_op(fn:Callable[..., Any]) -> Callable[..., Any]:
+    """Refuse to start a mutually exclusive radio operation while another one is still running."""
+
+    @functools.wraps(fn)
+    def wrapper(self: "RadioManager", *args: Any, **kwargs: Any) -> Any:
+        if not self._radio_op_lock.acquire(blocking=False):
+            raise RadioBusyError(
+                f"Radio busy:cannot start {fn.__name__} while another radio operation is running. "
+                "Wait for it to finish and try again."
+            )
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._radio_op_lock.release()
+
+    return wrapper
+
+
 class RadioManager:
     """Manages active Meshtastic transport (Serial / TCP / BLE / Demo) and logging."""
 
@@ -335,13 +537,19 @@ class RadioManager:
         blueprint_getter: Callable[[], FleetBlueprint],
         event_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
         backups_dir: Optional[Path] = None,
+        demo_db: Optional[MeshDatabase] = None,
     ) -> None:
-        self.db = db
+        self.live_db = db
+        self.demo_db = demo_db
         self.get_blueprint = blueprint_getter
         self._event_cb = event_cb or (lambda _evt: None)
         self.backups_dir = backups_dir
+        # Lock order: _conn_lock (serializes connect/disconnect), then _lock (short state access only).
+        self._conn_lock = threading.RLock()
         self._lock = threading.RLock()
         self._ops_lock = threading.RLock()
+        # Held for the whole of provision / restore / disconnect / mode_switch; see _exclusive_radio_op.
+        self._radio_op_lock = threading.RLock()
         self._ops_logs: Deque[Dict[str, Any]] = deque(maxlen=500)
         self._ops_seq: int = 0
         self._ops_state: Dict[str, Any] = _idle_ops_state()
@@ -357,8 +565,19 @@ class RadioManager:
         self.simulator: Optional[SaharaSimulator] = None
         self._subscribed = False
         self._last_error: str = ""
+        # Count of inbound packets that failed processing (logged with context in _on_receive).
+        self.packet_errors: int = 0
+        # Set by the SDK's connection.lost event; cleared by a new established link.
+        self._link_lost: bool = False
         # Routing NAKs (e.g. PKI_SEND_FAIL_PUBLIC_KEY, RATE_LIMIT_EXCEEDED) returned for our admin writes
         self._nak_events: Deque[Dict[str, Any]] = deque(maxlen=200)
+
+    @property
+    def db(self) -> MeshDatabase:
+        """The database for the active transport; demo traffic never shares the real logs."""
+        if self.transport == "demo" and self.demo_db is not None:
+            return self.demo_db
+        return self.live_db
 
     def set_event_callback(self, cb: Callable[[Dict[str, Any]], None]) -> None:
         self._event_cb = cb
@@ -379,6 +598,9 @@ class RadioManager:
         detail: str = "",
         verbose: bool = False,
     ) -> Dict[str, Any]:
+        # Scrub before truncating: a cut-off key would no longer match the patterns.
+        message = _scrub_inline_secrets(str(message))[:400]
+        detail = _scrub_inline_secrets(str(detail))[:500] if detail else ""
         with self._ops_lock:
             self._ops_seq += 1
             entry = {
@@ -386,8 +608,8 @@ class RadioManager:
                 "ts": utc_now_iso(),
                 "level": level,  # info | ok | warn | error | debug
                 "stage": stage,
-                "message": str(message)[:400],
-                "detail": str(detail)[:500] if detail else "",
+                "message": message,
+                "detail": detail,
                 "verbose": bool(verbose),
             }
             self._ops_logs.append(entry)
@@ -548,6 +770,17 @@ class RadioManager:
         pub.subscribe(self._on_conn_lost, "meshtastic.connection.lost")
         self._subscribed = True
 
+    def _link_up(self) -> bool:
+        """False once the SDK reported the link lost, or the interface is gone or closed."""
+        if self.transport == "disconnected" or self._link_lost:
+            return False
+        if self.transport == "demo":
+            return self.simulator is not None
+        if self.iface is None:
+            return False
+        ev = getattr(self.iface, "isConnected", None)
+        return not (ev is not None and hasattr(ev, "is_set") and not ev.is_set())
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
             local_info: Dict[str, Any] = {}
@@ -560,11 +793,12 @@ class RadioManager:
 
                 local_info["detected_hardware_class"] = detect_hardware_class(local_info.get("hw_model") or "")
             return {
-                "connected": self.transport != "disconnected",
+                "connected": self._link_up(),
                 "transport": self.transport,
                 "target": self.connection_target,
                 "connected_at": self.connected_at,
                 "last_error": self._last_error,
+                "packet_errors": self.packet_errors,
                 "local_node": local_info,
                 "db_stats": self.db.get_stats(),
             }
@@ -577,9 +811,11 @@ class RadioManager:
         tcp_port: int = 4403,
         ble_address: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
+        # _conn_lock only: slow radio I/O must not hold _lock, which status() needs.
+        with self._conn_lock:
             self.disconnect(silent=True)
-            self._last_error = ""
+            with self._lock:
+                self._last_error = ""
             target_label = (
                 "5-Radio Convoy Demo Simulator"
                 if transport == "demo"
@@ -596,13 +832,20 @@ class RadioManager:
             )
             if transport == "demo":
                 self._step_start("open", "Starting 5-radio convoy demo simulator")
-                self.simulator = SaharaSimulator(self.db, self.get_blueprint, self._emit)
-                self.simulator.start()
+                if self.demo_db is None:
+                    err_msg = "Demo mode needs a separate demo database."
+                    self._step_done("open", "error", err_msg)
+                    self._finish_op("error", f"Connect failed: {err_msg}")
+                    raise RuntimeError(err_msg)
+                simulator = SaharaSimulator(self.demo_db, self.get_blueprint, self._emit)
+                simulator.start()
                 self._step_done("open", "done", "Simulator thread started")
                 self._step_start("handshake", "Seeding convoy demo fleet")
-                self.transport = "demo"
-                self.connection_target = target_label
-                self.connected_at = utc_now_iso()
+                with self._lock:
+                    self.simulator = simulator
+                    self.transport = "demo"
+                    self.connection_target = target_label
+                    self.connected_at = utc_now_iso()
                 self._step_done("handshake", "done", "5 demo radios online")
                 self._step_start("ready", "Reading local node metadata")
                 st = self.status()
@@ -614,33 +857,41 @@ class RadioManager:
 
             self._ensure_pubsub()
             self._attach_sdk_logging()
-            self._radio_debug_stream = _OpsLogStream(self.log_op)
+            debug_stream = _OpsLogStream(self.log_op)
+            with self._lock:
+                self._radio_debug_stream = debug_stream
+            iface: Any = None
             try:
                 self._step_start("open", f"Opening {transport.upper()} target {target_label}")
                 if transport == "serial":
                     from meshtastic.serial_interface import SerialInterface
 
-                    self.iface = SerialInterface(devPath=port, debugOut=self._radio_debug_stream) if port else SerialInterface(debugOut=self._radio_debug_stream)
-                    self.connection_target = port or "auto-serial"
+                    iface = SerialInterface(devPath=port, debugOut=debug_stream) if port else SerialInterface(debugOut=debug_stream)
+                    target = port or "auto-serial"
                 elif transport == "tcp":
                     if not host:
                         raise ValueError("Host/IP required for TCP/Wi-Fi connection.")
                     from meshtastic.tcp_interface import TCPInterface
 
-                    self.iface = TCPInterface(hostname=host, portNumber=tcp_port, debugOut=self._radio_debug_stream)
-                    self.connection_target = f"{host}:{tcp_port}"
+                    iface = TCPInterface(hostname=host, portNumber=tcp_port, debugOut=debug_stream)
+                    target = f"{host}:{tcp_port}"
                 elif transport == "ble":
                     from meshtastic.ble_interface import BLEInterface
 
-                    self.iface = BLEInterface(address=ble_address) if ble_address else BLEInterface(None)
-                    self.connection_target = ble_address or "auto-ble"
+                    iface = BLEInterface(address=ble_address) if ble_address else BLEInterface(None)
+                    target = ble_address or "auto-ble"
                 else:
                     raise ValueError(f"Unsupported transport: {transport}")
 
-                self._step_done("open", "done", f"Opened {self.connection_target}")
+                self._verify_link(iface, auto_serial=transport == "serial" and not port)
+                with self._lock:
+                    self.iface = iface
+                    self.transport = transport
+                    self.connection_target = target
+                    self.connected_at = utc_now_iso()
+
+                self._step_done("open", "done", f"Opened {target}")
                 self._step_start("handshake", "Syncing NodeDB & device config from radio")
-                self.transport = transport
-                self.connected_at = utc_now_iso()
                 self._sync_nodedb_from_iface()
                 node_cnt = len(getattr(self.iface, "nodes", None) or {})
                 self._step_done("handshake", "done", f"Synced {node_cnt} node(s)")
@@ -656,44 +907,77 @@ class RadioManager:
                 self._finish_op("success", f"Connected to {self.connection_target}")
                 self._emit({"type": "connection", "status": st})
                 return st
-            except Exception as exc:
-                self._last_error = str(exc)
-                hint = _connection_error_hint(transport, exc)
-                self._step_done("open", "error", str(exc))
+            except (Exception, SystemExit) as exc:
+                # The SDK calls sys.exit() on some failures; that must never take the server down.
+                error: BaseException = exc
+                if isinstance(exc, SystemExit):
+                    if transport == "serial" and not port:
+                        error = RuntimeError(
+                            "Automatic port selection failed: multiple serial ports may be present. "
+                            "Select a specific port and connect again."
+                        )
+                    else:
+                        error = RuntimeError(f"The Meshtastic SDK aborted the connection (exit code {exc.code}).")
+                hint = _connection_error_hint(transport, error)
+                self._step_done("open", "error", str(error))
                 if hint:
                     self.log_op("warn", "connect", hint)
-                self._finish_op("error", f"Connect failed: {exc}")
-                if self._radio_debug_stream:
-                    self._radio_debug_stream.flush()
+                self._finish_op("error", f"Connect failed: {error}")
+                for link in {id(i): i for i in (iface, self.iface) if i is not None}.values():
+                    try:
+                        link.close()
+                    except (Exception, SystemExit):
+                        pass
+                with self._lock:
+                    self.iface = None
+                    self.transport = "disconnected"
+                    self.connection_target = ""
+                    self.connected_at = None
+                    self._last_error = str(error)
                     self._radio_debug_stream = None
+                debug_stream.flush()
                 self._detach_sdk_logging()
-                self.iface = None
-                self.transport = "disconnected"
-                raise
+                if error is exc:
+                    raise
+                raise error from exc
 
+    @staticmethod
+    def _verify_link(iface: Any, auto_serial: bool) -> None:
+        """Raise unless a radio actually answered: the SDK can return a half-built interface."""
+        connected = getattr(iface, "isConnected", None)
+        if connected is not None and connected.is_set() and getattr(iface, "myInfo", None) is not None:
+            return
+        if auto_serial:
+            raise RuntimeError("No Meshtastic radio was detected. Connect a radio or select a port.")
+        raise RuntimeError("The radio did not respond.")
+
+    @_exclusive_radio_op
     def disconnect(self, silent: bool = False) -> None:
-        with self._lock:
-            was_connected = self.transport != "disconnected"
-            old_target = self.connection_target
-            if self.simulator:
-                self.simulator.stop()
-                self.simulator = None
-            if self.iface:
+        with self._conn_lock:
+            with self._lock:
+                was_connected = self.transport != "disconnected"
+                old_target = self.connection_target
+                simulator, self.simulator = self.simulator, None
+                iface, self.iface = self.iface, None
+                debug_stream, self._radio_debug_stream = self._radio_debug_stream, None
+                self.transport = "disconnected"
+                self.connection_target = ""
+                self.connected_at = None
+                self._link_lost = False
+            # Outside _lock: SDK reader callbacks call status() while close() joins them.
+            if simulator:
+                simulator.stop()
+            if iface:
                 try:
-                    self.iface.close()
+                    iface.close()
                 except Exception:
                     pass
-                self.iface = None
-            if self._radio_debug_stream:
+            if debug_stream:
                 try:
-                    self._radio_debug_stream.flush()
+                    debug_stream.flush()
                 except Exception:
                     pass
-                self._radio_debug_stream = None
             self._detach_sdk_logging()
-            self.transport = "disconnected"
-            self.connection_target = ""
-            self.connected_at = None
             if was_connected and not silent:
                 self.log_op("info", "disconnect", f"Disconnected from {old_target or 'radio'}")
             self._emit({"type": "connection", "status": self.status()})
@@ -701,12 +985,19 @@ class RadioManager:
     # ---------- PubSub callbacks (hardware mode) ----------
 
     def _on_conn_established(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
+        with self._lock:
+            self._link_lost = False
         self.log_op("ok", "radio", "Meshtastic connection.established event received")
         self._sync_nodedb_from_iface()
         self._emit({"type": "connection", "status": self.status()})
 
     def _on_conn_lost(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
-        self._last_error = "Radio connection lost"
+        with self._lock:
+            # The SDK delivers this asynchronously, so a closed (replaced) interface can report late.
+            if interface is not None and interface is not self.iface:
+                return
+            self._link_lost = True
+            self._last_error = "Radio connection lost"
         self.log_op("warn", "radio", "Meshtastic connection.lost event received (radio may be rebooting or unplugged)")
         self._emit({"type": "connection", "status": self.status()})
 
@@ -751,13 +1042,13 @@ class RadioManager:
             distance_m = None
             local_info = self._read_local_info_from_iface() if self.iface else {}
             local_id = local_info.get("node_id")
-            from_coords = self.db.get_node_coords(from_id)
-            local_coords = self.db.get_node_coords(local_id) if local_id else None
+            from_coords = self.live_db.get_node_coords(from_id)
+            local_coords = self.live_db.get_node_coords(local_id) if local_id else None
             if from_coords and local_coords and from_id != local_id:
                 distance_m = round(haversine_m(local_coords[0], local_coords[1], from_coords[0], from_coords[1]), 1)
 
             summary = ""
-            payload_obj: Dict[str, Any] = dict(decoded)
+            payload_obj: Dict[str, Any] = _sanitize_packet_payload(portnum, decoded)
             if "text" in decoded:
                 summary = str(decoded["text"])
             elif "position" in decoded:
@@ -767,7 +1058,7 @@ class RadioManager:
                 if lat is not None and lon is not None:
                     if local_coords and from_id != local_id:
                         distance_m = round(haversine_m(local_coords[0], local_coords[1], float(lat), float(lon)), 1)
-                    self.db.log_position({
+                    self.live_db.log_position({
                         "node_id": from_id,
                         "lat": lat,
                         "lon": lon,
@@ -780,7 +1071,7 @@ class RadioManager:
                         "distance_m": distance_m,
                         "source": "mesh",
                     })
-                    self.db.upsert_node({
+                    self.live_db.upsert_node({
                         "node_id": from_id,
                         "lat": lat,
                         "lon": lon,
@@ -799,7 +1090,7 @@ class RadioManager:
                 dm = t.get("deviceMetrics") or {}
                 em = t.get("environmentMetrics") or {}
                 pm = t.get("powerMetrics") or {}
-                self.db.log_telemetry({
+                self.live_db.log_telemetry({
                     "node_id": from_id,
                     "metric_type": "environment_metrics" if em else ("power_metrics" if pm else "device_metrics"),
                     "battery_level": dm.get("batteryLevel"),
@@ -815,7 +1106,7 @@ class RadioManager:
                     "raw": t,
                 })
                 if dm:
-                    self.db.upsert_node({
+                    self.live_db.upsert_node({
                         "node_id": from_id,
                         "battery_level": dm.get("batteryLevel"),
                         "voltage": dm.get("voltage"),
@@ -834,7 +1125,7 @@ class RadioManager:
                     nid_num = nb.get("nodeId")
                     if nid_num is not None:
                         nbs.append({"neighbor_id": f"!{int(nid_num):08x}", "snr": nb.get("snr")})
-                self.db.log_neighbors(from_id, nbs)
+                self.live_db.log_neighbors(from_id, nbs)
                 summary = f"NeighborInfo ({len(nbs)} links)"
             elif "traceroute" in decoded:
                 tr = decoded["traceroute"]
@@ -842,7 +1133,7 @@ class RadioManager:
                 route_back = [f"!{int(x):08x}" for x in (tr.get("routeBack") or [])]
                 snr_to = [round(float(x) / 4.0, 2) for x in (tr.get("snrTowards") or [])]
                 snr_bk = [round(float(x) / 4.0, 2) for x in (tr.get("snrBack") or [])]
-                logged_tr = self.db.log_traceroute({
+                logged_tr = self.live_db.log_traceroute({
                     "from_id": to_id,
                     "to_id": from_id,
                     "route": route,
@@ -855,7 +1146,7 @@ class RadioManager:
             elif portnum == "NODEINFO_APP" or "user" in decoded:
                 user = decoded.get("user") or {}
                 ni_role = user.get("role") or "CLIENT"
-                self.db.upsert_node({
+                self.live_db.upsert_node({
                     "node_id": from_id,
                     "long_name": user.get("longName"),
                     "short_name": user.get("shortName"),
@@ -875,7 +1166,7 @@ class RadioManager:
                 summary = _summarize_atak_packet(portnum, decoded)
             elif portnum == "RANGE_TEST_APP":
                 summary = str(decoded.get("payload") or "RangeTest")
-                self.db.log_range_point({
+                self.live_db.log_range_point({
                     "sender_id": from_id,
                     "receiver_id": local_id or "",
                     "tx_lat": from_coords[0] if from_coords else None,
@@ -891,7 +1182,7 @@ class RadioManager:
             else:
                 summary = portnum
 
-            pkt_row = self.db.log_packet({
+            pkt_row = self.live_db.log_packet({
                 "rx_time": packet.get("rxTime") or time.time(),
                 "packet_id": packet.get("id") or "",
                 "from_id": from_id,
@@ -908,8 +1199,17 @@ class RadioManager:
                 "payload": payload_obj,
             })
             self._emit({"type": "packet", "packet": pkt_row})
-        except Exception:
-            pass
+        except Exception as exc:
+            with self._lock:
+                self.packet_errors += 1
+            logger.warning(
+                "Failed to process received packet (id=%s from=%s portnum=%s): %s",
+                packet.get("id"),
+                packet.get("fromId") or packet.get("from"),
+                (packet.get("decoded") or {}).get("portnum"),
+                exc,
+                exc_info=True,
+            )
 
     def _sync_nodedb_from_iface(self) -> None:
         if not self.iface or not getattr(self.iface, "nodes", None):
@@ -927,7 +1227,7 @@ class RadioManager:
             return
         # Protobuf omits enum value 0 (CLIENT), so default explicitly when user info is present
         resolved_role = (user.get("role") or "CLIENT") if user else None
-        self.db.upsert_node({
+        self.live_db.upsert_node({
             "node_id": nid,
             "node_num": num,
             "long_name": user.get("longName"),
@@ -987,6 +1287,9 @@ class RadioManager:
                 "Reading now would return stale cached settings, not what the radio actually holds."
             )
 
+    def _can_reopen(self) -> bool:
+        return self.transport in ("serial", "tcp") and bool(self.connection_target)
+
     def _reopen_iface(self, settle_secs: float = 10.0, wait_secs: float = 60.0) -> bool:
         """Close and re-open the current serial/TCP link so the next read comes from the radio's flash.
 
@@ -995,7 +1298,7 @@ class RadioManager:
         Returns False when the transport cannot be re-opened automatically (BLE / demo).
         """
         transport, target = self.transport, self.connection_target
-        if transport not in ("serial", "tcp") or not target:
+        if not self._can_reopen():
             return False
         with self._lock:
             old, self.iface = self.iface, None
@@ -1021,6 +1324,7 @@ class RadioManager:
                 with self._lock:
                     self.iface = new_iface
                     self._last_error = ""
+                    self._link_lost = False
                     self.connected_at = utc_now_iso()
                 self._sync_nodedb_from_iface()
                 self._emit({"type": "connection", "status": self.status()})
@@ -1111,7 +1415,7 @@ class RadioManager:
             for m_name in ("telemetry", "neighbor_info", "store_forward", "range_test", "tak", "mqtt", "serial"):
                 if hasattr(mc, m_name):
                     try:
-                        modules[m_name] = MessageToDict(getattr(mc, m_name), preserving_proto_field_name=True)
+                        modules[m_name] = _module_dict(getattr(mc, m_name))
                     except Exception:
                         modules[m_name] = {}
 
@@ -1261,7 +1565,23 @@ class RadioManager:
                         continue
                     target_msg = getattr(lc, section)
                     changed = False
+                    fixed_coords = None
+                    if section == "position":
+                        sec_data = dict(sec_data)
+                        f_lat = sec_data.pop("fixed_latitude", None)
+                        f_lon = sec_data.pop("fixed_longitude", None)
+                        f_alt = sec_data.pop("fixed_altitude", None)
+                        if sec_data.get("fixed_position"):
+                            if f_lat is None or f_lon is None:
+                                # Keep a fixed position the radio already holds; never newly claim one.
+                                sec_data["fixed_position"] = bool(target_msg.fixed_position)
+                                notes.append("Fixed position NOT set: no latitude/longitude configured for this node.")
+                            else:
+                                # The SDK takes altitude as whole metres (int32).
+                                fixed_coords = (float(f_lat), float(f_lon), int(round(float(f_alt or 0))))
                     for fk, fv in sec_data.items():
+                        if section == "security" and fk == "admin_keys" and not fv:
+                            continue  # never overwrite the radio's existing admin keys with an empty list
                         proto_key = "admin_key" if (section == "security" and fk == "admin_keys") else fk
                         if _safe_set_proto_field(target_msg, proto_key, fv):
                             changed = True
@@ -1278,6 +1598,15 @@ class RadioManager:
                             written_secs.append(section)
                         except (Exception, SystemExit) as exc:
                             msg = f"Config '{section}' write note: {exc}"
+                            notes.append(msg)
+                            step_warn = step_warn or str(exc)
+                            self.log_op("warn", section, msg)
+                    if fixed_coords is not None:
+                        try:
+                            node.setFixedPosition(*fixed_coords)
+                            written_secs.append("fixed_coords")
+                        except (Exception, SystemExit) as exc:
+                            msg = f"Fixed position coordinates write note: {exc}"
                             notes.append(msg)
                             step_warn = step_warn or str(exc)
                             self.log_op("warn", section, msg)
@@ -1441,6 +1770,7 @@ class RadioManager:
                 self._finish_op("error", f"Backup failed: {exc}")
             raise
 
+    @_exclusive_radio_op
     def restore_backup(self, filename: str, mode: str, confirm_key_overwrite: bool) -> Dict[str, Any]:
         self._begin_op("restore", f"Restoring backup {filename} ({mode})", [("guard", "Key-Guard Check"), ("apply", "Write Snapshot")])
         self._step_start("guard", "Checking public key SHA-256 fingerprint")
@@ -1464,6 +1794,17 @@ class RadioManager:
             self.simulator.apply_config(sanitized_cfg)
         elif self.iface:
             self._apply_config_to_node(self.iface.localNode, sanitized_cfg, notes)
+            try:
+                # Re-open so the read-back comes from the radio, not the SDK's cache of what we just wrote.
+                if self._can_reopen():
+                    self._reopen_iface()
+                else:
+                    notes.append("Restore NOT verified: link cannot be re-opened automatically; reconnect and check settings.")
+                mismatched = _restore_mismatches(sanitized_cfg, self.export_current_config())
+                if mismatched:
+                    notes.append(f"Radio did not keep restored sections: {', '.join(mismatched)}")
+            except (Exception, SystemExit) as exc:
+                notes.append(f"Restore read-back note: {exc}")
         else:
             self._step_done("apply", "error", "No radio connected")
             self._finish_op("error", "No radio connected.")
@@ -1473,6 +1814,7 @@ class RadioManager:
         self._finish_op("warn" if notes else "success", f"Restore completed: {filename}")
         return {"ok": True, "blocked": False, "message": msg, "guard": guard, "notes": notes}
 
+    @_exclusive_radio_op
     def provision(
         self,
         profile_key: str,
@@ -1563,6 +1905,11 @@ class RadioManager:
                 self._step_done("backup", "skipped", "Auto-backup disabled")
 
             notes: List[str] = []
+            pos = desired["position"]
+            if pos.get("fixed_position") and "fixed_latitude" not in pos:
+                # Leave the radio's setting alone, so verify/heal never chases a position we cannot send.
+                del pos["fixed_position"]
+                notes.append("Fixed position NOT set: no latitude/longitude configured for this node.")
             if self.transport == "demo" and self.simulator:
                 self._apply_config_to_node(None, desired, notes, favorite_ids=favorite_node_ids, emit_steps=True, simulated=True)
                 self.simulator.apply_config(desired)
@@ -1571,8 +1918,12 @@ class RadioManager:
             else:
                 raise RuntimeError("No radio connected.")
 
+            # Without a re-open, a read-back only echoes the SDK's own cache, so nothing can be verified.
+            skip_verify = self.transport != "demo" and not self._can_reopen()
             if self.transport == "demo":
                 self._step_done("reboot", "skipped", "Simulator — nothing to re-read")
+            elif skip_verify:
+                self._step_done("reboot", "skipped", "Link cannot be re-opened automatically")
             else:
                 self._step_start("reboot", "Waiting for the radio to reboot, then re-reading its real config")
                 healed = self._reread_and_heal(desired, notes)
@@ -1585,6 +1936,31 @@ class RadioManager:
                 note = "Provisioned over Wi-Fi/TCP: device may reboot briefly after committing settings."
                 notes.append(note)
                 self.log_op("info", "provision", note)
+
+            if skip_verify:
+                notes.append("Settings written but NOT verified: reconnect to the radio, then run Verify.")
+                self._step_done("verify", "skipped", "Not verified")
+                self._finish_op("warn", f"Provisioned {profile_key}: written, not verified")
+                return {
+                    "ok": True,
+                    "profile_key": profile_key,
+                    "mode": mode or bp.mode,
+                    "backup": backup_meta,
+                    "notes": notes,
+                    "verified": False,
+                    "audit": {
+                        "profile_key": profile_key,
+                        "mode": mode or bp.mode,
+                        "passed": 0,
+                        "warned": 0,
+                        "failed": 0,
+                        "total": 0,
+                        "ready": False,
+                        "checks": [],
+                        "verified": False,
+                        "skipped": True,
+                    },
+                }
 
             audit_bp = bp.model_copy(deep=True)
             if supports_wifi and req_key in audit_bp.profiles:
@@ -1608,7 +1984,11 @@ class RadioManager:
                 summary += f", {audit['failed']} FAIL"
             self._step_done("verify", "error" if audit["failed"] else ("warn" if audit["warned"] else "done"), summary)
 
-            final_status = "error" if audit["failed"] else ("warn" if (audit["warned"] or notes) else "success")
+            verified = audit["failed"] == 0
+            if self.transport != "demo":
+                verified = verified and not diff_config_for_rewrite(desired, actual)
+            audit["verified"] = verified
+            final_status = "error" if audit["failed"] else ("warn" if (audit["warned"] or notes or not verified) else "success")
             self._finish_op(final_status, f"Provisioned {profile_key}: {summary}")
             return {
                 "ok": True,
@@ -1616,6 +1996,7 @@ class RadioManager:
                 "mode": mode or bp.mode,
                 "backup": backup_meta,
                 "notes": notes,
+                "verified": verified,
                 "audit": audit,
             }
         except (Exception, SystemExit) as exc:
@@ -1645,6 +2026,127 @@ class RadioManager:
             self._finish_op("error", f"Audit failed: {exc}")
             raise
 
+    def _remote_admin_request(self, node: Any, msg: Any, label: str, expect_config: Optional[str] = None) -> Any:
+        """Send one admin message to a remote node and require that node's own confirmation.
+
+        Returns the config section for reads (``expect_config`` set), otherwise None.
+        Raises RuntimeError on NAK, invalid reply or timeout.
+        """
+        done = threading.Event()
+        result: Dict[str, Any] = {"error": "", "section": None, "implicit": False}
+
+        def callback(packet: Dict[str, Any]) -> None:
+            decoded = packet.get("decoded") or {}
+            sender = int(packet.get("from", 0) or 0)
+            expected = getattr(node, "nodeNum", None)
+            if expected is not None and sender not in (int(expected), int(self.iface.localNode.nodeNum)):
+                return  # a relay's or another node's packet is not the target's confirmation
+            routing = decoded.get("routing")
+            reason = (routing or {}).get("errorReason", "NONE")
+            if reason != "NONE":
+                result["error"] = str(reason)
+            elif expect_config:
+                raw = (decoded.get("admin") or {}).get("raw")
+                if (
+                    raw is not None
+                    and raw.WhichOneof("payload_variant") == "get_config_response"
+                    and raw.get_config_response.WhichOneof("payload_variant") == expect_config
+                ):
+                    section = getattr(raw.get_config_response, expect_config)
+                    result["section"] = type(section)()
+                    result["section"].CopyFrom(section)
+                else:
+                    result["error"] = "invalid response"
+            elif int(packet.get("from", 0)) == int(self.iface.localNode.nodeNum):
+                # Implicit ACK from the mesh, not from the target: keep waiting for the real one.
+                result["implicit"] = True
+                request_id = decoded.get("requestId")
+                if request_id is not None:
+                    self.iface._addResponseHandler(request_id, callback, ackPermitted=True)
+                return
+            done.set()
+
+        if not expect_config:
+            callback.__name__ = "onAckNak"  # the SDK only delivers plain ACKs to this name
+        node._sendAdmin(msg, wantResponse=True, onResponse=callback)
+        if not done.wait(_REMOTE_ADMIN_TIMEOUT_SECS):
+            hint = " (only an implicit ACK was seen)" if result["implicit"] else ""
+            raise RuntimeError(f"{label}: no acknowledgement was received from the remote node{hint}")
+        if result["error"]:
+            raise RuntimeError(f"{label} failed: {result['error']}")
+        return result["section"]
+
+    def _switch_remote_node_mode(self, node: Any, patch: Dict[str, Any]) -> None:
+        """Read-modify-write a remote node's mode settings, confirming every step."""
+        from meshtastic.protobuf import admin_pb2, channel_pb2
+
+        def set_field(target: Any, key: str, value: Any, label: str) -> None:
+            if not _safe_set_proto_field(target, key, value):
+                raise RuntimeError(f"Could not apply {label}.{key} with the installed meshtastic SDK")
+
+        # Read and validate everything before the first write.
+        sections: Dict[str, Any] = {}
+        for name, config_type in (
+            ("lora", admin_pb2.AdminMessage.LORA_CONFIG),
+            ("device", admin_pb2.AdminMessage.DEVICE_CONFIG),
+        ):
+            request = admin_pb2.AdminMessage()
+            request.get_config_request = config_type
+            sections[name] = self._remote_admin_request(node, request, f"Read {name} config", expect_config=name)
+        if sections["lora"].region == 0:
+            raise RuntimeError("Remote LoRa config reports region UNSET; refusing to write")
+        if not sections["lora"].tx_enabled:
+            raise RuntimeError("Remote LoRa config reports tx_enabled=false; refusing to write")
+
+        for name, section in sections.items():
+            target = getattr(node.localConfig, name)
+            target.CopyFrom(section)
+            for key, value in patch[name].items():
+                set_field(target, key, value, name)
+
+        channels = []
+        for ch_cfg in patch["channels"]:
+            idx = int(ch_cfg["index"])
+            if idx >= len(node.channels or []):
+                raise RuntimeError(f"Remote channel {idx} was not loaded; refusing to write")
+            channel = node.channels[idx]
+            if "role" in ch_cfg:
+                channel.role = channel_pb2.Channel.Role.Value(ch_cfg["role"])
+            settings = ch_cfg.get("settings") or {}
+            for key in ("name", "psk", "use_aead"):
+                if key in settings:
+                    set_field(channel.settings, key, settings[key], f"channel{idx}")
+            for key, value in (settings.get("module_settings") or {}).items():
+                set_field(channel.settings.module_settings, key, value, f"channel{idx}.module_settings")
+            channels.append(channel)
+
+        writes: List[Tuple[str, Any]] = []
+        begin = admin_pb2.AdminMessage()
+        begin.begin_edit_settings = True
+        writes.append(("Begin settings transaction", begin))
+        device = admin_pb2.AdminMessage()
+        device.set_config.device.CopyFrom(node.localConfig.device)
+        writes.append(("Write device config", device))
+        for channel in channels:
+            message = admin_pb2.AdminMessage()
+            message.set_channel.CopyFrom(channel)
+            writes.append((f"Write channel {channel.index}", message))
+        lora = admin_pb2.AdminMessage()
+        lora.set_config.lora.CopyFrom(node.localConfig.lora)
+        writes.append(("Write LoRa config", lora))
+        for label, message in writes:
+            self._remote_admin_request(node, message, label)
+
+        commit = admin_pb2.AdminMessage()
+        commit.commit_edit_settings = True
+        try:
+            self._remote_admin_request(node, commit, "Commit settings")
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Switch unconfirmed, the radio may already have changed preset: {exc}"
+            ) from exc
+
+    @_exclusive_radio_op
     def mode_switch(
         self,
         target: str,
@@ -1670,9 +2172,7 @@ class RadioManager:
         if self.transport == "demo" and self.simulator:
             targets = [self.simulator.local_node_id] if target == "local" else (node_ids or self.simulator.list_fleet_ids())
             results = [self.simulator.switch_node_mode(nid, mode, temp_bp, preset=preset, use_aead=use_aead) for nid in targets]
-            self._step_done("apply", "done", f"Switched {len(results)} node(s)")
-            self._finish_op("success", f"Mode switched to {mode} ({len(results)} node(s))")
-            return {"ok": True, "target": target, "mode": mode, "results": results}
+            return self._finish_mode_switch(target, mode, results)
 
         if not self.iface:
             self._step_done("apply", "error", "No radio connected")
@@ -1696,16 +2196,37 @@ class RadioManager:
             else:
                 targets = [n["node_id"] for n in self.db.get_nodes()]
 
+        local_id = self._read_local_info_from_iface().get("node_id") or ""
+        if target != "local":
+            targets = list(dict.fromkeys(targets))
+            remote = [nid for nid in targets if nid not in (local_id, "^local")]
+            targets = remote + (["^local"] if len(remote) < len(targets) else [])
+
+        from meshtastic.protobuf import channel_pb2
+
+        aead_supported = "use_aead" in channel_pb2.ChannelSettings.DESCRIPTOR.fields_by_name
+        secure = mode == "offgrid_secure"
+
         for dest in targets:
             try:
                 node = self.iface.localNode if dest == "^local" else self.iface.getNode(dest)
                 notes: List[str] = []
+                bound_id = local_id if dest == "^local" else dest
+                profile = next((p for p in bp.profiles.values() if bound_id and p.bound_node_id == bound_id), None)
+                if profile is None:
+                    rebroadcast = "LOCAL_ONLY" if secure else "ALL"
+                elif profile.role == "TAK_TRACKER":
+                    rebroadcast = "NONE"
+                else:
+                    rebroadcast = profile.secure_rebroadcast_mode if secure else profile.rebroadcast_mode
                 # Minimal delta for LoRa + Ch 1 + Rebroadcast
                 patch: Dict[str, Any] = {
                     "lora": {
+                        "use_preset": True,
                         "modem_preset": active_preset,
                         "channel_num": temp_bp.channel_num,
                     },
+                    "device": {"rebroadcast_mode": rebroadcast},
                     "channels": [
                         {
                             "index": 1,
@@ -1720,17 +2241,47 @@ class RadioManager:
                 }
                 if dest != "^local" and not temp_bp.admin_public_key:
                     notes.append("No admin public key set in Blueprint — remote admin may fail without PKI admin key.")
-                self._apply_config_to_node(node, patch, notes)
+                if aead_supported:
+                    aead_entry: Dict[str, Any] = {"index": 0, "settings": {"use_aead": bool(temp_bp.use_aead)}}
+                    if dest == "^local":
+                        aead_entry["role"] = "PRIMARY"  # _apply_config_to_node defaults a missing role to DISABLED
+                    patch["channels"].insert(0, aead_entry)
+                elif temp_bp.use_aead:
+                    if secure:
+                        raise RuntimeError(
+                            "The installed meshtastic SDK cannot set use_aead. "
+                            "Turn AEAD off in the blueprint or upgrade the SDK."
+                        )
+                    notes.append("use_aead was not changed: the installed meshtastic SDK cannot set it.")
+                if dest == "^local":
+                    apply_notes: List[str] = []
+                    self._apply_config_to_node(node, patch, apply_notes)
+                    if apply_notes:
+                        raise RuntimeError("; ".join(apply_notes))
+                else:
+                    self._switch_remote_node_mode(node, patch)
                 self.log_op("ok", "mode_switch", f"Switched {dest} → {mode} ({active_preset})")
                 results.append({"node_id": dest, "ok": True, "mode": mode, "preset": active_preset, "notes": notes})
             except (Exception, SystemExit) as exc:
                 self.log_op("error", "mode_switch", f"Failed switching {dest}: {exc}")
-                results.append({"node_id": dest, "ok": False, "error": str(exc)})
+                results.append({"node_id": dest, "ok": False, "mode": mode, "error": str(exc)})
+        return self._finish_mode_switch(target, mode, results)
+
+    def _finish_mode_switch(self, target: str, mode: OperatingMode, results: List[Dict[str, Any]]) -> Dict[str, Any]:
         ok_cnt = sum(1 for r in results if r["ok"])
-        status = "success" if ok_cnt == len(results) else ("warn" if ok_cnt > 0 else "error")
-        self._step_done("apply", "done" if status == "success" else status, f"{ok_cnt}/{len(results)} succeeded")
-        self._finish_op(status, f"Mode switch complete ({ok_cnt}/{len(results)})")
-        return {"ok": ok_cnt > 0, "target": target, "mode": mode, "results": results}
+        all_ok = bool(results) and ok_cnt == len(results)
+        status = "success" if all_ok else ("warn" if ok_cnt > 0 else "error")
+        self._step_done("apply", "done" if all_ok else status, f"{ok_cnt}/{len(results)} succeeded")
+        self._finish_op(status, f"Mode switch to {mode} complete ({ok_cnt}/{len(results)})")
+        return {
+            "ok": all_ok,
+            "partial": 0 < ok_cnt < len(results),
+            "succeeded": ok_cnt,
+            "failed": len(results) - ok_cnt,
+            "target": target,
+            "mode": mode,
+            "results": results,
+        }
 
     def factory_reset(self, wipe_keys: bool = False) -> Dict[str, Any]:
         self._begin_op(
@@ -1912,7 +2463,8 @@ class RadioManager:
 
         recent = self.db.get_packets(limit=80)
         node_map = {n["node_id"]: n for n in self.db.get_nodes()}
-        acks_by_req: Dict[str, Tuple[str, str, Optional[float], Optional[float]]] = {}
+        # Keyed by (sender, request id): only an ACK from the ping's own target counts for that target.
+        acks_by_req: Dict[Tuple[str, str], Tuple[str, str, Optional[float], Optional[float]]] = {}
         for p in recent:
             if p.get("portnum") == "ROUTING_APP":
                 try:
@@ -1922,13 +2474,14 @@ class RadioManager:
                 req_id = str(pl.get("requestId") or "")
                 err = str((pl.get("routing") or {}).get("errorReason") or "NONE")
                 if req_id:
-                    acks_by_req[req_id] = (str(p.get("from_id") or ""), err, p.get("snr"), p.get("rssi"))
+                    sender = str(p.get("from_id") or "")
+                    acks_by_req[(sender, req_id)] = (sender, err, p.get("snr"), p.get("rssi"))
 
         results = []
         for dest in targets:
             n = node_map.get(dest) or {}
             pid = sent_ids.get(dest, "")
-            ack_info = acks_by_req.get(pid) if pid else None
+            ack_info = acks_by_req.get((dest, pid)) if pid else None
             if ack_info:
                 _, err, snr, rssi = ack_info
                 ack_ok = err == "NONE"
@@ -2012,15 +2565,14 @@ class RadioManager:
             csv_text = self.simulator.generate_v4_rangetest_csv()
             source = "v4_wifi_sim"
         else:
-            url = f"{scheme}://{host}/rangetest.csv"
-            resp = httpx.get(url, timeout=timeout_secs)
-            resp.raise_for_status()
-            csv_text = resp.text
+            url = _validated_v4_url(scheme, host)
+            csv_text = _fetch_v4_csv(url, timeout_secs)
             source = f"v4_wifi:{host}"
 
-        DEFAULT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        db = self.db  # pin one database for the whole import
+        db.logs_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        out_path = DEFAULT_LOGS_DIR / f"v4_rangetest_{stamp}.csv"
+        out_path = db.logs_dir / f"v4_rangetest_{stamp}.csv"
         out_path.write_text(csv_text, encoding="utf-8")
 
         reader = csv.DictReader(io.StringIO(csv_text))
@@ -2033,7 +2585,7 @@ class RadioManager:
                 tx_lon = float(row.get("sender long") or 0) if row.get("sender long") else None
                 if rx_lat == 0 and rx_lon == 0:
                     continue
-                self.db.log_range_point({
+                db.log_range_point({
                     "ts": row.get("time") or utc_now_iso(),
                     "sender_id": row.get("from") or "",
                     "receiver_id": "LEAD-V4",

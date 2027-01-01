@@ -12,6 +12,41 @@ def test_haversine_and_bearing():
     assert 165 < b < 185
 
 
+def test_positions_newest_n_returned_ascending(tmp_path: Path):
+    import re
+
+    db = MeshDatabase(db_path=tmp_path / "pos.db", logs_dir=tmp_path / "logs")
+    try:
+        db.upsert_node({"node_id": "!n1", "node_num": 1, "long_name": "N1", "lat": 31.0, "lon": -4.0})
+        for i in range(5):
+            db.log_position({
+                "node_id": "!n1",
+                "lat": 31.0 + i * 0.01,
+                "lon": -4.0,
+                "ts": f"2026-01-0{i + 1}T12:00:00+00:00",
+            })
+        expected_ts = [f"2026-01-0{i + 1}T12:00:00+00:00" for i in (2, 3, 4)]
+        expected_lats = [31.0 + i * 0.01 for i in (2, 3, 4)]
+
+        # Map data source
+        rows = db.get_positions(limit=3)
+        assert [r["ts"] for r in rows] == expected_ts
+
+        # GPX track points
+        gpx_lats = [float(x) for x in re.findall(r'<trkpt lat="([-\d.]+)"', db.export_gpx(limit=3))]
+        gpx_times = re.findall(r"<trkpt[^>]*>.*?<time>([^<]+)</time>", db.export_gpx(limit=3), re.S)
+        assert gpx_lats == [round(x, 6) for x in expected_lats]
+        assert gpx_times == expected_ts
+
+        # KML track line
+        kml = db.export_kml(limit=3)
+        coords = re.search(r"<LineString>.*?<coordinates>([^<]+)</coordinates>", kml, re.S).group(1)
+        kml_lats = [float(c.split(",")[1]) for c in coords.split()]
+        assert kml_lats == [round(x, 6) for x in expected_lats]
+    finally:
+        db.close()
+
+
 def test_db_logging_and_exports(tmp_path: Path):
     db = MeshDatabase(db_path=tmp_path / "test.db", logs_dir=tmp_path / "logs")
     try:

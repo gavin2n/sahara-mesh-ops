@@ -4,20 +4,26 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import shutil
+import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import re
 
 from .backups import DEFAULT_BACKUPS_DIR, diff_backups, list_backups, read_backup, sha256_short
 from .database import MeshDatabase, utc_now_iso
-from .mesh_service import RadioManager, list_serial_ports
+from .mesh_service import RadioBusyError, RadioManager, list_serial_ports
 from .models import (
     AuditRequest,
     BackupCreateRequest,
@@ -55,6 +61,8 @@ from .device_catalog import (
     slugify_profile_key,
 )
 from .profiles import (
+    BLUEPRINT_PATH,
+    BlueprintRecoveryError,
     apply_profile_tuning,
     create_default_blueprint,
     default_profiles,
@@ -67,6 +75,8 @@ from .profiles import (
 )
 from .tiles import (
     DEFAULT_TILES_DIR,
+    DEFAULT_TRACKS_DIR,
+    MAX_TRACK_UPLOAD_BYTES,
     ensure_starter_mbtiles,
     get_tile,
     get_track_geojson,
@@ -87,7 +97,14 @@ from pydantic import BaseModel, Field
 import threading
 import webbrowser
 
-from .paths import BUNDLE_ROOT, is_frozen
+from .paths import BUNDLE_ROOT, DATA_DIR, is_frozen
+from .security import (
+    SESSION_COOKIE,
+    LocalAccessMiddleware,
+    load_or_create_token,
+    session_value,
+    token_matches,
+)
 
 REPO_ROOT = BUNDLE_ROOT
 STATIC_DIR = BUNDLE_ROOT / "app" / "static"
@@ -109,6 +126,10 @@ class TilePlanRequest(BaseModel):
     minzoom: int = Field(default=10, ge=5, le=13)
     maxzoom: int = Field(default=11, ge=5, le=13)
     pad: int = Field(default=0, ge=0, le=1)
+
+
+class LoginRequest(BaseModel):
+    token: str
 
 
 class WebSocketHub:
@@ -143,23 +164,42 @@ class WebSocketHub:
             self._clients.discard(ws)
 
 
-def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> FastAPI:
+def create_app(
+    start_demo: bool = False,
+    data_dir: Optional[Path] = None,
+    auth_token: Optional[str] = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
+) -> FastAPI:
     db_path = (data_dir / "sahara_mesh_ops.db") if data_dir else None
     logs_dir = (data_dir / "logs") if data_dir else None
     bp_path = (data_dir / "fleet_blueprint.json") if data_dir else None
     backups_dir = (data_dir / "backups") if data_dir else None
 
-    db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
+    # Load first: a damaged blueprint must abort before any database handle is opened.
     blueprint_holder: Dict[str, FleetBlueprint] = {"bp": load_blueprint(bp_path)}
+    token = (
+        auth_token
+        or os.environ.get("SAHARA_AUTH_TOKEN", "").strip()
+        or load_or_create_token(data_dir or DATA_DIR)
+    )
+    hosts = list(allowed_hosts or []) + os.environ.get("SAHARA_ALLOWED_HOSTS", "").split(",")
+    db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
+    demo_db = MeshDatabase(
+        db_path=(data_dir or DATA_DIR) / "demo_mesh.db",
+        logs_dir=(data_dir or DATA_DIR) / "logs" / "demo",
+        is_demo=True,
+    )
     ws_hub = WebSocketHub()
     radio = RadioManager(
         db=db,
+        demo_db=demo_db,
         blueprint_getter=lambda: blueprint_holder["bp"],
         event_cb=ws_hub.broadcast_threadsafe,
         backups_dir=backups_dir,
     )
 
     tiles_dir = (data_dir / "tiles") if data_dir else DEFAULT_TILES_DIR
+    tracks_dir = (data_dir / "tracks") if data_dir else DEFAULT_TRACKS_DIR
     active_opentopo_path = ensure_starter_mbtiles(tiles_dir=tiles_dir) or (tiles_dir / "morocco_opentopo.mbtiles")
     tile_dl = TileDownloadManager(active_opentopo_path)
 
@@ -168,11 +208,12 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         ws_hub.bind_loop(asyncio.get_running_loop())
         ensure_starter_mbtiles(tiles_dir=tiles_dir)
         if start_demo:
-            radio.connect("demo")
+            await asyncio.to_thread(radio.connect, "demo")
         yield
         tile_dl.cancel()
-        radio.disconnect()
+        await asyncio.to_thread(radio.disconnect)
         db.close()
+        demo_db.close()
 
     app = FastAPI(title="Convoy Mesh Ops", version="1.2.0", lifespan=lifespan)
 
@@ -184,12 +225,38 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    # Added last so that it is the outermost user middleware.
+    app.add_middleware(LocalAccessMiddleware, token=token, allowed_hosts=hosts)
+
+    app.state.auth_token = token
     app.state.db = db
+    app.state.demo_db = demo_db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
     app.state.bp_path = bp_path
     app.state.tile_dl = tile_dl
     app.state.tiles_dir = tiles_dir
+
+    # ---------------- Access ----------------
+
+    @app.get("/api/health")
+    def api_health() -> Dict[str, Any]:
+        return {"ok": True, "packet_errors": radio.packet_errors}
+
+    @app.post("/api/auth/login")
+    def api_login(req: LoginRequest, response: Response) -> Dict[str, Any]:
+        if not token_matches(req.token, token):
+            raise HTTPException(status_code=401, detail="Invalid access token.")
+        # No Secure flag: the app is served over local HTTP.
+        response.set_cookie(
+            SESSION_COOKIE,
+            session_value(token),
+            max_age=30 * 24 * 3600,
+            path="/",
+            httponly=True,
+            samesite="strict",
+        )
+        return {"ok": True}
 
     # ---------------- Core Status & Connections ----------------
 
@@ -206,9 +273,10 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         return {"ports": list_serial_ports()}
 
     @app.post("/api/connect")
-    def api_connect(req: ConnectionRequest) -> Dict[str, Any]:
+    async def api_connect(req: ConnectionRequest) -> Dict[str, Any]:
         try:
-            return radio.connect(
+            return await asyncio.to_thread(
+                radio.connect,
                 transport=req.transport,
                 port=req.port,
                 host=req.host,
@@ -220,14 +288,17 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.post("/api/disconnect")
     def api_disconnect() -> Dict[str, Any]:
-        radio.disconnect()
+        try:
+            radio.disconnect()
+        except RadioBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         return radio.status()
 
     # ---------------- Fleet Telemetry / Data ----------------
 
     @app.get("/api/nodes")
     def api_nodes() -> Dict[str, Any]:
-        return {"nodes": db.get_nodes()}
+        return {"nodes": radio.db.get_nodes()}
 
     @app.get("/api/packets")
     def api_packets(
@@ -237,27 +308,27 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         node_id: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return {"packets": db.get_packets(limit=limit, portnum=portnum, channel=channel, node_id=node_id, search=search)}
+        return {"packets": radio.db.get_packets(limit=limit, portnum=portnum, channel=channel, node_id=node_id, search=search)}
 
     @app.get("/api/positions")
     def api_positions(node_id: Optional[str] = None, limit: int = Query(2000, ge=1, le=10000)) -> Dict[str, Any]:
-        return {"positions": db.get_positions(node_id=node_id, limit=limit)}
+        return {"positions": radio.db.get_positions(node_id=node_id, limit=limit)}
 
     @app.get("/api/telemetry")
     def api_telemetry(node_id: Optional[str] = None, limit: int = Query(300, ge=1, le=2000)) -> Dict[str, Any]:
-        return {"telemetry": db.get_telemetry(node_id=node_id, limit=limit)}
+        return {"telemetry": radio.db.get_telemetry(node_id=node_id, limit=limit)}
 
     @app.get("/api/neighbors")
     def api_neighbors() -> Dict[str, Any]:
-        return {"neighbors": db.get_latest_neighbors()}
+        return {"neighbors": radio.db.get_latest_neighbors()}
 
     @app.get("/api/traceroutes")
     def api_traceroutes(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
-        return {"traceroutes": db.get_traceroutes(limit=limit)}
+        return {"traceroutes": radio.db.get_traceroutes(limit=limit)}
 
     @app.get("/api/range-points")
     def api_range_points(limit: int = Query(2000, ge=1, le=10000)) -> Dict[str, Any]:
-        return {"range_points": db.get_range_points(limit=limit)}
+        return {"range_points": radio.db.get_range_points(limit=limit)}
 
     # ---------------- Blueprint & QR ----------------
 
@@ -355,8 +426,9 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         prof = bp.profiles[profile_key]
         prof.bound_node_id = nid
         prof.bound_public_key_sha256 = sha256_short(local.get("public_key") or "")
-        prof.last_verified_at = utc_now_iso()
-        prof.last_audit_ready = bool(audit.get("ready"))
+        verified = audit.get("verified", True)
+        prof.last_verified_at = utc_now_iso() if verified else ""
+        prof.last_audit_ready = bool(verified and audit.get("ready"))
         blueprint_holder["bp"] = save_blueprint(bp, bp_path)
 
     @app.post("/api/blueprint/bind-node")
@@ -617,9 +689,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     @app.post("/api/audit")
     def api_audit(req: AuditRequest) -> Dict[str, Any]:
         try:
-            audit = radio.audit(profile_key=req.profile_key, mode=req.mode)
-            _record_profile_binding(req.profile_key, audit)
-            return audit
+            return radio.audit(profile_key=req.profile_key, mode=req.mode)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -640,16 +710,17 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 use_aead=req.use_aead,
                 node_ids=req.node_ids,
             )
-            bp = blueprint_holder["bp"].model_copy(deep=True)
-            bp.mode = req.mode
-            if req.preset:
-                if req.mode == "offgrid_secure":
-                    bp.secure_preset = req.preset
-                else:
-                    bp.public_preset = req.preset
-            if req.use_aead is not None:
-                bp.use_aead = req.use_aead
-            blueprint_holder["bp"] = save_blueprint(bp, bp_path)
+            if res.get("ok"):
+                bp = blueprint_holder["bp"].model_copy(deep=True)
+                bp.mode = req.mode
+                if req.preset:
+                    if req.mode == "offgrid_secure":
+                        bp.secure_preset = req.preset
+                    else:
+                        bp.public_preset = req.preset
+                if req.use_aead is not None:
+                    bp.use_aead = req.use_aead
+                blueprint_holder["bp"] = save_blueprint(bp, bp_path)
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -699,6 +770,8 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 mode=req.mode,
                 confirm_key_overwrite=req.confirm_key_overwrite,
             )
+        except RadioBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -802,7 +875,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             secure_preset=src.secure_preset,
             use_aead=src.use_aead,
             fixed_ble_pin=src.fixed_ble_pin,
-            admin_public_key=src.admin_public_key,
+            admin_public_key="",  # guests get PSK + PIN only; an admin key would grant remote admin
             ignore_mqtt=src.ignore_mqtt,
             config_ok_to_mqtt=src.config_ok_to_mqtt,
             override_duty_cycle=src.override_duty_cycle,
@@ -874,6 +947,12 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             bp = FleetBlueprint.model_validate(bp_raw)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid blueprint data: {exc}")
+
+        # Keep the blueprint being replaced (it holds the current keys) so a wrong import is recoverable.
+        current_bp_file = Path(bp_path) if bp_path else BLUEPRINT_PATH
+        if current_bp_file.exists():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            shutil.copy2(current_bp_file, current_bp_file.with_name(f"{current_bp_file.name}.bak.{stamp}"))
 
         saved = save_blueprint(bp, bp_path)
         blueprint_holder["bp"] = saved
@@ -959,6 +1038,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.get("/api/exports/{kind}")
     def api_export(kind: str) -> Response:
+        db = radio.db
         if kind == "packets-csv":
             return PlainTextResponse(
                 db.export_packets_csv(),
@@ -996,10 +1076,12 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 headers={"Content-Disposition": 'attachment; filename="sahara_convoy.kml"'},
             )
         if kind == "sqlite":
+            snapshot = db.export_sqlite_snapshot()
             return FileResponse(
-                path=str(db.db_path),
+                path=str(snapshot),
                 filename="sahara_mesh_ops.db",
                 media_type="application/octet-stream",
+                background=BackgroundTask(snapshot.unlink, missing_ok=True),
             )
         raise HTTPException(status_code=404, detail=f"Unknown export kind: {kind}")
 
@@ -1010,7 +1092,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         maxz = max(req.minzoom, req.maxzoom)
         pts: List[tuple[float, float]] = []
         for rid in req.route_ids:
-            p = resolve_track_path(rid)
+            p = resolve_track_path(rid, tracks_dir=tracks_dir)
             if p and p.suffix.lower() == ".gpx":
                 pts.extend(extract_points_from_gpx(p))
         if not pts:
@@ -1057,11 +1139,11 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.get("/api/tracks")
     def api_list_tracks() -> Dict[str, Any]:
-        return {"tracks": list_track_catalog()}
+        return {"tracks": list_track_catalog(tracks_dir=tracks_dir)}
 
     @app.get("/api/tracks/{track_id}/geojson")
     def api_track_geojson(track_id: str) -> Dict[str, Any]:
-        geo = get_track_geojson(track_id)
+        geo = get_track_geojson(track_id, tracks_dir=tracks_dir)
         if geo is None:
             raise HTTPException(status_code=404, detail="Track not found")
         return geo
@@ -1078,11 +1160,14 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.post("/api/tracks/upload")
     async def api_upload_track(file: UploadFile = File(...)) -> Dict[str, Any]:
-        raw = await file.read()
+        # Read one byte past the limit so an oversized upload is detected without buffering it all.
+        raw = await file.read(MAX_TRACK_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_TRACK_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Track file exceeds {MAX_TRACK_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
         if not raw:
             raise HTTPException(status_code=400, detail="Empty track file.")
         try:
-            parsed = save_and_parse_track(file.filename or "route.gpx", raw)
+            parsed = save_and_parse_track(file.filename or "route.gpx", raw, tracks_dir=tracks_dir)
             return {"ok": True, **parsed}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to parse track: {exc}")
@@ -1137,11 +1222,12 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     async def ws_endpoint(ws: WebSocket) -> None:
         await ws_hub.register(ws)
         try:
+            status = await asyncio.to_thread(radio.status)
             await ws.send_text(
                 json.dumps(
                     {
                         "type": "hello",
-                        "status": radio.status(),
+                        "status": status,
                         "ops_progress": radio.get_ops_state(),
                         "ops_logs": radio.get_ops_log(limit=150, include_verbose=True),
                     },
@@ -1171,7 +1257,13 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     return app
 
 
-app = create_app(start_demo=False)
+def __getattr__(name: str) -> Any:
+    """Build ``app.main:app`` on first access, so that importing this module has no side effects."""
+    if name == "app":
+        application = create_app(start_demo=False)
+        globals()["app"] = application
+        return application
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -1183,9 +1275,24 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when running as a packaged executable")
     args = parser.parse_args()
 
-    application = create_app(start_demo=args.demo, data_dir=Path(args.data_dir) if args.data_dir else None)
+    wildcard = args.host in ("", "0.0.0.0", "::")
+    try:
+        application = create_app(
+            start_demo=args.demo,
+            data_dir=Path(args.data_dir) if args.data_dir else None,
+            allowed_hosts=[] if wildcard else [args.host],
+        )
+    except BlueprintRecoveryError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    url_host = "127.0.0.1" if wildcard else (f"[{args.host}]" if ":" in args.host else args.host)
+    url = f"http://{url_host}:{args.port}"
+    if os.environ.get("SAHARA_AUTH_TOKEN", "").strip():
+        print(f"Open {url} and log in with the token from SAHARA_AUTH_TOKEN.")
+    else:
+        url = f"{url}/#token={quote(application.state.auth_token, safe='')}"
+        print(f"Open {url}")
     if is_frozen() and not args.no_browser:
-        url = f"http://{args.host}:{args.port}"
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(application, host=args.host, port=args.port, log_level="info")
 
