@@ -5,8 +5,10 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 from urllib.parse import quote
@@ -21,7 +23,7 @@ import re
 
 from .backups import DEFAULT_BACKUPS_DIR, diff_backups, list_backups, read_backup, sha256_short
 from .database import MeshDatabase, utc_now_iso
-from .mesh_service import RadioManager, list_serial_ports
+from .mesh_service import RadioBusyError, RadioManager, list_serial_ports
 from .models import (
     AuditRequest,
     BackupCreateRequest,
@@ -59,6 +61,7 @@ from .device_catalog import (
     slugify_profile_key,
 )
 from .profiles import (
+    BLUEPRINT_PATH,
     BlueprintRecoveryError,
     apply_profile_tuning,
     create_default_blueprint,
@@ -282,7 +285,10 @@ def create_app(
 
     @app.post("/api/disconnect")
     def api_disconnect() -> Dict[str, Any]:
-        radio.disconnect()
+        try:
+            radio.disconnect()
+        except RadioBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         return radio.status()
 
     # ---------------- Fleet Telemetry / Data ----------------
@@ -761,6 +767,8 @@ def create_app(
                 mode=req.mode,
                 confirm_key_overwrite=req.confirm_key_overwrite,
             )
+        except RadioBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -864,7 +872,7 @@ def create_app(
             secure_preset=src.secure_preset,
             use_aead=src.use_aead,
             fixed_ble_pin=src.fixed_ble_pin,
-            admin_public_key=src.admin_public_key,
+            admin_public_key="",  # guests get PSK + PIN only; an admin key would grant remote admin
             ignore_mqtt=src.ignore_mqtt,
             config_ok_to_mqtt=src.config_ok_to_mqtt,
             override_duty_cycle=src.override_duty_cycle,
@@ -936,6 +944,12 @@ def create_app(
             bp = FleetBlueprint.model_validate(bp_raw)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid blueprint data: {exc}")
+
+        # Keep the blueprint being replaced (it holds the current keys) so a wrong import is recoverable.
+        current_bp_file = Path(bp_path) if bp_path else BLUEPRINT_PATH
+        if current_bp_file.exists():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            shutil.copy2(current_bp_file, current_bp_file.with_name(f"{current_bp_file.name}.bak.{stamp}"))
 
         saved = save_blueprint(bp, bp_path)
         blueprint_holder["bp"] = saved

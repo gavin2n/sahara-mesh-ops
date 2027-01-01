@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import functools
 import io
 import logging
 import re
@@ -444,6 +445,28 @@ def _connection_error_hint(transport: str, exc: Exception) -> str:
     return ""
 
 
+class RadioBusyError(RuntimeError):
+    """Another mutually exclusive radio operation is still running."""
+
+
+def _exclusive_radio_op(fn:Callable[..., Any]) -> Callable[..., Any]:
+    """Refuse to start a mutually exclusive radio operation while another one is still running."""
+
+    @functools.wraps(fn)
+    def wrapper(self: "RadioManager", *args: Any, **kwargs: Any) -> Any:
+        if not self._radio_op_lock.acquire(blocking=False):
+            raise RadioBusyError(
+                f"Radio busy:cannot start {fn.__name__} while another radio operation is running. "
+                "Wait for it to finish and try again."
+            )
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._radio_op_lock.release()
+
+    return wrapper
+
+
 class RadioManager:
     """Manages active Meshtastic transport (Serial / TCP / BLE / Demo) and logging."""
 
@@ -464,6 +487,8 @@ class RadioManager:
         self._conn_lock = threading.RLock()
         self._lock = threading.RLock()
         self._ops_lock = threading.RLock()
+        # Held for the whole of provision / restore / disconnect / mode_switch; see _exclusive_radio_op.
+        self._radio_op_lock = threading.RLock()
         self._ops_logs: Deque[Dict[str, Any]] = deque(maxlen=500)
         self._ops_seq: int = 0
         self._ops_state: Dict[str, Any] = _idle_ops_state()
@@ -479,6 +504,8 @@ class RadioManager:
         self.simulator: Optional[SaharaSimulator] = None
         self._subscribed = False
         self._last_error: str = ""
+        # Set by the SDK's connection.lost event; cleared by a new established link.
+        self._link_lost: bool = False
         # Routing NAKs (e.g. PKI_SEND_FAIL_PUBLIC_KEY, RATE_LIMIT_EXCEEDED) returned for our admin writes
         self._nak_events: Deque[Dict[str, Any]] = deque(maxlen=200)
 
@@ -680,6 +707,17 @@ class RadioManager:
         pub.subscribe(self._on_conn_lost, "meshtastic.connection.lost")
         self._subscribed = True
 
+    def _link_up(self) -> bool:
+        """False once the SDK reported the link lost, or the interface is gone or closed."""
+        if self.transport == "disconnected" or self._link_lost:
+            return False
+        if self.transport == "demo":
+            return self.simulator is not None
+        if self.iface is None:
+            return False
+        ev = getattr(self.iface, "isConnected", None)
+        return not (ev is not None and hasattr(ev, "is_set") and not ev.is_set())
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
             local_info: Dict[str, Any] = {}
@@ -692,7 +730,7 @@ class RadioManager:
 
                 local_info["detected_hardware_class"] = detect_hardware_class(local_info.get("hw_model") or "")
             return {
-                "connected": self.transport != "disconnected",
+                "connected": self._link_up(),
                 "transport": self.transport,
                 "target": self.connection_target,
                 "connected_at": self.connected_at,
@@ -849,6 +887,7 @@ class RadioManager:
             raise RuntimeError("No Meshtastic radio was detected. Connect a radio or select a port.")
         raise RuntimeError("The radio did not respond.")
 
+    @_exclusive_radio_op
     def disconnect(self, silent: bool = False) -> None:
         with self._conn_lock:
             with self._lock:
@@ -860,6 +899,7 @@ class RadioManager:
                 self.transport = "disconnected"
                 self.connection_target = ""
                 self.connected_at = None
+                self._link_lost = False
             # Outside _lock: SDK reader callbacks call status() while close() joins them.
             if simulator:
                 simulator.stop()
@@ -881,12 +921,19 @@ class RadioManager:
     # ---------- PubSub callbacks (hardware mode) ----------
 
     def _on_conn_established(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
+        with self._lock:
+            self._link_lost = False
         self.log_op("ok", "radio", "Meshtastic connection.established event received")
         self._sync_nodedb_from_iface()
         self._emit({"type": "connection", "status": self.status()})
 
     def _on_conn_lost(self, interface: Any = None, topic: Any = pub.AUTO_TOPIC) -> None:
-        self._last_error = "Radio connection lost"
+        with self._lock:
+            # The SDK delivers this asynchronously, so a closed (replaced) interface can report late.
+            if interface is not None and interface is not self.iface:
+                return
+            self._link_lost = True
+            self._last_error = "Radio connection lost"
         self.log_op("warn", "radio", "Meshtastic connection.lost event received (radio may be rebooting or unplugged)")
         self._emit({"type": "connection", "status": self.status()})
 
@@ -1204,6 +1251,7 @@ class RadioManager:
                 with self._lock:
                     self.iface = new_iface
                     self._last_error = ""
+                    self._link_lost = False
                     self.connected_at = utc_now_iso()
                 self._sync_nodedb_from_iface()
                 self._emit({"type": "connection", "status": self.status()})
@@ -1649,6 +1697,7 @@ class RadioManager:
                 self._finish_op("error", f"Backup failed: {exc}")
             raise
 
+    @_exclusive_radio_op
     def restore_backup(self, filename: str, mode: str, confirm_key_overwrite: bool) -> Dict[str, Any]:
         self._begin_op("restore", f"Restoring backup {filename} ({mode})", [("guard", "Key-Guard Check"), ("apply", "Write Snapshot")])
         self._step_start("guard", "Checking public key SHA-256 fingerprint")
@@ -1692,6 +1741,7 @@ class RadioManager:
         self._finish_op("warn" if notes else "success", f"Restore completed: {filename}")
         return {"ok": True, "blocked": False, "message": msg, "guard": guard, "notes": notes}
 
+    @_exclusive_radio_op
     def provision(
         self,
         profile_key: str,
@@ -1914,6 +1964,10 @@ class RadioManager:
 
         def callback(packet: Dict[str, Any]) -> None:
             decoded = packet.get("decoded") or {}
+            sender = int(packet.get("from", 0) or 0)
+            expected = getattr(node, "nodeNum", None)
+            if expected is not None and sender not in (int(expected), int(self.iface.localNode.nodeNum)):
+                return  # a relay's or another node's packet is not the target's confirmation
             routing = decoded.get("routing")
             reason = (routing or {}).get("errorReason", "NONE")
             if reason != "NONE":
@@ -2019,6 +2073,7 @@ class RadioManager:
                 f"Switch unconfirmed, the radio may already have changed preset: {exc}"
             ) from exc
 
+    @_exclusive_radio_op
     def mode_switch(
         self,
         target: str,
@@ -2335,7 +2390,8 @@ class RadioManager:
 
         recent = self.db.get_packets(limit=80)
         node_map = {n["node_id"]: n for n in self.db.get_nodes()}
-        acks_by_req: Dict[str, Tuple[str, str, Optional[float], Optional[float]]] = {}
+        # Keyed by (sender, request id): only an ACK from the ping's own target counts for that target.
+        acks_by_req: Dict[Tuple[str, str], Tuple[str, str, Optional[float], Optional[float]]] = {}
         for p in recent:
             if p.get("portnum") == "ROUTING_APP":
                 try:
@@ -2345,13 +2401,14 @@ class RadioManager:
                 req_id = str(pl.get("requestId") or "")
                 err = str((pl.get("routing") or {}).get("errorReason") or "NONE")
                 if req_id:
-                    acks_by_req[req_id] = (str(p.get("from_id") or ""), err, p.get("snr"), p.get("rssi"))
+                    sender = str(p.get("from_id") or "")
+                    acks_by_req[(sender, req_id)] = (sender, err, p.get("snr"), p.get("rssi"))
 
         results = []
         for dest in targets:
             n = node_map.get(dest) or {}
             pid = sent_ids.get(dest, "")
-            ack_info = acks_by_req.get(pid) if pid else None
+            ack_info = acks_by_req.get((dest, pid)) if pid else None
             if ack_info:
                 _, err, snr, rssi = ack_info
                 ack_ok = err == "NONE"
