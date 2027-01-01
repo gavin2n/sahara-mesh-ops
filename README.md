@@ -39,7 +39,7 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
    - **Silicon Labs CP210x** or **WCH CH340 / CH9102**
    - nRF52840 boards (*T114, Wio Tracker L1 Pro/E-Ink, MeshPocket, WisMesh Pocket/Tag, RAK4631, T-Echo, T1000-E, Solar Node*) use native Windows USB CDC drivers.
 3. Download/clone this repo, then double-click **`setup.bat`**.
-   - `requirements.txt` pins `protobuf>=4.25,<7.0` to avoid the known `meshtastic/python#919` CLI reset bug.
+   - `requirements.txt` pins exact tested versions (including `protobuf==6.33.6`) to avoid the known `meshtastic/python#919` CLI reset bug.
 4. Test offline immediately with **`start_demo.bat`** — runs the built-in 5-radio convoy simulator along the bundled Morocco corridor.
 5. For real radios, double-click **`start.bat`**.
 

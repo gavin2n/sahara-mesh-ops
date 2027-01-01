@@ -75,6 +75,8 @@ from .profiles import (
 )
 from .tiles import (
     DEFAULT_TILES_DIR,
+    DEFAULT_TRACKS_DIR,
+    MAX_TRACK_UPLOAD_BYTES,
     ensure_starter_mbtiles,
     get_tile,
     get_track_geojson,
@@ -197,6 +199,7 @@ def create_app(
     )
 
     tiles_dir = (data_dir / "tiles") if data_dir else DEFAULT_TILES_DIR
+    tracks_dir = (data_dir / "tracks") if data_dir else DEFAULT_TRACKS_DIR
     active_opentopo_path = ensure_starter_mbtiles(tiles_dir=tiles_dir) or (tiles_dir / "morocco_opentopo.mbtiles")
     tile_dl = TileDownloadManager(active_opentopo_path)
 
@@ -238,7 +241,7 @@ def create_app(
 
     @app.get("/api/health")
     def api_health() -> Dict[str, Any]:
-        return {"ok": True}
+        return {"ok": True, "packet_errors": radio.packet_errors}
 
     @app.post("/api/auth/login")
     def api_login(req: LoginRequest, response: Response) -> Dict[str, Any]:
@@ -1089,7 +1092,7 @@ def create_app(
         maxz = max(req.minzoom, req.maxzoom)
         pts: List[tuple[float, float]] = []
         for rid in req.route_ids:
-            p = resolve_track_path(rid)
+            p = resolve_track_path(rid, tracks_dir=tracks_dir)
             if p and p.suffix.lower() == ".gpx":
                 pts.extend(extract_points_from_gpx(p))
         if not pts:
@@ -1136,11 +1139,11 @@ def create_app(
 
     @app.get("/api/tracks")
     def api_list_tracks() -> Dict[str, Any]:
-        return {"tracks": list_track_catalog()}
+        return {"tracks": list_track_catalog(tracks_dir=tracks_dir)}
 
     @app.get("/api/tracks/{track_id}/geojson")
     def api_track_geojson(track_id: str) -> Dict[str, Any]:
-        geo = get_track_geojson(track_id)
+        geo = get_track_geojson(track_id, tracks_dir=tracks_dir)
         if geo is None:
             raise HTTPException(status_code=404, detail="Track not found")
         return geo
@@ -1157,11 +1160,14 @@ def create_app(
 
     @app.post("/api/tracks/upload")
     async def api_upload_track(file: UploadFile = File(...)) -> Dict[str, Any]:
-        raw = await file.read()
+        # Read one byte past the limit so an oversized upload is detected without buffering it all.
+        raw = await file.read(MAX_TRACK_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_TRACK_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Track file exceeds {MAX_TRACK_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
         if not raw:
             raise HTTPException(status_code=400, detail="Empty track file.")
         try:
-            parsed = save_and_parse_track(file.filename or "route.gpx", raw)
+            parsed = save_and_parse_track(file.filename or "route.gpx", raw, tracks_dir=tracks_dir)
             return {"ok": True, **parsed}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to parse track: {exc}")

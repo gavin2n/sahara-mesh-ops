@@ -621,7 +621,7 @@ class MeshDatabase:
 
         Returns the temp file path; the caller is responsible for deleting it.
         """
-        fd, tmp_name = tempfile.mkstemp(prefix="sahara_export_", suffix=".db")
+        fd, tmp_name = tempfile.mkstemp(prefix="sahara_export_", suffix=".db", dir=str(self.db_path.parent))
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:

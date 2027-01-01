@@ -5,14 +5,18 @@ import base64
 import csv
 import functools
 import io
+import ipaddress
 import logging
+import os
 import re
+import socket
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 from google.protobuf.json_format import MessageToDict
@@ -28,6 +32,63 @@ from .simulator import SaharaSimulator
 _REMOTE_ADMIN_TIMEOUT_SECS = 60.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+logger = logging.getLogger(__name__)
+
+# V4 rangetest.csv pull hardening (SSRF mitigation).
+_V4_DEFAULT_ALLOWED_HOSTS = ("meshtastic.local",)
+_V4_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_V4_METADATA_IPS = frozenset({ipaddress.ip_address("169.254.169.254"), ipaddress.ip_address("fd00:ec2::254")})
+
+
+def _v4_allowed_entries() -> set:
+    """Hosts/IPs exempt from the private-address check: defaults plus SAHARA_V4_ALLOWED_HOSTS (comma list)."""
+    extra = os.environ.get("SAHARA_V4_ALLOWED_HOSTS", "").split(",")
+    return {e.strip().lower() for e in (*_V4_DEFAULT_ALLOWED_HOSTS, *extra) if e.strip()}
+
+
+def _validated_v4_url(scheme: str, host: str) -> str:
+    """Return the rangetest.csv URL for an allowed scheme/host, or raise ValueError."""
+    scheme = (scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Only http and https are allowed for V4 pulls.")
+    host = (host or "").strip()
+    parts = urlsplit(f"{scheme}://{host}")
+    # Reject userinfo, paths, queries and fragments smuggled into the host field.
+    if not parts.hostname or parts.netloc != host or parts.username is not None or parts.password is not None:
+        raise ValueError(f"Invalid V4 host: {host!r}")
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve V4 host {parts.hostname!r}: {exc}") from exc
+    ips = {ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos}
+    if ips & _V4_METADATA_IPS:
+        raise ValueError("V4 host resolves to a cloud metadata address; refusing.")
+    allowed = _v4_allowed_entries()
+    if parts.hostname.lower() not in allowed and not any(str(ip) in allowed for ip in ips):
+        for ip in ips:
+            # not is_global also covers shared/CGNAT space (100.64.0.0/10), which is_private misses.
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise ValueError(
+                    f"V4 host {parts.hostname!r} resolves to non-public address {ip}; "
+                    "add it to SAHARA_V4_ALLOWED_HOSTS to permit it."
+                )
+    return f"{scheme}://{parts.netloc}/rangetest.csv"
+
+
+def _fetch_v4_csv(url: str, timeout_secs: float) -> str:
+    """GET the CSV with an overall deadline and a hard response-size cap."""
+    deadline = time.monotonic() + timeout_secs
+    buf = bytearray()
+    with httpx.stream("GET", url, timeout=timeout_secs) as resp:
+        resp.raise_for_status()
+        for chunk in resp.iter_bytes():
+            buf.extend(chunk)
+            if len(buf) > _V4_MAX_RESPONSE_BYTES:
+                raise ValueError(f"V4 response exceeds {_V4_MAX_RESPONSE_BYTES} bytes.")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"V4 pull exceeded {timeout_secs}s.")
+    return buf.decode("utf-8", errors="replace")
 _SECRET_KEY_TOKENS = ("psk", "privatekey", "adminkey", "passkey", "password", "secret", "fixedpin")
 
 # Quoted values, tolerating escapes and a missing closing quote.
@@ -504,6 +565,8 @@ class RadioManager:
         self.simulator: Optional[SaharaSimulator] = None
         self._subscribed = False
         self._last_error: str = ""
+        # Count of inbound packets that failed processing (logged with context in _on_receive).
+        self.packet_errors: int = 0
         # Set by the SDK's connection.lost event; cleared by a new established link.
         self._link_lost: bool = False
         # Routing NAKs (e.g. PKI_SEND_FAIL_PUBLIC_KEY, RATE_LIMIT_EXCEEDED) returned for our admin writes
@@ -735,6 +798,7 @@ class RadioManager:
                 "target": self.connection_target,
                 "connected_at": self.connected_at,
                 "last_error": self._last_error,
+                "packet_errors": self.packet_errors,
                 "local_node": local_info,
                 "db_stats": self.db.get_stats(),
             }
@@ -1135,8 +1199,17 @@ class RadioManager:
                 "payload": payload_obj,
             })
             self._emit({"type": "packet", "packet": pkt_row})
-        except Exception:
-            pass
+        except Exception as exc:
+            with self._lock:
+                self.packet_errors += 1
+            logger.warning(
+                "Failed to process received packet (id=%s from=%s portnum=%s): %s",
+                packet.get("id"),
+                packet.get("fromId") or packet.get("from"),
+                (packet.get("decoded") or {}).get("portnum"),
+                exc,
+                exc_info=True,
+            )
 
     def _sync_nodedb_from_iface(self) -> None:
         if not self.iface or not getattr(self.iface, "nodes", None):
@@ -2492,10 +2565,8 @@ class RadioManager:
             csv_text = self.simulator.generate_v4_rangetest_csv()
             source = "v4_wifi_sim"
         else:
-            url = f"{scheme}://{host}/rangetest.csv"
-            resp = httpx.get(url, timeout=timeout_secs)
-            resp.raise_for_status()
-            csv_text = resp.text
+            url = _validated_v4_url(scheme, host)
+            csv_text = _fetch_v4_csv(url, timeout_secs)
             source = f"v4_wifi:{host}"
 
         db = self.db  # pin one database for the whole import
