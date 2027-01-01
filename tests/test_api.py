@@ -1,6 +1,7 @@
-"""End-to-end API tests running against Sahara 5-radio Demo Simulator."""
+"""End-to-end API tests running against Convoy 5-radio Demo Simulator."""
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -17,8 +18,8 @@ def test_api_end_to_end_demo(tmp_path: Path):
         nodes = client.get("/api/nodes").json()["nodes"]
         assert len(nodes) == 5
 
-        # Provision & audit lead_v4
-        prov = client.post("/api/provision", json={"profile_key": "lead_v4", "auto_backup": False})
+        # Provision & audit lead_base (generic default fleet)
+        prov = client.post("/api/provision", json={"profile_key": "lead_base", "auto_backup": False})
         assert prov.status_code == 200
         assert prov.json()["audit"]["failed"] == 0
 
@@ -36,7 +37,7 @@ def test_api_end_to_end_demo(tmp_path: Path):
         bad_reset = client.post("/api/reset", json={"confirm_phrase": "nope", "wipe_keys": False})
         assert bad_reset.status_code == 400
 
-        # Messaging & Traceroute & V4 rangetest pull
+        # Messaging & Traceroute & rangetest pull
         msg = client.post("/api/messages/send", json={"text": "API test convoy check", "channel": 0})
         assert msg.status_code == 200
         tr = client.post("/api/tools/traceroute", json={"destination": "!c9d3421b"})
@@ -59,26 +60,25 @@ def test_api_end_to_end_demo(tmp_path: Path):
             assert r.status_code == 200
             assert needle in r.text
 
-        # Static index served cleanly
+        # Static index served cleanly with generic Convoy Mesh Ops branding
         idx = client.get("/")
         assert idx.status_code == 200
-        assert "Sahara Mesh Ops" in idx.text
+        assert "Convoy Mesh Ops" in idx.text
 
 
 def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
-    import pytest
-
     from app.database import MeshDatabase
+    from app.device_catalog import compose_node_profile
     from app.mesh_service import RadioManager
     from app.profiles import create_default_blueprint
 
-    # 1. API round-trip: save SSID/PSK, then re-provision with blank creds and confirm preservation
+    # 1. API round-trip on lead_base: save SSID/PSK, re-provision blank creds -> preserved
     app = create_app(start_demo=True, data_dir=tmp_path)
     with TestClient(app) as client:
         p1 = client.post(
             "/api/provision",
             json={
-                "profile_key": "lead_v4",
+                "profile_key": "lead_base",
                 "auto_backup": False,
                 "v4_wifi_enabled": True,
                 "v4_wifi_ssid": "SaharaCamp",
@@ -92,12 +92,12 @@ def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
         assert wifi_chk1["status"] == "pass"
         assert body1["blueprint"]["v4_wifi_enabled"] is True
         assert body1["blueprint"]["v4_wifi_ssid"] == "SaharaCamp"
+        assert body1["blueprint"]["profiles"]["lead_base"]["wifi_ssid"] == "SaharaCamp"
 
-        # Re-provision with blank SSID/PSK -> MUST preserve saved credentials on radio & blueprint
         p2 = client.post(
             "/api/provision",
             json={
-                "profile_key": "lead_v4",
+                "profile_key": "lead_base",
                 "auto_backup": False,
                 "v4_wifi_enabled": True,
                 "v4_wifi_ssid": "",
@@ -114,14 +114,21 @@ def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
         assert live_cfg["network"]["wifi_ssid"] == "SaharaCamp"
         assert live_cfg["network"]["wifi_psk"] == "pass1234"
 
-    # 2. TCP lockout guard unit check
+    # 2. TCP lockout guard works on BOTH lead_base AND any Wi-Fi-capable board (e.g. lilygo_tbeam)
     db = MeshDatabase(db_path=tmp_path / "guard.db", logs_dir=tmp_path / "logs")
     try:
         bp = create_default_blueprint()
+        bp.profiles["tb_wifi"] = compose_node_profile(
+            key="tb_wifi",
+            device_id="lilygo_tbeam",
+            use_case="car_powered",
+        )
         rm = RadioManager(db=db, blueprint_getter=lambda: bp)
         rm.transport = "tcp"
-        with pytest.raises(ValueError, match="refusing to disable V4 Wi-Fi"):
-            rm.provision("lead_v4", auto_backup=False, v4_wifi_enabled=False)
+        with pytest.raises(ValueError, match="refusing to disable Wi-Fi"):
+            rm.provision("lead_base", auto_backup=False, v4_wifi_enabled=False)
+        with pytest.raises(ValueError, match="refusing to disable Wi-Fi"):
+            rm.provision("tb_wifi", auto_backup=False, v4_wifi_enabled=False)
     finally:
         db.close()
 
@@ -142,10 +149,10 @@ def test_ops_progress_debug_logs_redaction_and_tak_write(tmp_path: Path):
         prov = client.post(
             "/api/provision",
             json={
-                "profile_key": "lead_v4",
+                "profile_key": "lead_base",
                 "auto_backup": False,
                 "v4_wifi_enabled": True,
-                "v4_wifi_ssid": "SaharaDebugNet",
+                "v4_wifi_ssid": "ConvoyDebugNet",
                 "v4_wifi_psk": wifi_secret,
             },
         )
@@ -196,12 +203,8 @@ def test_ops_progress_debug_logs_redaction_and_tak_write(tmp_path: Path):
     assert sent_admin.set_module_config.WhichOneof("payload_variant") == "tak"
 
 
-
-
 def test_stale_link_guard_and_reread_and_heal(tmp_path: Path, monkeypatch):
     from unittest.mock import MagicMock
-
-    import pytest
 
     from app.database import MeshDatabase
     from app.mesh_service import RadioManager
@@ -221,11 +224,11 @@ def test_stale_link_guard_and_reread_and_heal(tmp_path: Path, monkeypatch):
             rm.export_current_config()
 
         # 2. _reread_and_heal rewrites only dropped sections and verifies pass 2
-        desired = build_desired_config(bp, "veh2_t114", mode="public_convoy")
-        partial = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+        desired = build_desired_config(bp, "mobile_gps", mode="public_convoy")
+        partial = build_desired_config(bp, "mobile_gps", mode="public_convoy")
         partial["device"]["role"] = "TAK"
         partial["bluetooth"]["mode"] = "RANDOM_PIN"
-        clean = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+        clean = build_desired_config(bp, "mobile_gps", mode="public_convoy")
 
         live_iface = MagicMock()
         live_iface.isConnected.is_set.return_value = True
@@ -258,6 +261,7 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
 
     from app.database import MeshDatabase
     from app.mesh_service import RadioManager, _summarize_atak_packet
+    from app.profiles import create_default_blueprint
 
     # 1. _summarize_atak_packet extracts byte length + callsign hint
     payload_bytes = b"\x00\x00H\r\x04DIR5 Group SCTK - test"
@@ -269,9 +273,9 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
     # 2. API tests: bind-node, request-nodeinfo, convoy-exercise (demo mode)
     app = create_app(start_demo=True, data_dir=tmp_path)
     with TestClient(app) as client:
-        b = client.post("/api/blueprint/bind-node", json={"profile_key": "veh2_t114", "node_id": "!11223344"})
+        b = client.post("/api/blueprint/bind-node", json={"profile_key": "mobile_gps", "node_id": "!11223344"})
         assert b.status_code == 200
-        assert b.json()["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!11223344"
+        assert b.json()["blueprint"]["profiles"]["mobile_gps"]["bound_node_id"] == "!11223344"
 
         ni = client.post("/api/tools/request-nodeinfo", json={"destination": "!11223344"})
         assert ni.status_code == 200 and ni.json()["ok"] is True
@@ -285,11 +289,9 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
     #    and OTA mode_switch targets only bound nodes with remote before ^local.
     db = MeshDatabase(db_path=tmp_path / "ni.db", logs_dir=tmp_path / "logs")
     try:
-        from app.profiles import create_default_blueprint
-
         bp = create_default_blueprint()
-        bp.profiles["lead_v4"].bound_node_id = "!aaaa0001"
-        bp.profiles["veh2_t114"].bound_node_id = "!bbbb0002"
+        bp.profiles["lead_base"].bound_node_id = "!aaaa0001"
+        bp.profiles["mobile_gps"].bound_node_id = "!bbbb0002"
         rm = RadioManager(db=db, blueprint_getter=lambda: bp)
 
         db.upsert_node({"node_id": "!bbbb0002", "long_name": "Meshtastic 0002", "short_name": "0002", "role": "TAK"})
@@ -301,12 +303,12 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
             "rxRssi": -30,
             "decoded": {
                 "portnum": "NODEINFO_APP",
-                "user": {"longName": "SC Minimal Current Draw", "shortName": "SCT1", "hwModel": "HELTEC_MESH_NODE_T114"},
+                "user": {"longName": "Mobile GPS One", "shortName": "MOB1", "hwModel": "SEEED_WIO_TRACKER_L1"},
             },
         })
         updated = db.get_node("!bbbb0002")
-        assert updated["long_name"] == "SC Minimal Current Draw"
-        assert updated["short_name"] == "SCT1"
+        assert updated["long_name"] == "Mobile GPS One"
+        assert updated["short_name"] == "MOB1"
         assert updated["role"] == "CLIENT"
 
         # Add a stranger public node to verify OTA mode_switch skips it
@@ -334,16 +336,15 @@ def test_secrets_bundle_export_and_import(tmp_path: Path):
     src_dir = tmp_path / "src"
     dst_dir = tmp_path / "dst"
 
-    # Seed source app with bound node + 1 YAML backup
     app1 = create_app(start_demo=True, data_dir=src_dir)
     with TestClient(app1) as c1:
         bp1 = c1.post(
             "/api/blueprint/bind-node",
-            json={"profile_key": "veh2_t114", "node_id": "!11223344", "public_key_sha256": "deadbeef12345678"},
+            json={"profile_key": "mobile_gps", "node_id": "!11223344", "public_key_sha256": "deadbeef12345678"},
         ).json()["blueprint"]
         save_backup(
-            {"owner": "SC Test", "security": {"private_key": "TEST_PRIV==", "public_key": "TEST_PUB=="}},
-            {"node_id": "!11223344", "short_name": "SCT1", "public_key": "TEST_PUB=="},
+            {"owner": "Convoy Test", "security": {"private_key": "TEST_PRIV==", "public_key": "TEST_PUB=="}},
+            {"node_id": "!11223344", "short_name": "MOB1", "public_key": "TEST_PUB=="},
             label="golden",
             backups_dir=src_dir / "backups",
         )
@@ -355,9 +356,8 @@ def test_secrets_bundle_export_and_import(tmp_path: Path):
 
         dl = c1.get("/api/secrets/export?download=true")
         assert dl.status_code == 200
-        assert "sahara_secrets_bundle.json" in dl.headers.get("content-disposition", "")
+        assert "convoy_secrets_bundle.json" in dl.headers.get("content-disposition", "")
 
-    # Import into fresh destination app and verify full round-trip
     app2 = create_app(start_demo=True, data_dir=dst_dir)
     with TestClient(app2) as c2:
         imp = c2.post("/api/secrets/import", json=bundle)
@@ -367,17 +367,15 @@ def test_secrets_bundle_export_and_import(tmp_path: Path):
         assert body["backups_imported"] == 1
         assert body["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
         assert body["blueprint"]["fixed_ble_pin"] == bp1["fixed_ble_pin"]
-        assert body["blueprint"]["profiles"]["veh2_t114"]["bound_node_id"] == "!11223344"
+        assert body["blueprint"]["profiles"]["mobile_gps"]["bound_node_id"] == "!11223344"
         assert len(c2.get("/api/backups").json()["backups"]) == 1
 
-        # Reject path traversal backup filename
         bad = c2.post(
             "/api/secrets/import",
             json={"blueprint": bp1, "backups": {"../evil.yaml": "x: 1"}},
         )
         assert bad.status_code == 400
 
-        # Also accept raw fleet_blueprint.json directly
         raw_imp = c2.post("/api/secrets/import", json=bp1)
         assert raw_imp.status_code == 200
         assert raw_imp.json()["backups_imported"] == 0
@@ -392,19 +390,20 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
 
     app1 = create_app(start_demo=True, data_dir=src_dir)
     with TestClient(app1) as c1:
-        # Seed personal node binding, Wi-Fi creds, and a private-key YAML backup
         bp1 = c1.get("/api/blueprint").json()["blueprint"]
         bp1["v4_wifi_enabled"] = True
         bp1["v4_wifi_ssid"] = "OwnerHotspot"
         bp1["v4_wifi_psk"] = "OwnerWifiSecret!"
-        bp1["profiles"]["veh2_t114"]["bound_node_id"] = "!11223344"
-        bp1["profiles"]["veh2_t114"]["bound_public_key_sha256"] = "deadbeef12345678"
+        bp1["profiles"]["lead_base"]["wifi_ssid"] = "LeadProfileNet"
+        bp1["profiles"]["lead_base"]["wifi_psk"] = "LeadProfileSecret!"
+        bp1["profiles"]["mobile_gps"]["bound_node_id"] = "!11223344"
+        bp1["profiles"]["mobile_gps"]["bound_public_key_sha256"] = "deadbeef12345678"
         saved = c1.put("/api/blueprint", json=bp1)
         assert saved.status_code == 200
 
         save_backup(
-            {"owner": "SC Lead", "security": {"private_key": "OWNER_PRIV==", "public_key": "OWNER_PUB=="}},
-            {"node_id": "!11223344", "short_name": "SCT1", "public_key": "OWNER_PUB=="},
+            {"owner": "Convoy Lead", "security": {"private_key": "OWNER_PRIV==", "public_key": "OWNER_PUB=="}},
+            {"node_id": "!11223344", "short_name": "MOB1", "public_key": "OWNER_PUB=="},
             label="golden",
             backups_dir=src_dir / "backups",
         )
@@ -423,23 +422,37 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
         assert gbp["v4_wifi_ssid"] == ""
         assert gbp["v4_wifi_psk"] == ""
 
-        # Strictly guest_gps + guest_nogps, with zero owner node names, IDs, or secrets
         assert set(gbp["profiles"].keys()) == {"guest_gps", "guest_nogps"}
         serialized = exp.text
-        for forbidden in ("lead_v4", "veh2_t114", "veh3_t114", "nav_pocket", "scout_tag", "SCV4", "SCT1", "SCT2", "SCPK", "SCTK", "!11223344", "OwnerHotspot", "OwnerWifiSecret!", "OWNER_PRIV=="):
+        for forbidden in (
+            "lead_base",
+            "mobile_gps",
+            "battery_handheld",
+            "standalone_beacon",
+            "camp_solar",
+            "BASE",
+            "MOB1",
+            "BAT1",
+            "TRK1",
+            "SOLR",
+            "LeadProfileNet",
+            "LeadProfileSecret!",
+            "!11223344",
+            "OwnerHotspot",
+            "OwnerWifiSecret!",
+            "OWNER_PRIV==",
+        ):
             assert forbidden not in serialized
 
         dl = c1.get("/api/secrets/export-guest?download=true")
         assert dl.status_code == 200
-        assert "sahara_guest_invite.json" in dl.headers.get("content-disposition", "")
+        assert "convoy_guest_invite.json" in dl.headers.get("content-disposition", "")
 
-        # Optional custom callsign prefill
-        custom = c1.get("/api/secrets/export-guest?long_name=SC+Desert+Fox&short_name=SCFX")
+        custom = c1.get("/api/secrets/export-guest?long_name=Desert+Fox&short_name=DFOX")
         assert custom.status_code == 200
-        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["long_name"] == "SC Desert Fox"
-        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["short_name"] == "SCFX"
+        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["long_name"] == "Desert Fox"
+        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["short_name"] == "DFOX"
 
-    # Import into a fresh app and confirm both guest profiles provision & pass audit
     app2 = create_app(start_demo=True, data_dir=dst_dir)
     with TestClient(app2) as c2:
         imp = c2.post("/api/secrets/import", json=guest)
@@ -457,7 +470,7 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
             assert prov.json()["audit"]["failed"] == 0
 
 
-def test_generic_device_catalog_crud_tuning_and_tailored_guest_invite(tmp_path: Path):
+def test_generic_device_catalog_crud_tuning_starter_packs_and_tailored_guest(tmp_path: Path):
     src_dir = tmp_path / "src"
     dst_dir = tmp_path / "dst"
 
@@ -466,104 +479,137 @@ def test_generic_device_catalog_crud_tuning_and_tailored_guest_invite(tmp_path: 
         cat = c1.get("/api/device-catalog")
         assert cat.status_code == 200
         cdata = cat.json()
+        assert len(cdata["devices"]) == 22
+        assert len(cdata["use_cases"]) == 5
+        assert len(cdata["regions"]) == 13
         assert len(cdata["hardware_presets"]) == 5
         assert len(cdata["role_presets"]) == 5
+        assert len(cdata["cadence_presets"]) == 3
 
-        # Create LilyGO T-Beam (gps_handheld + client)
+        # Legacy hardware_class/role_preset create
         r_tb = c1.post(
             "/api/blueprint/profiles",
             json={
                 "hardware_class": "gps_handheld",
                 "role_preset": "client",
-                "long_name": "SC TBeam Test",
-                "short_name": "SCTB",
+                "long_name": "TBeam Test",
+                "short_name": "TBT1",
             },
         )
         assert r_tb.status_code == 200
         tb_key = r_tb.json()["profile_key"]
         assert c1.post("/api/provision", json={"profile_key": tb_key, "auto_backup": False}).json()["audit"]["failed"] == 0
 
-        # Create Seeed T1000-E (compact_tracker + tracker_beacon)
-        r_t1k = c1.post(
+        # 3-axis create: wio_tracker_l1_pro x battery_saving
+        r_wio = c1.post(
             "/api/blueprint/profiles",
             json={
-                "hardware_class": "compact_tracker",
-                "role_preset": "tracker_beacon",
-                "long_name": "SC T1000 Card",
-                "short_name": "SCTK",
+                "device_id": "wio_tracker_l1_pro",
+                "use_case": "battery_saving",
+                "long_name": "Wio Saver",
+                "short_name": "WSVR",
             },
         )
-        assert r_t1k.status_code == 200
-        t1k_key = r_t1k.json()["profile_key"]
-        prov_t1k = c1.post("/api/provision", json={"profile_key": t1k_key, "auto_backup": False})
-        assert prov_t1k.status_code == 200
-        assert prov_t1k.json()["audit"]["failed"] == 0
+        assert r_wio.status_code == 200
+        wio_key = r_wio.json()["profile_key"]
+        wio_prof = r_wio.json()["profile"]
+        assert wio_prof["device_id"] == "wio_tracker_l1_pro"
+        assert wio_prof["use_case"] == "battery_saving"
+        assert wio_prof["role"] == "CLIENT_MUTE"
+        assert wio_prof["rebroadcast_mode"] == "NONE"
+        assert wio_prof["rx_boosted_gain"] is False
+        assert wio_prof["led_heartbeat_disabled"] is True
+        assert wio_prof["is_power_saving"] is False
 
-        # PUT update tuning
+        # PUT update with role + fixed_position + led_heartbeat_disabled
         upd = c1.put(
-            f"/api/blueprint/profiles/{tb_key}",
+            f"/api/blueprint/profiles/{wio_key}",
             json={
-                "role_preset": "client_mute",
-                "tx_power": 20,
-                "rx_boosted_gain": False,
-                "cadence": "battery_saver",
+                "role": "ROUTER_LATE",
+                "fixed_position": True,
+                "led_heartbeat_disabled": True,
+                "tx_power": 0,
+                "cadence": "solar_stationary",
             },
         )
         assert upd.status_code == 200
         uprof = upd.json()["profile"]
-        assert uprof["role"] == "CLIENT_MUTE"
-        assert uprof["tx_power"] == 20
-        assert uprof["rx_boosted_gain"] is False
-        assert uprof["cadence"] == "battery_saver"
+        assert uprof["role"] == "ROUTER_LATE"
+        assert uprof["fixed_position"] is True
+        assert uprof["led_heartbeat_disabled"] is True
+        assert uprof["cadence"] == "solar_stationary"
 
-        # Inline tuning overrides on POST /api/provision persist and pass audit
+        # Inline overrides on POST /api/provision persist callsign + power overrides in blueprint
         prov_ovr = c1.post(
             "/api/provision",
             json={
                 "profile_key": tb_key,
                 "auto_backup": False,
-                "role_preset": "router_late",
-                "role": "ROUTER_LATE",
-                "tx_power": 0,
-                "rx_boosted_gain": True,
-                "has_gps": True,
-                "cadence": "battery_saver",
+                "device_id": "lilygo_tbeam",
+                "use_case": "solar",
+                "override_long_name": "Ridge TBeam",
+                "override_short_name": "RTBM",
+                "is_power_saving": True,
+                "led_heartbeat_disabled": True,
             },
         )
         assert prov_ovr.status_code == 200
         assert prov_ovr.json()["audit"]["failed"] == 0
-        assert prov_ovr.json()["blueprint"]["profiles"][tb_key]["role"] == "ROUTER_LATE"
+        saved_tb = prov_ovr.json()["blueprint"]["profiles"][tb_key]
+        assert saved_tb["long_name"] == "Ridge TBeam"
+        assert saved_tb["short_name"] == "RTBM"
+        assert saved_tb["is_power_saving"] is True
+        assert saved_tb["led_heartbeat_disabled"] is True
+        assert saved_tb["fixed_position"] is True
 
-        # DELETE custom profiles
-        d1 = c1.delete(f"/api/blueprint/profiles/{tb_key}")
-        assert d1.status_code == 200 and tb_key not in d1.json()["blueprint"]["profiles"]
-        d2 = c1.delete(f"/api/blueprint/profiles/{t1k_key}")
-        assert d2.status_code == 200 and t1k_key not in d2.json()["blueprint"]["profiles"]
-
-        # Refuse deleting last remaining profile
-        remaining = list(d2.json()["blueprint"]["profiles"].keys())
+        # DELETE custom profiles and refuse deleting the last one
+        assert c1.delete(f"/api/blueprint/profiles/{tb_key}").status_code == 200
+        d_last = c1.delete(f"/api/blueprint/profiles/{wio_key}")
+        assert d_last.status_code == 200
+        remaining = list(d_last.json()["blueprint"]["profiles"].keys())
         for rk in remaining[:-1]:
             assert c1.delete(f"/api/blueprint/profiles/{rk}").status_code == 200
-        last_key = remaining[-1]
-        assert c1.delete(f"/api/blueprint/profiles/{last_key}").status_code == 400
+        assert c1.delete(f"/api/blueprint/profiles/{remaining[-1]}").status_code == 400
 
-        # Restore default blueprint for tailored guest export check
+        # Starter pack switching preserves secrets & region
         c1.post("/api/blueprint/reset-default")
-        bp_owner = c1.get("/api/blueprint").json()["blueprint"]
+        orig = c1.get("/api/blueprint").json()["blueprint"]
 
+        load_sahara = c1.post("/api/blueprint/load-starter/sahara?keep_secrets=true")
+        assert load_sahara.status_code == 200
+        sbp = load_sahara.json()["blueprint"]
+        assert set(sbp["profiles"].keys()) == {"lead_v4", "veh2_t114", "veh3_t114", "nav_pocket", "scout_tag"}
+        assert sbp["convoy_psk"] == orig["convoy_psk"]
+        assert sbp["fixed_ble_pin"] == orig["fixed_ble_pin"]
+        assert sbp["region"] == orig["region"]
+
+        load_generic = c1.post("/api/blueprint/load-starter/generic?keep_secrets=true")
+        assert load_generic.status_code == 200
+        gbp = load_generic.json()["blueprint"]
+        assert set(gbp["profiles"].keys()) == {"lead_base", "mobile_gps", "battery_handheld", "standalone_beacon", "camp_solar"}
+        assert gbp["convoy_psk"] == orig["convoy_psk"]
+        assert gbp["fixed_ble_pin"] == orig["fixed_ble_pin"]
+
+        # Tailored guest export using 3-axis device_id + use_case
         tailored = c1.get(
-            "/api/secrets/export-guest?hardware_class=gps_handheld&role_preset=client&long_name=SC+TBeam&short_name=SCTB"
+            "/api/secrets/export-guest?device_id=wio_tracker_l1_pro&use_case=solar&long_name=Ridge+Wio&short_name=RWIO"
         )
         assert tailored.status_code == 200
         tjson = tailored.json()
         assert tjson["bundle_type"] == "guest_invite"
         assert tjson["backups"] == {}
         assert list(tjson["blueprint"]["profiles"].keys()) == ["guest_device"]
-        assert tjson["blueprint"]["profiles"]["guest_device"]["long_name"] == "SC TBeam"
-        assert tjson["blueprint"]["profiles"]["guest_device"]["short_name"] == "SCTB"
-        for forbidden in ("lead_v4", "veh2_t114", "SCV4", "SCT1", "SCT2", "SCPK", "SCTK"):
+        gdev = tjson["blueprint"]["profiles"]["guest_device"]
+        assert gdev["device_id"] == "wio_tracker_l1_pro"
+        assert gdev["use_case"] == "solar"
+        assert gdev["role"] == "ROUTER_LATE"
+        assert gdev["fixed_position"] is True
+        assert gdev["led_heartbeat_disabled"] is True
+        assert gdev["long_name"] == "Ridge Wio"
+        assert gdev["short_name"] == "RWIO"
+        for forbidden in ("lead_base", "mobile_gps", "battery_handheld", "standalone_beacon", "camp_solar", "BASE", "MOB1", "BAT1", "TRK1", "SOLR"):
             assert forbidden not in tailored.text
-        assert tjson["blueprint"]["convoy_psk"] == bp_owner["convoy_psk"]
+        assert tjson["blueprint"]["convoy_psk"] == orig["convoy_psk"]
 
     # Import tailored guest JSON into fresh app and provision cleanly
     app2 = create_app(start_demo=True, data_dir=dst_dir)

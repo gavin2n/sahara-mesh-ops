@@ -1,27 +1,54 @@
-"""Tests for Sahara 5-radio fleet profiles, 2.8 config builder, QR ChannelSet URL, and auditor."""
+"""Tests for Convoy Mesh Ops 3-axis Device x Use Case x Region profiles, 2.8 config builder, QR ChannelSet URL, and auditor."""
+import base64
+
+from app.device_catalog import (
+    DEVICE_CATALOG,
+    HARDWARE_PRESETS,
+    REGION_DEFAULTS,
+    ROLE_PRESETS,
+    USE_CASE_PRESETS,
+    compose_node_profile,
+    detect_device,
+    detect_hardware_class,
+    evaluate_compatibility,
+)
 from app.profiles import (
+    apply_profile_tuning,
     audit_node_config,
     build_desired_config,
     create_default_blueprint,
+    diff_config_for_rewrite,
     encode_channel_url,
+    psk_fingerprint,
 )
 
 
-def test_all_five_profiles_pass_audit_in_both_modes():
+def test_all_default_profiles_pass_audit_in_both_modes():
     bp = create_default_blueprint()
-    expected_keys = {"lead_v4", "veh2_t114", "veh3_t114", "nav_pocket", "scout_tag"}
-    assert set(bp.profiles.keys()) == expected_keys
+    expected_generic = {"lead_base", "mobile_gps", "battery_handheld", "standalone_beacon", "camp_solar"}
+    assert set(bp.profiles.keys()) == expected_generic
 
     for mode in ("public_convoy", "offgrid_secure"):
-        for key in expected_keys:
+        for key in expected_generic:
             cfg = build_desired_config(bp, key, mode=mode)
             audit = audit_node_config(cfg, bp, key, mode=mode)
             assert audit["failed"] == 0, f"{key} failed in {mode}: {audit['checks']}"
             assert audit["ready"] is True
 
+    bp_sahara = create_default_blueprint(pack="sahara")
+    expected_sahara = {"lead_v4", "veh2_t114", "veh3_t114", "nav_pocket", "scout_tag"}
+    assert set(bp_sahara.profiles.keys()) == expected_sahara
+
+    for mode in ("public_convoy", "offgrid_secure"):
+        for key in expected_sahara:
+            cfg = build_desired_config(bp_sahara, key, mode=mode)
+            audit = audit_node_config(cfg, bp_sahara, key, mode=mode)
+            assert audit["failed"] == 0, f"{key} failed in {mode}: {audit['checks']}"
+            assert audit["ready"] is True
+
 
 def test_hardware_specific_rules_and_audit_catches_28_gotchas():
-    bp = create_default_blueprint()
+    bp = create_default_blueprint(pack="sahara")
     v4 = build_desired_config(bp, "lead_v4", mode="public_convoy")
     assert v4["device"]["role"] == "CLIENT_BASE"
     assert v4["modules"]["store_forward"]["is_server"] is True
@@ -40,6 +67,57 @@ def test_hardware_specific_rules_and_audit_catches_28_gotchas():
     assert tag["lora"]["sx126x_rx_boosted_gain"] is False
     assert tag["bluetooth"]["fixed_pin"] != 123456
 
+    # Wio Tracker L1 Pro composed with default phone_client + tuned to standalone_tracker
+    bp.profiles["wio_l1_pro"] = compose_node_profile(
+        key="wio_l1_pro",
+        device_id="wio_tracker_l1_pro",
+        use_case="phone_client",
+        long_name="SC Wio Tracker L1",
+        short_name="SCWL",
+    )
+    wio = build_desired_config(bp, "wio_l1_pro", mode="public_convoy")
+    assert wio["device"]["role"] == "CLIENT"
+    assert wio["position"]["gps_mode"] == "ENABLED"
+    assert wio["lora"]["tx_power"] == 0
+    assert wio["lora"]["sx126x_rx_boosted_gain"] is True
+    assert wio["display"]["screen_on_secs"] == 60
+    assert wio["power"]["is_power_saving"] is False
+    assert wio["modules"]["store_forward"]["is_server"] is False
+
+    bp.profiles["wio_l1_pro"] = apply_profile_tuning(
+        bp.profiles["wio_l1_pro"],
+        use_case="standalone_tracker",
+        long_name="SC Wio Scout",
+        short_name="SCWS",
+    )
+    wio_tuned = build_desired_config(bp, "wio_l1_pro", mode="public_convoy")
+    assert wio_tuned["device"]["role"] == "CLIENT_MUTE"
+    assert wio_tuned["device"]["rebroadcast_mode"] == "NONE"
+    assert wio_tuned["owner"] == "SC Wio Scout"
+    assert wio_tuned["owner_short"] == "SCWS"
+    wio_audit = audit_node_config(wio_tuned, bp, "wio_l1_pro", mode="public_convoy")
+    assert wio_audit["failed"] == 0
+    assert wio_audit["ready"] is True
+
+    # CLIENT_MUTE + rebroadcast_mode=NONE is audited: drift to ALL triggers warn
+    drifted_rb = build_desired_config(bp, "wio_l1_pro", mode="public_convoy")
+    drifted_rb["device"]["rebroadcast_mode"] = "ALL"
+    rb_audit = audit_node_config(drifted_rb, bp, "wio_l1_pro", mode="public_convoy")
+    rb_chk = next(c for c in rb_audit["checks"] if c["key"] == "rebroadcast")
+    assert rb_chk["status"] == "warn"
+
+    # Optional V4 GPS pin overrides apply ONLY on heltec_v4, never on station_g2
+    v4_pins = build_desired_config(bp, "lead_v4", apply_v4_gps_pins=True)
+    assert v4_pins["position"]["rx_gpio"] == 39
+    assert v4_pins["position"]["tx_gpio"] == 38
+    assert v4_pins["position"]["gps_en_gpio"] == 34
+
+    bp.profiles["g2_test"] = compose_node_profile(key="g2_test", device_id="station_g2", use_case="car_powered")
+    g2_pins = build_desired_config(bp, "g2_test", apply_v4_gps_pins=True)
+    assert "rx_gpio" not in g2_pins["position"]
+    assert "tx_gpio" not in g2_pins["position"]
+    assert "gps_en_gpio" not in g2_pins["position"]
+
     # Deliberately introduce 2.8 gotchas and verify audit fails
     broken = build_desired_config(bp, "veh2_t114", mode="public_convoy")
     broken["lora"]["region"] = "UNSET"
@@ -51,7 +129,6 @@ def test_hardware_specific_rules_and_audit_catches_28_gotchas():
 
 
 def test_channel_url_roundtrip():
-    import base64
     from meshtastic.protobuf import apponly_pb2
 
     bp = create_default_blueprint()
@@ -75,7 +152,7 @@ def test_channel_url_roundtrip():
 
 
 def test_v4_wifi_config_and_audit():
-    bp = create_default_blueprint()
+    bp = create_default_blueprint(pack="sahara")
 
     # Default: Wi-Fi OFF, credentials omitted
     v4_off = build_desired_config(bp, "lead_v4")
@@ -97,19 +174,28 @@ def test_v4_wifi_config_and_audit():
         "wifi_psk": "dune2027",
     }
 
-    # Non-V4 profile ignores V4 Wi-Fi overrides
+    # Non-Wi-Fi nRF52840 profile ignores Wi-Fi overrides
     t114 = build_desired_config(bp, "veh2_t114", v4_wifi_enabled=True, v4_wifi_ssid="SaharaCamp", v4_wifi_psk="dune2027")
     assert t114["network"] == {"wifi_enabled": False}
 
+    # Generalized per-profile Wi-Fi works on non-lead_v4 Wi-Fi board (lilygo_tbeam)
+    tb = compose_node_profile(key="tb_wifi", device_id="lilygo_tbeam", use_case="car_powered")
+    tb.wifi_enabled_default = True
+    tb.wifi_ssid = "BaseCamp"
+    tb.wifi_psk = "camp2027"
+    bp.profiles["tb_wifi"] = tb
+    tb_cfg = build_desired_config(bp, "tb_wifi")
+    assert tb_cfg["network"] == {"wifi_enabled": True, "wifi_ssid": "BaseCamp", "wifi_psk": "camp2027"}
+    tb_audit = audit_node_config(tb_cfg, bp, "tb_wifi")
+    assert next(c for c in tb_audit["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
+
     # Audit state 1: exp OFF, act OFF -> pass
     a1 = audit_node_config(v4_off, bp, "lead_v4")
-    c1 = next(c for c in a1["checks"] if c["key"] == "v4_wifi")
-    assert c1["status"] == "pass"
+    assert next(c for c in a1["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
 
     # Audit state 2: exp OFF, act ON -> warn
     a2 = audit_node_config(v4_on_creds, bp, "lead_v4")
-    c2 = next(c for c in a2["checks"] if c["key"] == "v4_wifi")
-    assert c2["status"] == "warn"
+    assert next(c for c in a2["checks"] if c["key"] == "v4_wifi")["status"] == "warn"
 
     # Audit state 3: exp ON (SaharaCamp) -> fail when OFF, warn when SSID mismatch, pass when match/blank
     bp.v4_wifi_enabled = True
@@ -129,16 +215,12 @@ def test_v4_wifi_config_and_audit():
     assert next(c for c in a6["checks"] if c["key"] == "v4_wifi")["status"] == "pass"
 
 
-
 def test_psk_fingerprints_and_diff_config_for_rewrite():
-    import base64
-    from app.profiles import diff_config_for_rewrite, psk_fingerprint
-
     bp = create_default_blueprint()
-    desired = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    desired = build_desired_config(bp, "mobile_gps", mode="public_convoy")
 
     # Fingerprints surfaced on ch0_private and ch1_public
-    a_ok = audit_node_config(desired, bp, "veh2_t114", mode="public_convoy")
+    a_ok = audit_node_config(desired, bp, "mobile_gps", mode="public_convoy")
     c0_ok = next(c for c in a_ok["checks"] if c["key"] == "ch0_private")
     c1_ok = next(c for c in a_ok["checks"] if c["key"] == "ch1_public")
     assert psk_fingerprint(bp.convoy_psk) in c0_ok["expected"]
@@ -147,22 +229,22 @@ def test_psk_fingerprints_and_diff_config_for_rewrite():
 
     # Different 32B PSK fails ch0_private with explicit mismatch guidance
     wrong_psk = base64.b64encode(b"\x42" * 32).decode("ascii")
-    mismatched = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    mismatched = build_desired_config(bp, "mobile_gps", mode="public_convoy")
     mismatched["channels"][0]["settings"]["psk"] = wrong_psk
-    a_bad = audit_node_config(mismatched, bp, "veh2_t114", mode="public_convoy")
+    a_bad = audit_node_config(mismatched, bp, "mobile_gps", mode="public_convoy")
     c0_bad = next(c for c in a_bad["checks"] if c["key"] == "ch0_private")
     assert c0_bad["status"] == "fail"
     assert "DIFFERS" in c0_bad["note"]
     assert psk_fingerprint(wrong_psk) in c0_bad["actual"]
 
     # diff_config_for_rewrite ignores protobuf-omitted defaults (None vs False/0)
-    actual_same = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    actual_same = build_desired_config(bp, "mobile_gps", mode="public_convoy")
     actual_same["lora"]["override_duty_cycle"] = None
     actual_same["channels"][1]["settings"]["module_settings"]["position_precision"] = None
     assert diff_config_for_rewrite(desired, actual_same) == {}
 
-    # diff_config_for_rewrite flags only the sections the radio failed to persist
-    actual_partial = build_desired_config(bp, "veh2_t114", mode="public_convoy")
+    # diff_config_for_rewrite flags dropped sections incl. power, led_heartbeat_disabled, gps_attempt_time
+    actual_partial = build_desired_config(bp, "mobile_gps", mode="public_convoy")
     actual_partial["device"]["role"] = "TAK"
     actual_partial["bluetooth"]["mode"] = "RANDOM_PIN"
     actual_partial["channels"][1]["settings"]["name"] = ""
@@ -170,63 +252,130 @@ def test_psk_fingerprints_and_diff_config_for_rewrite():
     assert set(patch.keys()) == {"device", "bluetooth", "channels"}
     assert [c["index"] for c in patch["channels"]] == [1]
 
+    actual_new_fields = build_desired_config(bp, "mobile_gps", mode="public_convoy")
+    actual_new_fields["power"]["is_power_saving"] = True
+    actual_new_fields["device"]["led_heartbeat_disabled"] = True
+    actual_new_fields["position"]["gps_attempt_time"] = 30
+    patch_new = diff_config_for_rewrite(desired, actual_new_fields)
+    assert set(patch_new.keys()) == {"power", "device", "position"}
 
-def test_device_catalog_detection_and_all_hw_role_combinations_audit():
-    from app.device_catalog import (
-        HARDWARE_PRESETS,
-        ROLE_PRESETS,
-        compose_node_profile,
-        detect_hardware_class,
-    )
+
+def test_device_catalog_detection_and_all_combinations_audit():
+    assert len(DEVICE_CATALOG) == 22
+    assert len(USE_CASE_PRESETS) == 5
+    assert len(REGION_DEFAULTS) == 13
 
     cases = [
-        ("HELTEC_V4", "pa_base", True),
-        ("STATION_G2", "pa_base", True),
-        ("TBEAM", "gps_handheld", True),
-        ("T_ECHO", "gps_handheld", True),
-        ("HELTEC_MESH_NODE_T114", "gps_handheld", True),
-        ("WISMESH_POCKET", "gps_handheld", True),
-        ("HELTEC_MESH_POCKET", "no_gps", True),
-        ("TLORA_V2_1_1P6", "no_gps", True),
-        ("T3S3", "no_gps", True),
-        ("WISMESH_TAG", "compact_tracker", True),
-        ("TRACKER_T1000_E", "compact_tracker", True),
-        ("UNKNOWN_BOARD", "gps_handheld", False),
+        ("TBEAM_1_WATT", "tbeam_1w", "pa_base", True),
+        ("HELTEC_V4", "heltec_v4", "pa_base", True),
+        ("STATION_G2", "station_g2", "pa_base", True),
+        ("STATION_G3", "station_g2", "pa_base", True),
+        ("SEEED_SOLAR_NODE", "seeed_solar_node", "solar_relay", True),
+        ("HELTEC_MESH_SOLAR", "seeed_solar_node", "solar_relay", True),
+        ("SEEED_WIO_TRACKER_L1", "wio_tracker_l1_pro", "gps_handheld", True),
+        ("SEEED_WIO_TRACKER_L1_EINK", "wio_tracker_l1_eink", "gps_handheld", True),
+        ("WISMESH_POCKET", "rak_wismesh_pocket", "gps_handheld", True),
+        ("HELTEC_MESH_POCKET", "heltec_mesh_pocket", "no_gps", True),
+        ("HELTEC_VISION_MASTER_E213", "heltec_v3_nogps", "no_gps", True),
+        ("T_ECHO_PLUS", "lilygo_t_echo", "gps_handheld", True),
+        ("T_DECK_PRO", "lilygo_tdeck_plus", "gps_handheld", True),
+        ("TBEAM", "lilygo_tbeam", "gps_handheld", True),
+        ("HELTEC_MESH_NODE_T114", "heltec_t114", "gps_handheld", True),
+        ("TLORA_V2_1_1P6", "lilygo_t3s3", "no_gps", True),
+        ("T3S3", "lilygo_t3s3", "no_gps", True),
+        ("WISMESH_TAG", "rak_wismesh_tag", "compact_tracker", True),
+        ("TRACKER_T1000_E", "seeed_t1000_e", "compact_tracker", True),
+        ("UNKNOWN_BOARD", "generic_gps", "gps_handheld", False),
     ]
-    for hw_model, want_class, want_detected in cases:
+    for hw_model, want_dev, want_class, want_detected in cases:
+        det = detect_device(hw_model)
+        assert det["device_id"] == want_dev, f"{hw_model} -> {det}"
+        assert det["hardware_class"] == want_class, f"{hw_model} -> {det}"
+        assert det["detected"] is want_detected, f"{hw_model} -> {det}"
         res = detect_hardware_class(hw_model)
-        assert res["hardware_class"] == want_class, f"{hw_model} -> {res}"
-        assert res["detected"] is want_detected, f"{hw_model} -> {res}"
+        assert res["device_id"] == want_dev and res["hardware_class"] == want_class
 
     bp = create_default_blueprint()
-    for hw_key in HARDWARE_PRESETS:
-        for rp_key in ROLE_PRESETS:
-            pkey = f"{hw_key}__{rp_key}"
-            prof = compose_node_profile(key=pkey, hardware_class=hw_key, role_preset=rp_key)
-            bp.profiles[pkey] = prof
+
+    # Every (device_id, use_case) in DEVICE_CATALOG x USE_CASE_PRESETS audits cleanly in both modes
+    for dev_id in DEVICE_CATALOG:
+        for uc_key in USE_CASE_PRESETS:
+            pkey = f"{dev_id}__{uc_key}"
+            bp.profiles[pkey] = compose_node_profile(key=pkey, device_id=dev_id, use_case=uc_key, region="EU_868")
             for mode in ("public_convoy", "offgrid_secure"):
                 cfg = build_desired_config(bp, pkey, mode=mode)
+                assert "power" in cfg
                 audit = audit_node_config(cfg, bp, pkey, mode=mode)
                 assert audit["failed"] == 0, f"{pkey} failed in {mode}: {audit['checks']}"
                 assert audit["ready"] is True
 
-    # Spot-check key tuning defaults
-    pa = compose_node_profile("pa_test", "pa_base")
-    assert pa.tx_power == 22 and pa.store_forward_server is True
-    gps = compose_node_profile("gps_test", "gps_handheld")
-    assert gps.tx_power == 0 and gps.has_gps is True and gps.gps_mode == "ENABLED"
-    nogps = compose_node_profile("nogps_test", "no_gps")
-    assert nogps.has_gps is False and nogps.gps_mode == "NOT_PRESENT" and nogps.role == "CLIENT_MUTE"
-    tag = compose_node_profile("tag_test", "compact_tracker")
-    assert tag.rx_boosted_gain is False and tag.rebroadcast_mode == "NONE" and tag.screen_on_secs == 0
-    rl = compose_node_profile("rl_test", "solar_relay", "router_late")
-    assert rl.role == "ROUTER_LATE"
+    # Legacy HARDWARE_PRESETS x ROLE_PRESETS compatibility
+    for hw_key in HARDWARE_PRESETS:
+        for rp_key in ROLE_PRESETS:
+            pkey = f"leg_{hw_key}__{rp_key}"
+            bp.profiles[pkey] = compose_node_profile(key=pkey, hardware_class=hw_key, role_preset=rp_key)
+            for mode in ("public_convoy", "offgrid_secure"):
+                cfg = build_desired_config(bp, pkey, mode=mode)
+                audit = audit_node_config(cfg, bp, pkey, mode=mode)
+                assert audit["failed"] == 0, f"{pkey} failed in {mode}: {audit['checks']}"
 
-    # Strict BLE PIN fail on compact_tracker and solar_relay
-    for strict_key in ("tag_test", "rl_test"):
-        p_strict = compose_node_profile(strict_key, "compact_tracker" if strict_key == "tag_test" else "solar_relay")
-        bp.profiles[strict_key] = p_strict
-        bad_pin_cfg = build_desired_config(bp, strict_key, mode="public_convoy")
-        bad_pin_cfg["bluetooth"]["fixed_pin"] = 123456
-        a = audit_node_config(bad_pin_cfg, bp, strict_key, mode="public_convoy")
-        assert next(c for c in a["checks"] if c["key"] == "ble_pin")["status"] == "fail"
+
+def test_use_case_power_solar_regions_and_compat_warnings():
+    # ESP32 enables light-sleep for solar / battery_saving / standalone_tracker; nRF52840 keeps it False
+    for dev_id in ("heltec_v4", "lilygo_tbeam"):
+        for uc_key in ("solar", "battery_saving", "standalone_tracker"):
+            p = compose_node_profile(f"{dev_id}_{uc_key}", device_id=dev_id, use_case=uc_key)
+            assert p.is_power_saving is True
+            assert p.wait_bluetooth_secs == 60
+            assert p.ls_secs == 300
+            assert p.min_wake_secs == 10
+        p_car = compose_node_profile(f"{dev_id}_car", device_id=dev_id, use_case="car_powered")
+        assert p_car.is_power_saving is False
+
+    for dev_id in ("wio_tracker_l1_pro", "heltec_t114", "rak_wismesh_tag", "seeed_solar_node"):
+        for uc_key in ("solar", "battery_saving", "standalone_tracker", "phone_client", "car_powered"):
+            p = compose_node_profile(f"{dev_id}_{uc_key}", device_id=dev_id, use_case=uc_key)
+            assert p.is_power_saving is False
+
+    # Solar settings: ROUTER_LATE, fixed_position, smart=False, 3600s, LED off, strict BLE PIN, neighbor_info kept even without GPS
+    bp = create_default_blueprint()
+    solar = bp.profiles["camp_solar"]
+    assert solar.role == "ROUTER_LATE"
+    assert solar.fixed_position is True
+    assert solar.gps_update_interval == 0
+    assert solar.position_broadcast_secs == 3600
+    assert solar.led_heartbeat_disabled is True
+    assert solar.neighbor_info_lora is True
+    solar_gps = compose_node_profile("solar_gps", device_id="rak4631_gps", use_case="solar")
+    assert solar_gps.gps_update_interval == 3600
+    assert solar_gps.fixed_position is True
+    solar_cfg = build_desired_config(bp, "camp_solar", mode="public_convoy")
+    assert solar_cfg["position"]["fixed_position"] is True
+    assert solar_cfg["position"]["position_broadcast_smart_enabled"] is False
+    assert solar_cfg["modules"]["neighbor_info"]["transmit_over_lora"] is True
+
+    solar_bad_pin = build_desired_config(bp, "camp_solar", mode="public_convoy")
+    solar_bad_pin["bluetooth"]["fixed_pin"] = 123456
+    a_solar = audit_node_config(solar_bad_pin, bp, "camp_solar", mode="public_convoy")
+    assert next(c for c in a_solar["checks"] if c["key"] == "ble_pin")["status"] == "fail"
+
+    # Strict BLE PIN also fails on standalone_tracker and screenless compact_tracker
+    tag_bad_pin = build_desired_config(bp, "standalone_beacon", mode="public_convoy")
+    tag_bad_pin["bluetooth"]["fixed_pin"] = 123456
+    a_tag = audit_node_config(tag_bad_pin, bp, "standalone_beacon", mode="public_convoy")
+    assert next(c for c in a_tag["checks"] if c["key"] == "ble_pin")["status"] == "fail"
+
+    # Region-aware PA caps
+    for region, want_tx in (("EU_868", 22), ("US", 27), ("ANZ", 27), ("EU_433", 10)):
+        p_pa = compose_node_profile(f"v4_{region}", device_id="heltec_v4", use_case="car_powered", region=region)
+        assert p_pa.tx_power == want_tx
+        p_bat = compose_node_profile(f"v4_bat_{region}", device_id="heltec_v4", use_case="battery_saving", region=region)
+        assert p_bat.tx_power == min(want_tx, 20)
+
+    # Compatibility warnings
+    pocket_warn = evaluate_compatibility(DEVICE_CATALOG["heltec_mesh_pocket"], "standalone_tracker")
+    assert any("no onboard gps" in w.lower() for w in pocket_warn)
+
+    v4_solar_warn = evaluate_compatibility(DEVICE_CATALOG["heltec_v4"], "solar", role="ROUTER_LATE")
+    assert any("esp32" in w.lower() for w in v4_solar_warn)
+    assert any("router_late" in w.lower() for w in v4_solar_warn)

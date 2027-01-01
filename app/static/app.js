@@ -1,4 +1,4 @@
-/* Sahara Mesh Ops — Main ES6 Frontend Controller */
+/* Convoy Mesh Ops — Main ES6 Frontend Controller */
 import { ConvoyMap, snrColor } from './map.js';
 import { renderMarkdown } from './markdown.js';
 
@@ -8,10 +8,10 @@ const state = {
   catalog: null,
   channelUrls: { public: '', secure: '' },
   qrMode: 'public',
-  selectedProfile: 'lead_v4',
-  draftRolePreset: null,
-  addDevRole: 'client',
-  tgRole: 'client',
+  selectedProfile: 'lead_base',
+  draftUseCase: null,
+  addDevUseCase: 'phone_client',
+  tgUseCase: 'phone_client',
   nodes: [],
   positions: [],
   telemetry: [],
@@ -217,6 +217,7 @@ function renderStatus() {
 
   const pkts = st.db_stats ? st.db_stats.packets : 0;
   $('chip-db').textContent = `${pkts} pkts`;
+  updateRegionUi();
   renderTargetStrip();
 }
 
@@ -252,7 +253,7 @@ async function handleConnectToggle() {
       const chk = $('prov-v4-wifi-enabled');
       if (chk) chk.checked = true;
       syncV4WifiUi();
-      toast("Connected over Wi-Fi/TCP — 'Enable / Keep V4 Wi-Fi ON' enabled in Fleet Setup.", 'ok');
+      toast("Connected over Wi-Fi/TCP — 'Enable / Keep Wi-Fi ON' enabled in Fleet Setup.", 'ok');
     } else {
       syncV4WifiUi();
       toast(`Connected via ${transport.toUpperCase()}`, 'ok');
@@ -444,6 +445,8 @@ function renderMonitor() {
   }
 
   const boundMap = getConvoyProfilesByNodeId();
+  const regInfo = getActiveRegionInfo();
+  const dutyLimit = regInfo.duty_cycle_pct || null;
   wrap.innerHTML = visibleNodes.map((n) => {
     const bat = n.battery_level != null ? `${Math.round(n.battery_level)}%` : '—';
     const volt = n.voltage != null ? `${Number(n.voltage).toFixed(2)}V` : '';
@@ -453,13 +456,20 @@ function renderMonitor() {
     const spd = n.speed != null ? `${Number(n.speed).toFixed(0)} km/h` : '—';
     const airTx = Number(n.air_util_tx || 0);
     const chUtil = Number(n.ch_util || 0);
-    const dutyPct = Math.min(100, (airTx / 10) * 100);
-    const dutyCls = airTx >= 8.5 ? 'err' : (airTx >= 6.5 ? 'warn' : '');
-    const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok');
+    const barMax = dutyLimit || 25;
+    const dutyPct = Math.min(100, (airTx / barMax) * 100);
+    const dutyCls = dutyLimit
+      ? (airTx >= dutyLimit * 0.85 ? 'err' : (airTx >= dutyLimit * 0.65 ? 'warn' : ''))
+      : (airTx >= 15 ? 'warn' : '');
+    const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'ROUTER_LATE' ? 'warn' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok'));
 
     const alerts = [];
-    if (airTx >= 8.5) alerts.push('<span class="badge err">Near 10% Lockout</span>');
-    else if (airTx >= 6.5) alerts.push('<span class="badge warn">High AirTX</span>');
+    if (dutyLimit) {
+      if (airTx >= dutyLimit * 0.85) alerts.push(`<span class="badge err">Near ${dutyLimit}% Lockout</span>`);
+      else if (airTx >= dutyLimit * 0.65) alerts.push('<span class="badge warn">High AirTX</span>');
+    } else if (airTx >= 15) {
+      alerts.push('<span class="badge warn">High AirTX</span>');
+    }
     const prof = boundMap.get(n.node_id);
     if (prof && prof.has_gps && n.lat == null) alerts.push('<span class="badge warn">No GPS Fix</span>');
 
@@ -467,6 +477,11 @@ function renderMonitor() {
       .filter((p) => p.node_id === n.node_id && p.snr != null)
       .slice(-20)
       .map((p) => Number(p.snr));
+
+    const dutyLbl = dutyLimit ? `Duty TX (${dutyLimit}% cap)` : 'Air TX Util';
+    const dutyVal = dutyLimit
+      ? `${airTx.toFixed(1)}% / ${dutyLimit}% (Ch ${chUtil.toFixed(0)}%)`
+      : `${airTx.toFixed(1)}% (Ch ${chUtil.toFixed(0)}%)`;
 
     return `
       <article class="node-card">
@@ -495,7 +510,7 @@ function renderMonitor() {
           </div>
         </div>
         <div class="duty-wrap">
-          <div class="duty-head"><span>EU 10% Duty TX</span><span>${airTx.toFixed(1)}% / 10% (Ch ${chUtil.toFixed(0)}%)</span></div>
+          <div class="duty-head"><span>${dutyLbl}</span><span>${dutyVal}</span></div>
           <div class="bar-track"><div class="bar-fill ${dutyCls}" style="width:${dutyPct.toFixed(1)}%"></div></div>
         </div>
         ${snrHist.length >= 2 ? buildSparklineSVG(snrHist, snrColor(n.snr), -18, 15) : ''}
@@ -843,73 +858,267 @@ async function openDoc(slug) {
   }
 }
 
-/* ---------- Generic Device Catalog Helpers ---------- */
-function getHwPresets() {
-  return (state.catalog && state.catalog.hardware_presets) || {};
+/* ---------- 3-Axis Device x Use-Case x Region Catalog Helpers ---------- */
+function getDevices() {
+  return (state.catalog && state.catalog.devices) || {};
 }
 
-function getRolePresets() {
-  return (state.catalog && state.catalog.role_presets) || {};
+function getUseCases() {
+  return (state.catalog && state.catalog.use_cases) || {};
 }
 
-function inferHwClass(p) {
-  if (!p) return 'gps_handheld';
-  const hw = getHwPresets();
-  if (p.hardware_class && hw[p.hardware_class]) return p.hardware_class;
-  if (p.key === 'lead_v4' || p.store_forward_server) return 'pa_base';
-  if (p.key === 'scout_tag' || (p.screen_on_secs === 0 && p.role === 'CLIENT_MUTE')) return 'compact_tracker';
-  if (p.role === 'ROUTER_LATE') return 'solar_relay';
-  if (!p.has_gps) return 'no_gps';
-  return 'gps_handheld';
+function getRegions() {
+  return (state.catalog && state.catalog.regions) || {};
 }
 
-function inferRolePreset(p) {
-  if (!p) return 'client';
-  const rp = getRolePresets();
-  if (p.role_preset && rp[p.role_preset]) return p.role_preset;
-  if (p.role === 'ROUTER_LATE') return 'router_late';
-  if (p.role === 'CLIENT_BASE') return 'client_base';
-  if (p.role === 'CLIENT_MUTE') return p.rebroadcast_mode === 'NONE' ? 'tracker_beacon' : 'client_mute';
-  return 'client';
+function getActiveRegionCode() {
+  return (state.blueprint && state.blueprint.region) || 'EU_868';
 }
 
-function populateCatalogSelects() {
-  const hws = getHwPresets();
-  const keys = Object.keys(hws);
-  if (!keys.length) return;
-  const optsHtml = keys.map((k) => `<option value="${esc(k)}">${esc(hws[k].label)}</option>`).join('');
-  for (const id of ['prov-hw-class', 'add-dev-hw', 'tg-hw']) {
-    const el = $(id);
-    if (!el) continue;
-    const prev = el.value;
-    el.innerHTML = optsHtml;
-    if (prev && hws[prev]) el.value = prev;
+function getActiveRegionInfo() {
+  const regs = getRegions();
+  const code = getActiveRegionCode();
+  return regs[code] || regs.EU_868 || {
+    label: 'EU_868 — Europe / UK / North Africa (869.525 MHz)',
+    default_slot: 1,
+    default_freq_mhz: 869.525,
+    duty_cycle_pct: 10,
+    max_erp_dbm: 27,
+    pa_tx_cap_dbm: 22,
+  };
+}
+
+function updateRegionUi() {
+  const code = getActiveRegionCode();
+  const reg = getActiveRegionInfo();
+  const slot = (state.blueprint && state.blueprint.channel_num != null) ? state.blueprint.channel_num : reg.default_slot;
+  const sub = $('brand-sub');
+  if (sub) sub.textContent = `${code} • Meshtastic 2.8 + ATAK V2 • Offline Ready`;
+  const mon = $('monitor-meta');
+  if (mon) {
+    const dutyTxt = reg.duty_cycle_pct ? ` • ${reg.duty_cycle_pct}% Hourly Duty Limit` : ' • No Duty-Cycle Cap';
+    mon.textContent = `${code} • Slot ${slot} (${reg.default_freq_mhz} MHz)${dutyTxt}`;
+  }
+  const modeA = $('mode-a-desc');
+  if (modeA) {
+    modeA.textContent = `Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • ${code} Slot ${slot}`;
   }
 }
 
-function renderRolePills(containerId, activeKey, onPick) {
+function inferDeviceId(p) {
+  if (!p) return 'generic_gps';
+  const devs = getDevices();
+  if (p.device_id && devs[p.device_id]) return p.device_id;
+  const legacyMap = {
+    lead_v4: 'heltec_v4',
+    lead_base: 'heltec_v4',
+    veh2_t114: 'heltec_t114',
+    veh3_t114: 'heltec_t114',
+    battery_handheld: 'heltec_t114',
+    nav_pocket: 'heltec_mesh_pocket',
+    scout_tag: 'rak_wismesh_tag',
+    standalone_beacon: 'rak_wismesh_tag',
+    wio_l1_pro: 'wio_tracker_l1_pro',
+    mobile_gps: 'wio_tracker_l1_pro',
+    camp_solar: 'seeed_solar_node',
+  };
+  if (p.key && legacyMap[p.key] && devs[legacyMap[p.key]]) return legacyMap[p.key];
+  const hwMap = {
+    gps_handheld: 'generic_gps',
+    pa_base: 'generic_pa_base',
+    no_gps: 'generic_no_gps',
+    compact_tracker: 'generic_tracker',
+    solar_relay: 'seeed_solar_node',
+  };
+  return (p.hardware_class && hwMap[p.hardware_class]) || 'generic_gps';
+}
+
+function inferUseCase(p) {
+  if (!p) return 'phone_client';
+  const ucs = getUseCases();
+  if (p.use_case && ucs[p.use_case]) return p.use_case;
+  if (p.role === 'ROUTER_LATE') return 'solar';
+  if (p.role === 'CLIENT_BASE' || p.store_forward_server) return 'car_powered';
+  if (p.role === 'CLIENT_MUTE') {
+    if (p.rebroadcast_mode === 'NONE') return p.screen_on_secs === 0 ? 'standalone_tracker' : 'battery_saving';
+    return 'phone_client';
+  }
+  return ['veh2_t114', 'veh3_t114'].includes(p.key) ? 'car_powered' : 'phone_client';
+}
+
+function computeDeviceUseCaseDefaults(devId, useCase) {
+  const dev = getDevices()[devId] || getDevices().generic_gps;
+  const reg = getActiveRegionInfo();
+  if (!dev) return null;
+  const isEsp32 = ['esp32', 'esp32s3'].includes(String(dev.mcu || '').toLowerCase());
+  const hasPa = Boolean(dev.has_external_pa);
+  const hasPsram = Boolean(dev.has_psram);
+  const hasGps = Boolean(dev.has_gps);
+  const supportsRx = dev.supports_rx_boost !== false;
+  const display = dev.display || 'none';
+  const hasScreen = display !== 'none';
+  const paCap = Number(reg.pa_tx_cap_dbm || 22);
+
+  if (useCase === 'car_powered') {
+    const role = (hasPa || hasPsram) ? 'CLIENT_BASE' : 'CLIENT';
+    return {
+      role, rebroadcast_mode: 'ALL', tx_power: hasPa ? paCap : 0,
+      rx_boosted_gain: supportsRx, has_gps: hasGps, fixed_position: false,
+      cadence: 'normal', gps_attempt_time: hasGps ? 120 : 0,
+      store_forward_server: Boolean(hasPsram && role === 'CLIENT_BASE'),
+      is_power_saving: false, on_battery_shutdown_after_secs: 0,
+      screen_on_secs: hasScreen ? 60 : 0, led_heartbeat_disabled: false,
+    };
+  }
+  if (useCase === 'solar') {
+    return {
+      role: 'ROUTER_LATE', rebroadcast_mode: 'ALL', tx_power: hasPa ? Math.min(paCap, 22) : 0,
+      rx_boosted_gain: Boolean(supportsRx && !isEsp32), has_gps: hasGps, fixed_position: true,
+      cadence: 'solar_stationary', gps_attempt_time: hasGps ? 60 : 0,
+      store_forward_server: false, is_power_saving: isEsp32, on_battery_shutdown_after_secs: 0,
+      screen_on_secs: hasScreen ? 15 : 0, led_heartbeat_disabled: true,
+    };
+  }
+  if (useCase === 'battery_saving') {
+    return {
+      role: 'CLIENT_MUTE', rebroadcast_mode: 'NONE', tx_power: hasPa ? Math.min(paCap, 20) : 0,
+      rx_boosted_gain: false, has_gps: hasGps, fixed_position: false,
+      cadence: 'battery_saver', gps_attempt_time: hasGps ? 60 : 0,
+      store_forward_server: false, is_power_saving: isEsp32, on_battery_shutdown_after_secs: 0,
+      screen_on_secs: hasScreen ? (display === 'eink' ? 60 : 30) : 0, led_heartbeat_disabled: true,
+    };
+  }
+  if (useCase === 'standalone_tracker') {
+    return {
+      role: 'CLIENT_MUTE', rebroadcast_mode: 'NONE', tx_power: hasPa ? Math.min(paCap, 20) : 0,
+      rx_boosted_gain: false, has_gps: hasGps, fixed_position: false,
+      cadence: 'battery_saver', gps_attempt_time: hasGps ? 90 : 0,
+      store_forward_server: false, is_power_saving: isEsp32, on_battery_shutdown_after_secs: 0,
+      screen_on_secs: hasScreen ? 15 : 0, led_heartbeat_disabled: true,
+    };
+  }
+  const role = hasGps ? 'CLIENT' : 'CLIENT_MUTE';
+  return {
+    role, rebroadcast_mode: 'ALL', tx_power: hasPa ? paCap : 0,
+    rx_boosted_gain: supportsRx, has_gps: hasGps, fixed_position: false,
+    cadence: 'normal', gps_attempt_time: hasGps ? 120 : 0,
+    store_forward_server: false, is_power_saving: false, on_battery_shutdown_after_secs: 0,
+    screen_on_secs: hasScreen ? 60 : 0, led_heartbeat_disabled: false,
+  };
+}
+
+function computeCompatWarnings(devId, useCase, roleOverride, hasGpsOverride) {
+  const dev = getDevices()[devId];
+  if (!dev) return [];
+  const warns = [];
+  const effGps = hasGpsOverride !== undefined ? Boolean(hasGpsOverride) : Boolean(dev.has_gps);
+  const isEsp32 = ['esp32', 'esp32s3'].includes(String(dev.mcu || '').toLowerCase());
+  const effRole = roleOverride || '';
+
+  if (!effGps && useCase === 'standalone_tracker') {
+    warns.push('No onboard GPS: cannot track unattended without a paired phone. Switch to Phone Client or add GNSS.');
+  }
+  if (isEsp32 && ['solar', 'battery_saving', 'standalone_tracker'].includes(useCase)) {
+    warns.push('ESP32 draws ~8–10× more idle current than nRF52840. Power Saving Sleep is enabled automatically — prefer nRF52840 for multi-day/solar autonomy.');
+  }
+  if (dev.has_external_pa && ['battery_saving', 'standalone_tracker'].includes(useCase)) {
+    const cap = Math.min(Number(getActiveRegionInfo().pa_tx_cap_dbm || 22), 20);
+    warns.push(`External PA draws heavy TX peak current — TX capped at ${cap} dBm. Never power on without an antenna.`);
+  }
+  if (useCase === 'solar' && ['ROUTER_LATE', 'ROUTER'].includes(effRole)) {
+    warns.push('Stationary high-elevation camp/ridge relay ONLY — never leave ROUTER_LATE inside a moving vehicle.');
+  }
+  if (!effGps && useCase === 'solar') {
+    warns.push('No onboard GPS: configure Fixed Position coordinates once mounted on site.');
+  }
+  return warns;
+}
+
+function renderCompatBanner(containerId, warnings) {
   const el = $(containerId);
   if (!el) return;
-  const roles = getRolePresets();
-  const order = ['client', 'client_mute', 'tracker_beacon', 'client_base', 'router_late'];
-  el.innerHTML = order.filter((k) => roles[k]).map((k) => {
-    const r = roles[k];
-    const cls = `role-pill${k === activeKey ? ' selected' : ''}${r.advanced ? ' advanced' : ''}`;
-    return `<button type="button" class="${cls}" data-role-pill="${esc(k)}" title="${esc(r.summary || '')}">${esc(r.label)} (${esc(r.role)})</button>`;
+  if (!warnings || !warnings.length) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  el.style.display = 'flex';
+  el.innerHTML = warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('');
+}
+
+function populateCatalogSelects() {
+  const devs = getDevices();
+  const keys = Object.keys(devs);
+  if (keys.length) {
+    const groups = new Map();
+    for (const k of keys) {
+      const d = devs[k];
+      const g = d.group || 'Other';
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(d);
+    }
+    const optsHtml = Array.from(groups.entries()).map(([gName, items]) => {
+      const inner = items.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}</option>`).join('');
+      return `<optgroup label="${esc(gName)}">${inner}</optgroup>`;
+    }).join('');
+    for (const id of ['prov-device-id', 'add-dev-device', 'tg-device']) {
+      const el = $(id);
+      if (!el) continue;
+      const prev = el.value;
+      el.innerHTML = optsHtml;
+      if (prev && devs[prev]) el.value = prev;
+    }
+  }
+
+  const regs = getRegions();
+  const regSel = $('bp-region');
+  if (regSel && Object.keys(regs).length) {
+    const prev = (state.blueprint && state.blueprint.region) || regSel.value || 'EU_868';
+    regSel.innerHTML = Object.entries(regs).map(([code, info]) =>
+      `<option value="${esc(code)}">${esc(info.label)}</option>`
+    ).join('');
+    if (regs[prev]) regSel.value = prev;
+  }
+}
+
+function renderUseCasePills(containerId, activeKey, onPick) {
+  const el = $(containerId);
+  if (!el) return;
+  const ucs = getUseCases();
+  const order = ['car_powered', 'solar', 'battery_saving', 'phone_client', 'standalone_tracker'];
+  el.innerHTML = order.filter((k) => ucs[k]).map((k) => {
+    const u = ucs[k];
+    const cls = `role-pill${k === activeKey ? ' selected' : ''}${u.advanced ? ' advanced' : ''}`;
+    return `<button type="button" class="${cls}" data-uc-pill="${esc(k)}" title="${esc(u.summary || '')}">${esc(u.short_label || u.label)}</button>`;
   }).join('');
-  el.querySelectorAll('[data-role-pill]').forEach((btn) => {
-    btn.addEventListener('click', () => onPick(btn.dataset.rolePill));
+  el.querySelectorAll('[data-uc-pill]').forEach((btn) => {
+    btn.addEventListener('click', () => onPick(btn.dataset.ucPill));
   });
 }
 
+function setSelectWithCustom(el, value, labelSuffix = ' (custom)') {
+  if (!el) return;
+  const valStr = String(value ?? 0);
+  if (!Array.from(el.options).some((o) => o.value === valStr)) {
+    const opt = document.createElement('option');
+    opt.value = valStr;
+    opt.textContent = `${valStr}${labelSuffix}`;
+    el.appendChild(opt);
+  }
+  el.value = valStr;
+}
+
 function formatTuningSummary() {
+  const role = $('prov-role') ? $('prov-role').value : 'CLIENT';
   const tx = Number($('prov-tx-power').value || 0);
   const txLbl = tx === 0 ? 'TX Auto' : `TX ${tx} dBm`;
-  const rxLbl = $('prov-rx-boost').checked ? 'RX Boost ON' : 'RX Boost OFF';
-  const gpsLbl = $('prov-gps-mode').value === 'ENABLED' ? 'GPS ON' : 'No GPS';
-  const cadLbl = $('prov-cadence').value === 'battery_saver' ? 'Saver' : 'Normal';
-  const sfLbl = $('prov-sf-server').checked ? ' • S&F ON' : '';
-  return `${txLbl} • ${rxLbl} • ${gpsLbl} • ${cadLbl}${sfLbl}`;
+  const rxLbl = $('prov-rx-boost').checked ? 'RX+' : 'RX std';
+  const gpsLbl = $('prov-fixed-pos') && $('prov-fixed-pos').checked
+    ? 'Fixed Pos'
+    : ($('prov-gps-mode').value === 'ENABLED' ? 'GPS ON' : 'No GPS');
+  const psLbl = $('prov-power-saving') && $('prov-power-saving').checked ? ' • Sleep ON' : '';
+  const sfLbl = $('prov-sf-server').checked ? ' • S&F' : '';
+  return `${role} • ${txLbl} • ${rxLbl} • ${gpsLbl}${psLbl}${sfLbl}`;
 }
 
 function updateTuningSummary() {
@@ -918,18 +1127,16 @@ function updateTuningSummary() {
   syncV4WifiUi();
 }
 
-function buildComposedPreviewText(hwKey, rpKey) {
-  const hw = getHwPresets()[hwKey];
-  const rp = getRolePresets()[rpKey];
-  if (!hw || !rp) return '';
-  const tx = hw.default_tx_power === 0 ? 'Auto / Region Max' : `${hw.default_tx_power} dBm cap`;
-  const rx = rp.rx_boost_override !== null && rp.rx_boost_override !== undefined
-    ? (rp.rx_boost_override ? 'ON' : 'OFF')
-    : (hw.default_rx_boost ? 'ON' : 'OFF');
-  const gps = hw.has_gps ? 'ENABLED' : 'NOT_PRESENT (phone GPS)';
-  const sf = (rp.store_forward_server && hw.supports_store_forward) ? 'ON (PSRAM)' : 'OFF';
-  const pin = hw.strict_ble_pin ? 'Mandatory non-default Fixed PIN' : 'Group Fixed PIN';
-  return `Role: ${rp.role}  |  Rebroadcast: ${rp.rebroadcast_mode}\nTX: ${tx}  |  RX Boost: ${rx}  |  GPS: ${gps}\nCadence: ${rp.cadence}  |  S&F: ${sf}  |  BLE: ${pin}`;
+function buildComposedPreviewText(devId, useCase) {
+  const dev = getDevices()[devId];
+  const d = computeDeviceUseCaseDefaults(devId, useCase);
+  if (!dev || !d) return '';
+  const tx = d.tx_power === 0 ? 'Auto / Region Max' : `${d.tx_power} dBm cap`;
+  const gps = d.fixed_position ? 'FIXED_POS (no poll)' : (d.has_gps ? `ENABLED (${d.gps_attempt_time}s cap)` : 'NOT_PRESENT (phone GPS)');
+  const sf = d.store_forward_server ? 'ON (PSRAM)' : 'OFF';
+  const ps = d.is_power_saving ? 'ON (ESP32 sleep)' : 'OFF';
+  const strictPin = ['solar', 'standalone_tracker'].includes(useCase) || dev.display === 'none';
+  return `Role: ${d.role}  |  Rebroadcast: ${d.rebroadcast_mode}  |  TX: ${tx}\nRX Boost: ${d.rx_boosted_gain ? 'ON' : 'OFF'}  |  GPS: ${gps}\nSleep: ${ps}  |  Screen: ${d.screen_on_secs}s  |  LED Off: ${d.led_heartbeat_disabled ? 'YES' : 'NO'}\nS&F: ${sf}  |  BLE: ${strictPin ? 'Mandatory non-default PIN' : 'Group Fixed PIN'}`;
 }
 
 function openAddDeviceModal() {
@@ -938,23 +1145,24 @@ function openAddDeviceModal() {
   populateCatalogSelects();
   const ln = (state.status && state.status.local_node) || {};
   const det = ln.detected_hardware_class || (state.catalog && state.catalog.detected) || null;
-  const hws = getHwPresets();
+  const devs = getDevices();
   const banner = $('add-dev-detect-banner');
 
   if (state.status && state.status.connected && ln.hw_model) {
-    const detKey = (det && det.hardware_class && hws[det.hardware_class]) ? det.hardware_class : 'gps_handheld';
-    $('add-dev-hw').value = detKey;
-    state.addDevRole = hws[detKey].default_role_preset || 'client';
+    const devId = (det && det.device_id && devs[det.device_id]) ? det.device_id : 'generic_gps';
+    $('add-dev-device').value = devId;
+    state.addDevUseCase = (devs[devId] && devs[devId].default_use_case) || 'phone_client';
     banner.style.display = '';
     banner.innerHTML = det && det.detected
-      ? `Auto-detected connected <strong>${esc(ln.hw_model)}</strong> → <strong>${esc(hws[detKey].label)}</strong> (${esc(ln.node_id || '')})`
-      : `Connected <strong>${esc(ln.hw_model)}</strong> — defaulted to <strong>${esc(hws[detKey].label)}</strong>. Adjust below if needed.`;
+      ? `Auto-detected connected <strong>${esc(ln.hw_model)}</strong> → <strong>${esc(devs[devId].label)}</strong> (${esc(ln.node_id || '')})`
+      : `Connected <strong>${esc(ln.hw_model)}</strong> — defaulted to <strong>${esc(devs[devId].label)}</strong>. Adjust below if needed.`;
     $('add-dev-long').value = (ln.long_name && !ln.long_name.startsWith('Meshtastic ')) ? ln.long_name.slice(0, 24) : '';
     $('add-dev-short').value = (ln.short_name && ln.short_name.length <= 4) ? ln.short_name : '';
   } else {
     banner.style.display = 'none';
-    const curHw = $('add-dev-hw').value || 'gps_handheld';
-    state.addDevRole = (hws[curHw] && hws[curHw].default_role_preset) || 'client';
+    const curDev = $('add-dev-device').value || 'wio_tracker_l1_pro';
+    if (devs[curDev]) $('add-dev-device').value = curDev;
+    state.addDevUseCase = (devs[curDev] && devs[curDev].default_use_case) || 'phone_client';
     $('add-dev-long').value = '';
     $('add-dev-short').value = '';
   }
@@ -964,66 +1172,66 @@ function openAddDeviceModal() {
 }
 
 function syncAddDeviceModal() {
-  const hwKey = $('add-dev-hw').value || 'gps_handheld';
-  const hw = getHwPresets()[hwKey];
-  if (hw) $('add-dev-hw-examples').textContent = `Examples: ${hw.examples}`;
-  renderRolePills('add-dev-role-pills', state.addDevRole, (rpKey) => {
-    state.addDevRole = rpKey;
+  const devId = $('add-dev-device').value || 'generic_gps';
+  const dev = getDevices()[devId];
+  if (dev) $('add-dev-hw-summary').textContent = dev.hw_summary;
+  renderUseCasePills('add-dev-usecase-pills', state.addDevUseCase, (ucKey) => {
+    state.addDevUseCase = ucKey;
     syncAddDeviceModal();
   });
-  const rp = getRolePresets()[state.addDevRole];
-  if (rp) {
-    $('add-dev-role-desc').textContent = rp.summary || '';
+  const uc = getUseCases()[state.addDevUseCase];
+  const d = computeDeviceUseCaseDefaults(devId, state.addDevUseCase);
+  if (uc) {
+    $('add-dev-role-desc').textContent = uc.summary || '';
     const warnEl = $('add-dev-role-warn');
-    if (rp.warning) {
+    if (uc.warning) {
       warnEl.style.display = '';
-      warnEl.textContent = `⚠ ${rp.warning}`;
+      warnEl.textContent = `⚠ ${uc.warning}`;
     } else {
       warnEl.style.display = 'none';
     }
   }
-  $('add-dev-preview').textContent = buildComposedPreviewText(hwKey, state.addDevRole);
+  const compat = computeCompatWarnings(devId, state.addDevUseCase, d && d.role, dev && dev.has_gps)
+    .filter((w) => !(uc && uc.warning && w.toLowerCase().includes('router_late')));
+  renderCompatBanner('add-dev-compat-warn', compat);
+  $('add-dev-preview').textContent = buildComposedPreviewText(devId, state.addDevUseCase);
 }
 
 function openTailorGuestModal() {
   const modal = $('modal-tailor-guest');
   if (!modal) return;
   populateCatalogSelects();
-  const hws = getHwPresets();
-  const curHw = $('tg-hw').value || 'gps_handheld';
-  state.tgRole = (hws[curHw] && hws[curHw].default_role_preset) || 'client';
+  const devs = getDevices();
+  const curDev = $('tg-device').value || 'wio_tracker_l1_pro';
+  if (devs[curDev]) $('tg-device').value = curDev;
+  state.tgUseCase = (devs[curDev] && devs[curDev].default_use_case) || 'phone_client';
   syncTailorGuestModal();
   modal.classList.add('open');
 }
 
 function syncTailorGuestModal() {
-  const hwKey = $('tg-hw').value || 'gps_handheld';
-  renderRolePills('tg-role-pills', state.tgRole, (rpKey) => {
-    state.tgRole = rpKey;
+  const devId = $('tg-device').value || 'generic_gps';
+  const dev = getDevices()[devId];
+  renderUseCasePills('tg-usecase-pills', state.tgUseCase, (ucKey) => {
+    state.tgUseCase = ucKey;
     syncTailorGuestModal();
   });
-  const rp = getRolePresets()[state.tgRole];
+  const uc = getUseCases()[state.tgUseCase];
+  const d = computeDeviceUseCaseDefaults(devId, state.tgUseCase);
   const warnEl = $('tg-role-warn');
-  if (rp && rp.warning) {
+  if (uc && uc.warning) {
     warnEl.style.display = '';
-    warnEl.textContent = `⚠ ${rp.warning}`;
+    warnEl.textContent = `⚠ ${uc.warning}`;
   } else {
     warnEl.style.display = 'none';
   }
-  $('tg-preview').textContent = buildComposedPreviewText(hwKey, state.tgRole);
+  const compat = computeCompatWarnings(devId, state.tgUseCase, d && d.role, dev && dev.has_gps)
+    .filter((w) => !(uc && uc.warning && w.toLowerCase().includes('router_late')));
+  renderCompatBanner('tg-compat-warn', compat);
+  $('tg-preview').textContent = buildComposedPreviewText(devId, state.tgUseCase);
 }
 
 /* ---------- Flasher UX: Readiness Strip, Progress Bar, Step Pills & Debug Console ---------- */
-function guessProfileForHw(hwModel) {
-  const hw = String(hwModel || '').toUpperCase();
-  if (!hw) return null;
-  if (hw.includes('HELTEC_V4') || hw.includes('V4')) return 'lead_v4';
-  if (hw.includes('POCKET')) return 'nav_pocket';
-  if (hw.includes('WISMESH_TAG') || hw.includes('TAG')) return 'scout_tag';
-  if (hw.includes('T114')) return state.selectedProfile === 'veh3_t114' ? 'veh3_t114' : 'veh2_t114';
-  return null;
-}
-
 function renderTargetStrip() {
   const el = $('setup-target-strip');
   if (!el) return;
@@ -1041,8 +1249,11 @@ function renderTargetStrip() {
   const ln = st.local_node || {};
   const tLabel = st.transport === 'demo' ? 'DEMO SIM' : `${st.transport.toUpperCase()} (${st.target})`;
   const profiles = (state.blueprint && state.blueprint.profiles) || {};
+  const det = ln.detected_hardware_class || {};
+  const detDevId = det.device_id || null;
+  const detLabel = det.device_label || (detDevId && getDevices()[detDevId] ? getDevices()[detDevId].label : 'Meshtastic');
 
-  // Check exact bound Node ID match first
+  // 1. Exact bound Node ID match always wins
   const boundKey = ln.node_id
     ? Object.keys(profiles).find((k) => profiles[k] && profiles[k].bound_node_id === ln.node_id)
     : null;
@@ -1066,11 +1277,53 @@ function renderTargetStrip() {
     return;
   }
 
-  // If connected hardware is NOT bound to any saved profile (and not demo), offer quick + Add Connected Radio
+  // 2. Unbound real radio: check exact device_id match against selected profile or other unbound profiles
+  const selProf = profiles[state.selectedProfile];
   if (!boundKey && st.transport !== 'demo' && ln.node_id) {
-    const det = ln.detected_hardware_class || {};
-    const hwPresets = getHwPresets();
-    const detLabel = (det.hardware_class && hwPresets[det.hardware_class]) ? hwPresets[det.hardware_class].label : 'Standard GPS Radio';
+    const selMatches = det.detected && detDevId && selProf && inferDeviceId(selProf) === detDevId;
+    if (selMatches) {
+      el.className = 'target-strip';
+      el.innerHTML = `
+        <div class="target-strip-info">
+          <span class="badge ok">MATCH (UNBOUND)</span>
+          <strong>${esc(ln.long_name || ln.node_id)}</strong>
+          <span class="target-strip-meta">${esc(ln.node_id)} • ${esc(ln.hw_model || 'hw?')} (${esc(detLabel)}) • fw ${esc(ln.firmware || '?')}</span>
+        </div>
+        <button id="btn-add-connected-radio" type="button" class="btn btn-sm">+ Add as New</button>
+      `;
+      const addBtn = $('btn-add-connected-radio');
+      if (addBtn) addBtn.addEventListener('click', openAddDeviceModal);
+      return;
+    }
+
+    const otherMatch = (det.detected && detDevId)
+      ? Object.keys(profiles).find((k) => !profiles[k].bound_node_id && inferDeviceId(profiles[k]) === detDevId)
+      : null;
+    if (otherMatch) {
+      el.className = 'target-strip mismatch';
+      el.innerHTML = `
+        <div class="target-strip-info">
+          <span class="badge info">HW MATCH</span>
+          <strong>${esc(ln.long_name || ln.node_id)}</strong>
+          <span class="target-strip-meta">${esc(detLabel)} matches <strong>${esc(profiles[otherMatch].label)}</strong> • ${esc(tLabel)}</span>
+        </div>
+        <div class="inline-row">
+          <button id="btn-automatch-profile" type="button" class="btn btn-sm btn-primary" data-match-profile="${esc(otherMatch)}">Switch Profile</button>
+          <button id="btn-add-connected-radio" type="button" class="btn btn-sm">+ Add New</button>
+        </div>
+      `;
+      const autoBtn = $('btn-automatch-profile');
+      if (autoBtn) autoBtn.addEventListener('click', () => {
+        state.selectedProfile = autoBtn.dataset.matchProfile;
+        renderProfilePicker();
+        renderProfileDetail();
+        toast(`Switched profile to ${state.selectedProfile}.`, 'ok');
+      });
+      const addBtn = $('btn-add-connected-radio');
+      if (addBtn) addBtn.addEventListener('click', openAddDeviceModal);
+      return;
+    }
+
     el.className = 'target-strip';
     el.innerHTML = `
       <div class="target-strip-info">
@@ -1085,36 +1338,18 @@ function renderTargetStrip() {
     return;
   }
 
-  const matchedProfile = guessProfileForHw(ln.hw_model);
-  const mismatch = matchedProfile && profiles[matchedProfile] && (
-    (matchedProfile === 'veh2_t114' && !['veh2_t114', 'veh3_t114'].includes(state.selectedProfile))
-    || (matchedProfile === 'veh3_t114' && !['veh2_t114', 'veh3_t114'].includes(state.selectedProfile))
-    || (!['veh2_t114', 'veh3_t114'].includes(matchedProfile) && matchedProfile !== state.selectedProfile)
-  );
-  const targetLabel = (matchedProfile && profiles[matchedProfile]) ? profiles[matchedProfile].label : matchedProfile;
-
+  // 3. Demo mode or bound profile: check device_id compatibility with selected profile
+  const mismatch = det.detected && detDevId && selProf && inferDeviceId(selProf) !== detDevId && st.transport === 'demo' && boundKey;
   if (mismatch) {
     el.className = 'target-strip mismatch';
     el.innerHTML = `
       <div class="target-strip-info">
         <span class="badge err">HW MISMATCH</span>
         <span><strong>${esc(ln.long_name || ln.node_id || 'Radio')}</strong></span>
-        <span class="target-strip-meta">${esc(ln.hw_model || '?')} detected • fw ${esc(ln.firmware || '?')} • ${esc(tLabel)}</span>
+        <span class="target-strip-meta">${esc(ln.hw_model || '?')} (${esc(detLabel)}) • fw ${esc(ln.firmware || '?')} • ${esc(tLabel)}</span>
       </div>
-      <div class="inline-row">
-        <span class="small">Looks like <strong>${esc(targetLabel)}</strong></span>
-        <button id="btn-automatch-profile" type="button" class="btn btn-sm btn-primary" data-match-profile="${esc(matchedProfile)}">Auto-Match Profile</button>
-      </div>
+      <span class="small">Selected profile expects <strong>${esc(getDevices()[inferDeviceId(selProf)]?.label || selProf.label)}</strong></span>
     `;
-    const autoBtn = $('btn-automatch-profile');
-    if (autoBtn) {
-      autoBtn.addEventListener('click', () => {
-        state.selectedProfile = autoBtn.dataset.matchProfile;
-        renderProfilePicker();
-        renderProfileDetail();
-        toast(`Switched profile to ${state.selectedProfile}.`, 'ok');
-      });
-    }
     return;
   }
 
@@ -1296,11 +1531,13 @@ function syncV4WifiUi() {
   const hint = $('v4-wifi-hint');
   if (!panel || !creds || !chk) return;
   const selProf = state.blueprint && state.blueprint.profiles && state.blueprint.profiles[state.selectedProfile];
-  const hwClass = ($('prov-hw-class') && $('prov-hw-class').value) || inferHwClass(selProf);
-  const isPaBase = state.selectedProfile === 'lead_v4' || hwClass === 'pa_base';
-  panel.style.display = isPaBase ? '' : 'none';
+  const devId = ($('prov-device-id') && $('prov-device-id').value) || inferDeviceId(selProf);
+  const dev = getDevices()[devId] || {};
+  const hasWifi = Boolean(dev.has_wifi) || state.selectedProfile === 'lead_v4';
+  const hasV4Pins = Boolean(dev.optional_gps_pins) || state.selectedProfile === 'lead_v4';
+  panel.style.display = hasWifi ? '' : 'none';
   if ($('prov-v4-pins') && $('prov-v4-pins').parentElement) {
-    $('prov-v4-pins').parentElement.style.display = isPaBase ? 'flex' : 'none';
+    $('prov-v4-pins').parentElement.style.display = hasV4Pins ? 'flex' : 'none';
   }
   creds.style.display = chk.checked ? '' : 'none';
   if (hint) {
@@ -1308,7 +1545,7 @@ function syncV4WifiUi() {
     hint.style.color = isTcp ? 'var(--warn)' : '';
     hint.textContent = isTcp
       ? 'Connected via Wi-Fi/TCP — keep this enabled while provisioning so the device stays reachable. Leave SSID/password blank to keep saved credentials.'
-      : '2.4 GHz only (e.g. Windows Mobile Hotspot). Wi-Fi disables BLE on ESP32-S3; leave SSID/password blank to keep credentials already saved on the radio.';
+      : '2.4 GHz only (e.g. mobile hotspot). Wi-Fi disables BLE on ESP32; leave SSID/password blank to keep credentials already saved on the radio.';
   }
 }
 
@@ -1316,7 +1553,8 @@ function syncV4WifiUi() {
 function renderBlueprintForm() {
   const bp = state.blueprint;
   if (!bp) return;
-  $('bp-region').value = bp.region;
+  populateCatalogSelects();
+  if ($('bp-region')) $('bp-region').value = bp.region;
   $('bp-slot').value = bp.channel_num;
   $('bp-ch0-name').value = bp.convoy_channel_name;
   $('bp-ch1-name').value = bp.public_channel_name;
@@ -1326,10 +1564,7 @@ function renderBlueprintForm() {
   $('bp-pin').value = bp.fixed_ble_pin;
   $('bp-admin-key').value = bp.admin_public_key || '';
   $('bp-aead').checked = Boolean(bp.use_aead);
-  const isTcp = Boolean(state.status && state.status.connected && state.status.transport === 'tcp');
-  if ($('prov-v4-wifi-enabled')) $('prov-v4-wifi-enabled').checked = Boolean(bp.v4_wifi_enabled) || isTcp;
-  if ($('prov-v4-wifi-ssid')) $('prov-v4-wifi-ssid').value = bp.v4_wifi_ssid || '';
-  if ($('prov-v4-wifi-psk')) $('prov-v4-wifi-psk').value = bp.v4_wifi_psk || '';
+  updateRegionUi();
   syncV4WifiUi();
 }
 
@@ -1354,7 +1589,10 @@ function renderChannelQR() {
 function renderProfilePicker() {
   const bp = state.blueprint;
   if (!bp || !bp.profiles) return;
-  const order = ['lead_v4', 'veh2_t114', 'veh3_t114', 'nav_pocket', 'scout_tag'];
+  const order = [
+    'lead_base', 'mobile_gps', 'battery_handheld', 'standalone_beacon', 'camp_solar',
+    'lead_v4', 'veh2_t114', 'veh3_t114', 'nav_pocket', 'scout_tag', 'wio_l1_pro',
+  ];
   const keys = [
     ...order.filter((k) => bp.profiles[k]),
     ...Object.keys(bp.profiles).filter((k) => !order.includes(k)),
@@ -1367,6 +1605,8 @@ function renderProfilePicker() {
   wrap.innerHTML = keys.map((k) => {
     const p = bp.profiles[k];
     const sel = k === state.selectedProfile ? 'selected' : '';
+    const ucKey = inferUseCase(p);
+    const ucLbl = (getUseCases()[ucKey] && getUseCases()[ucKey].short_label) || '';
     const boundBadge = p.bound_node_id
       ? `<span class="badge ${p.last_audit_ready === false ? 'warn' : 'ok'}">${esc(p.bound_node_id)} • ${p.last_audit_ready === false ? 'CHECK' : 'READY'}</span>`
       : '';
@@ -1379,7 +1619,7 @@ function renderProfilePicker() {
           <span>${esc(p.label)}</span>
           <span class="profile-item-actions"><span class="badge accent">${esc(p.role)}</span>${delBtn}</span>
         </div>
-        <div class="hw">${esc(p.hw_summary)}${boundBadge ? ` <span style="margin-left:6px;">${boundBadge}</span>` : ''}</div>
+        <div class="hw">${ucLbl ? `<strong>${esc(ucLbl)}</strong> • ` : ''}${esc(p.hw_summary)}${boundBadge ? ` <span style="margin-left:6px;">${boundBadge}</span>` : ''}</div>
       </div>
     `;
   }).join('');
@@ -1410,37 +1650,48 @@ function renderProfilePicker() {
   });
 }
 
-function renderRoleSubProfileInfo(rpKey) {
-  const rp = getRolePresets()[rpKey];
-  if ($('role-subprofile-desc')) $('role-subprofile-desc').textContent = rp ? (rp.summary || '') : '';
+function renderUseCaseInfo(ucKey, devId, roleOverride, hasGpsOverride) {
+  const uc = getUseCases()[ucKey];
+  if ($('use-case-desc')) $('use-case-desc').textContent = uc ? (uc.summary || '') : '';
   const warnEl = $('role-warning-banner');
   if (warnEl) {
-    if (rp && rp.warning) {
+    if (uc && uc.warning) {
       warnEl.style.display = '';
-      warnEl.textContent = `⚠ ${rp.warning}`;
+      warnEl.textContent = `⚠ ${uc.warning}`;
     } else {
       warnEl.style.display = 'none';
     }
   }
+  const compat = computeCompatWarnings(devId, ucKey, roleOverride, hasGpsOverride)
+    .filter((w) => !(uc && uc.warning && w.toLowerCase().includes('router_late')));
+  renderCompatBanner('compat-warning-banner', compat);
 }
 
-function applyRolePresetToTuning(rpKey) {
-  const rp = getRolePresets()[rpKey];
-  const hwKey = ($('prov-hw-class') && $('prov-hw-class').value) || 'gps_handheld';
-  const hw = getHwPresets()[hwKey] || {};
-  if (!rp) return;
-  state.draftRolePreset = rpKey;
-  renderRolePills('role-pill-bar', rpKey, applyRolePresetToTuning);
-  renderRoleSubProfileInfo(rpKey);
-  $('prov-rebroadcast').value = rp.rebroadcast_mode || 'ALL';
-  $('prov-cadence').value = rp.cadence || 'normal';
-  if (rp.rx_boost_override !== null && rp.rx_boost_override !== undefined) {
-    $('prov-rx-boost').checked = Boolean(rp.rx_boost_override);
-  } else if (hw.default_rx_boost !== undefined) {
-    $('prov-rx-boost').checked = Boolean(hw.default_rx_boost);
-  }
-  $('prov-sf-server').checked = Boolean(rp.store_forward_server && hw.supports_store_forward);
-  $('selected-profile-role').textContent = `${rp.role} • ${$('prov-gps-mode').value === 'ENABLED' ? 'GPS ON' : 'NO GPS'}`;
+function applyDefaultsToTuningForm(devId, ucKey) {
+  const d = computeDeviceUseCaseDefaults(devId, ucKey);
+  if (!d) return;
+  setSelectWithCustom($('prov-role'), d.role, '');
+  setSelectWithCustom($('prov-tx-power'), d.tx_power, ' dBm (custom)');
+  $('prov-gps-mode').value = d.has_gps ? 'ENABLED' : 'NOT_PRESENT';
+  setSelectWithCustom($('prov-gps-attempt'), d.gps_attempt_time, 's (custom)');
+  setSelectWithCustom($('prov-cadence'), d.cadence, '');
+  $('prov-rebroadcast').value = d.rebroadcast_mode;
+  setSelectWithCustom($('prov-screen-on'), d.screen_on_secs, 's (custom)');
+  setSelectWithCustom($('prov-shutdown-secs'), d.on_battery_shutdown_after_secs, 's (custom)');
+  $('prov-rx-boost').checked = Boolean(d.rx_boosted_gain);
+  $('prov-sf-server').checked = Boolean(d.store_forward_server);
+  $('prov-power-saving').checked = Boolean(d.is_power_saving);
+  $('prov-fixed-pos').checked = Boolean(d.fixed_position);
+  $('prov-led-off').checked = Boolean(d.led_heartbeat_disabled);
+  $('selected-profile-role').textContent = `${d.role} • ${d.fixed_position ? 'FIXED POS' : (d.has_gps ? 'GPS ON' : 'NO GPS')}`;
+}
+
+function applyUseCaseToTuning(ucKey) {
+  const devId = ($('prov-device-id') && $('prov-device-id').value) || 'generic_gps';
+  state.draftUseCase = ucKey;
+  renderUseCasePills('use-case-pill-bar', ucKey, applyUseCaseToTuning);
+  applyDefaultsToTuningForm(devId, ucKey);
+  renderUseCaseInfo(ucKey, devId, $('prov-role').value, $('prov-gps-mode').value === 'ENABLED');
   updateTuningSummary();
 }
 
@@ -1448,45 +1699,47 @@ function renderProfileDetail() {
   const bp = state.blueprint;
   if (!bp || !bp.profiles[state.selectedProfile]) return;
   const p = bp.profiles[state.selectedProfile];
-  const hwClass = inferHwClass(p);
-  const rpKey = inferRolePreset(p);
-  state.draftRolePreset = rpKey;
+  const devId = inferDeviceId(p);
+  const ucKey = inferUseCase(p);
+  state.draftUseCase = ucKey;
 
   $('selected-profile-title').textContent = p.label;
-  $('selected-profile-role').textContent = `${p.role} • ${p.has_gps ? 'GPS ON' : 'NO GPS'}`;
+  $('selected-profile-role').textContent = `${p.role} • ${p.fixed_position ? 'FIXED POS' : (p.has_gps ? 'GPS ON' : 'NO GPS')}`;
   $('selected-profile-summary').textContent = `${p.vehicle_role} — ${p.hw_summary}`;
   $('prov-long').value = p.long_name;
   $('prov-short').value = p.short_name;
 
   populateCatalogSelects();
-  if ($('prov-hw-class')) $('prov-hw-class').value = hwClass;
-  if ($('prov-tx-power')) {
-    const txSel = $('prov-tx-power');
-    const valStr = String(p.tx_power ?? 0);
-    if (!Array.from(txSel.options).some((o) => o.value === valStr)) {
-      const opt = document.createElement('option');
-      opt.value = valStr;
-      opt.textContent = `${valStr} dBm (custom)`;
-      txSel.appendChild(opt);
-    }
-    txSel.value = valStr;
+  if ($('prov-device-id')) $('prov-device-id').value = devId;
+  const dev = getDevices()[devId];
+  if ($('prov-device-meta') && dev) {
+    $('prov-device-meta').textContent = `${dev.mcu.toUpperCase()} • ${dev.radio.toUpperCase()} • Display: ${dev.display} • Flasher target: ${dev.flasher_target}`;
   }
+  setSelectWithCustom($('prov-role'), p.role || 'CLIENT', '');
+  setSelectWithCustom($('prov-tx-power'), p.tx_power ?? 0, ' dBm (custom)');
   if ($('prov-gps-mode')) $('prov-gps-mode').value = p.has_gps ? 'ENABLED' : 'NOT_PRESENT';
-  if ($('prov-cadence')) $('prov-cadence').value = p.cadence || (p.smart_min_interval >= 120 ? 'battery_saver' : 'normal');
+  setSelectWithCustom($('prov-gps-attempt'), p.gps_attempt_time ?? (p.has_gps ? 120 : 0), 's (custom)');
+  setSelectWithCustom($('prov-cadence'), p.cadence || (p.smart_min_interval >= 120 ? 'battery_saver' : 'normal'), '');
   if ($('prov-rebroadcast')) $('prov-rebroadcast').value = p.rebroadcast_mode || 'ALL';
+  setSelectWithCustom($('prov-screen-on'), p.screen_on_secs ?? 60, 's (custom)');
+  setSelectWithCustom($('prov-shutdown-secs'), p.on_battery_shutdown_after_secs ?? 0, 's (custom)');
   if ($('prov-rx-boost')) $('prov-rx-boost').checked = Boolean(p.rx_boosted_gain);
   if ($('prov-sf-server')) $('prov-sf-server').checked = Boolean(p.store_forward_server);
+  if ($('prov-power-saving')) $('prov-power-saving').checked = Boolean(p.is_power_saving);
+  if ($('prov-fixed-pos')) $('prov-fixed-pos').checked = Boolean(p.fixed_position);
+  if ($('prov-led-off')) $('prov-led-off').checked = Boolean(p.led_heartbeat_disabled);
 
-  renderRolePills('role-pill-bar', rpKey, applyRolePresetToTuning);
-  renderRoleSubProfileInfo(rpKey);
+  renderUseCasePills('use-case-pill-bar', ucKey, applyUseCaseToTuning);
+  renderUseCaseInfo(ucKey, devId, p.role, p.has_gps);
   updateTuningSummary();
 
   $('profile-advisories').innerHTML = (p.advisories || []).map((a) => `<li>${esc(a)}</li>`).join('');
-  if (p.key === 'lead_v4' || hwClass === 'pa_base') {
+  if (dev && (dev.has_wifi || p.key === 'lead_v4')) {
     const isTcp = Boolean(state.status && state.status.connected && state.status.transport === 'tcp');
-    $('prov-v4-wifi-enabled').checked = Boolean(bp.v4_wifi_enabled) || isTcp;
-    $('prov-v4-wifi-ssid').value = bp.v4_wifi_ssid || '';
-    $('prov-v4-wifi-psk').value = bp.v4_wifi_psk || '';
+    const isLegacyPa = p.key === 'lead_v4' || p.hardware_class === 'pa_base';
+    $('prov-v4-wifi-enabled').checked = Boolean(p.wifi_enabled_default || (isLegacyPa && bp.v4_wifi_enabled)) || isTcp;
+    $('prov-v4-wifi-ssid').value = p.wifi_ssid || (isLegacyPa ? (bp.v4_wifi_ssid || '') : '');
+    $('prov-v4-wifi-psk').value = p.wifi_psk || (isLegacyPa ? (bp.v4_wifi_psk || '') : '');
   }
   syncV4WifiUi();
   renderTargetStrip();
@@ -1521,9 +1774,19 @@ async function saveBlueprintFromForm() {
   bp.fixed_ble_pin = Number($('bp-pin').value);
   bp.admin_public_key = $('bp-admin-key').value.trim();
   bp.use_aead = $('bp-aead').checked;
-  if ($('prov-v4-wifi-enabled')) bp.v4_wifi_enabled = $('prov-v4-wifi-enabled').checked;
-  if ($('prov-v4-wifi-ssid')) bp.v4_wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
-  if ($('prov-v4-wifi-psk')) bp.v4_wifi_psk = $('prov-v4-wifi-psk').value;
+  // Only save Wi-Fi fields when the selected profile actually exposes the Wi-Fi panel
+  const wifiPanel = $('v4-wifi-panel');
+  if (wifiPanel && wifiPanel.style.display !== 'none' && bp.profiles && bp.profiles[state.selectedProfile]) {
+    const sp = bp.profiles[state.selectedProfile];
+    sp.wifi_enabled_default = $('prov-v4-wifi-enabled').checked;
+    sp.wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
+    sp.wifi_psk = $('prov-v4-wifi-psk').value;
+    if (state.selectedProfile === 'lead_v4' || sp.hardware_class === 'pa_base') {
+      bp.v4_wifi_enabled = sp.wifi_enabled_default;
+      bp.v4_wifi_ssid = sp.wifi_ssid;
+      bp.v4_wifi_psk = sp.wifi_psk;
+    }
+  }
   try {
     const res = await api('/api/blueprint', { method: 'PUT', body: JSON.stringify(bp) });
     state.blueprint = res.blueprint;
@@ -1806,17 +2069,52 @@ function wireEvents() {
 
   // Blueprint & Setup
   $('btn-save-blueprint').addEventListener('click', saveBlueprintFromForm);
+  if ($('btn-load-starter')) {
+    $('btn-load-starter').addEventListener('click', async () => {
+      const pack = ($('starter-pack-select') && $('starter-pack-select').value) || 'generic';
+      const label = pack === 'sahara' ? 'Sahara 5-Radio Starter Pack' : 'Generic 5-Use-Case Starter Fleet';
+      if (!confirm(`Replace current device profiles with the ${label}? (Convoy PSK, BLE PIN, region, and slot will be kept.)`)) return;
+      try {
+        const res = await api(`/api/blueprint/load-starter/${encodeURIComponent(pack)}?keep_secrets=true`, { method: 'POST' });
+        state.blueprint = res.blueprint;
+        state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+        state.selectedProfile = Object.keys(res.blueprint.profiles || {})[0] || '';
+        renderBlueprintForm();
+        renderChannelQR();
+        renderProfilePicker();
+        renderProfileDetail();
+        renderMonitor();
+        renderStatus();
+        toast(`Loaded ${label}.`, 'ok');
+      } catch (e) {
+        toast(`Load starter pack failed: ${e.message}`, 'err');
+      }
+    });
+  }
+  if ($('bp-region')) {
+    $('bp-region').addEventListener('change', () => {
+      const code = $('bp-region').value;
+      const reg = getRegions()[code];
+      if (reg && $('bp-slot')) {
+        $('bp-slot').value = String(reg.default_slot);
+        toast(`Updated default slot to ${reg.default_slot} (${reg.default_freq_mhz} MHz) for ${code}. Click Save Blueprint to persist.`, 'info');
+      }
+    });
+  }
   $('btn-open-add-device').addEventListener('click', openAddDeviceModal);
   $('btn-add-device-cancel').addEventListener('click', () => $('modal-add-device').classList.remove('open'));
-  $('add-dev-hw').addEventListener('change', () => {
-    const hw = getHwPresets()[$('add-dev-hw').value];
-    if (hw && hw.default_role_preset) state.addDevRole = hw.default_role_preset;
+  $('add-dev-device').addEventListener('change', () => {
+    const dev = getDevices()[$('add-dev-device').value];
+    if (dev && dev.default_use_case) state.addDevUseCase = dev.default_use_case;
     syncAddDeviceModal();
   });
   $('btn-add-device-confirm').addEventListener('click', async () => {
+    const devId = $('add-dev-device').value;
+    const dev = getDevices()[devId];
     const payload = {
-      hardware_class: $('add-dev-hw').value,
-      role_preset: state.addDevRole,
+      device_id: devId,
+      use_case: state.addDevUseCase || (dev && dev.default_use_case) || 'phone_client',
+      hardware_class: (dev && dev.hardware_class) || 'gps_handheld',
       label: $('add-dev-label').value.trim() || null,
       long_name: $('add-dev-long').value.trim() || null,
       short_name: $('add-dev-short').value.trim() || null,
@@ -1835,35 +2133,61 @@ function wireEvents() {
   });
 
   // RF tuning drawer listeners
-  ['prov-hw-class', 'prov-tx-power', 'prov-gps-mode', 'prov-cadence', 'prov-rebroadcast', 'prov-rx-boost', 'prov-sf-server'].forEach((id) => {
+  [
+    'prov-device-id', 'prov-role', 'prov-tx-power', 'prov-gps-mode', 'prov-gps-attempt',
+    'prov-cadence', 'prov-rebroadcast', 'prov-screen-on', 'prov-shutdown-secs',
+    'prov-rx-boost', 'prov-sf-server', 'prov-power-saving', 'prov-fixed-pos', 'prov-led-off',
+  ].forEach((id) => {
     const el = $(id);
     if (!el) return;
     el.addEventListener('change', () => {
-      if (id === 'prov-hw-class') {
-        const hw = getHwPresets()[el.value];
-        if (hw) {
-          $('prov-tx-power').value = String(hw.default_tx_power ?? 0);
-          $('prov-gps-mode').value = hw.has_gps ? 'ENABLED' : 'NOT_PRESENT';
-          $('prov-rx-boost').checked = Boolean(hw.default_rx_boost);
-          if (!hw.supports_store_forward) $('prov-sf-server').checked = false;
+      if (id === 'prov-device-id') {
+        const devId = el.value;
+        const dev = getDevices()[devId];
+        const ucKey = state.draftUseCase || (dev && dev.default_use_case) || 'phone_client';
+        applyDefaultsToTuningForm(devId, ucKey);
+        if ($('prov-device-meta') && dev) {
+          $('prov-device-meta').textContent = `${dev.mcu.toUpperCase()} • ${dev.radio.toUpperCase()} • Display: ${dev.display} • Flasher target: ${dev.flasher_target}`;
         }
+        renderUseCaseInfo(ucKey, devId, $('prov-role').value, $('prov-gps-mode').value === 'ENABLED');
+      } else if (id === 'prov-role' || id === 'prov-gps-mode') {
+        const devId = ($('prov-device-id') && $('prov-device-id').value) || 'generic_gps';
+        const roleVal = $('prov-role') ? $('prov-role').value : 'CLIENT';
+        const hasGps = $('prov-gps-mode') ? ($('prov-gps-mode').value === 'ENABLED') : false;
+        const fixedPos = $('prov-fixed-pos') ? $('prov-fixed-pos').checked : false;
+        renderUseCaseInfo(state.draftUseCase, devId, roleVal, hasGps);
+        $('selected-profile-role').textContent = `${roleVal} • ${fixedPos ? 'FIXED POS' : (hasGps ? 'GPS ON' : 'NO GPS')}`;
+      } else if (id === 'prov-fixed-pos') {
+        const roleVal = $('prov-role') ? $('prov-role').value : 'CLIENT';
+        const hasGps = $('prov-gps-mode') ? ($('prov-gps-mode').value === 'ENABLED') : false;
+        $('selected-profile-role').textContent = `${roleVal} • ${el.checked ? 'FIXED POS' : (hasGps ? 'GPS ON' : 'NO GPS')}`;
       }
       updateTuningSummary();
     });
   });
 
   $('btn-save-device-tuning').addEventListener('click', async () => {
+    const devId = $('prov-device-id').value;
+    const dev = getDevices()[devId];
     const payload = {
-      hardware_class: $('prov-hw-class').value,
-      role_preset: state.draftRolePreset || undefined,
+      device_id: devId,
+      use_case: state.draftUseCase || (dev && dev.default_use_case) || 'phone_client',
+      hardware_class: (dev && dev.hardware_class) || 'gps_handheld',
+      role: $('prov-role') ? $('prov-role').value : undefined,
       long_name: $('prov-long').value.trim() || null,
       short_name: $('prov-short').value.trim() || null,
       tx_power: Number($('prov-tx-power').value || 0),
       rx_boosted_gain: $('prov-rx-boost').checked,
       has_gps: $('prov-gps-mode').value === 'ENABLED',
+      fixed_position: $('prov-fixed-pos') ? $('prov-fixed-pos').checked : false,
+      gps_attempt_time: $('prov-gps-attempt') ? Number($('prov-gps-attempt').value || 0) : undefined,
       cadence: $('prov-cadence').value,
       rebroadcast_mode: $('prov-rebroadcast').value,
       store_forward_server: $('prov-sf-server').checked,
+      is_power_saving: $('prov-power-saving') ? $('prov-power-saving').checked : false,
+      on_battery_shutdown_after_secs: $('prov-shutdown-secs') ? Number($('prov-shutdown-secs').value || 0) : 0,
+      screen_on_secs: $('prov-screen-on') ? Number($('prov-screen-on').value || 60) : 60,
+      led_heartbeat_disabled: $('prov-led-off') ? $('prov-led-off').checked : false,
     };
     try {
       const res = await api(`/api/blueprint/profiles/${encodeURIComponent(state.selectedProfile)}`, {
@@ -1882,15 +2206,16 @@ function wireEvents() {
   // Tailor Guest Invite modal
   $('btn-tailor-guest').addEventListener('click', openTailorGuestModal);
   $('btn-tg-cancel').addEventListener('click', () => $('modal-tailor-guest').classList.remove('open'));
-  $('tg-hw').addEventListener('change', () => {
-    const hw = getHwPresets()[$('tg-hw').value];
-    if (hw && hw.default_role_preset) state.tgRole = hw.default_role_preset;
+  $('tg-device').addEventListener('change', () => {
+    const dev = getDevices()[$('tg-device').value];
+    if (dev && dev.default_use_case) state.tgUseCase = dev.default_use_case;
     syncTailorGuestModal();
   });
   $('btn-tg-download').addEventListener('click', () => {
+    const devId = $('tg-device').value;
     const params = new URLSearchParams({
-      hardware_class: $('tg-hw').value,
-      role_preset: state.tgRole,
+      device_id: devId,
+      use_case: state.tgUseCase || 'phone_client',
       download: 'true',
     });
     const ln = $('tg-long').value.trim();
@@ -1899,7 +2224,7 @@ function wireEvents() {
     if (sn) params.set('short_name', sn);
     window.location.href = `/api/secrets/export-guest?${params.toString()}`;
     $('modal-tailor-guest').classList.remove('open');
-    toast('Downloading tailored sahara_guest_invite.json…', 'ok');
+    toast('Downloading tailored convoy_guest_invite.json…', 'ok');
   });
 
   $('btn-gen-psk').addEventListener('click', async () => {
@@ -1932,7 +2257,7 @@ function wireEvents() {
     navigator.clipboard.writeText($('channel-url-text').value).then(() => toast('Channel URL copied.', 'ok')).catch(() => {});
   });
 
-  // V4 Wi-Fi / TCP panel controls
+  // Wi-Fi / TCP panel controls
   $('prov-v4-wifi-enabled').addEventListener('change', syncV4WifiUi);
   $('btn-toggle-wifi-psk').addEventListener('click', () => {
     const inp = $('prov-v4-wifi-psk');
@@ -1964,10 +2289,11 @@ function wireEvents() {
     setWizardBusy('btn-step-provision', 'Provisioning…');
     try {
       const selProf = state.blueprint && state.blueprint.profiles && state.blueprint.profiles[state.selectedProfile];
-      const hwClass = $('prov-hw-class') ? $('prov-hw-class').value : inferHwClass(selProf);
-      const rpObj = getRolePresets()[state.draftRolePreset];
-      const isPaBase = state.selectedProfile === 'lead_v4' || hwClass === 'pa_base';
-      const favIds = (rpObj && rpObj.role === 'CLIENT_BASE') || state.selectedProfile === 'lead_v4'
+      const devId = $('prov-device-id') ? $('prov-device-id').value : inferDeviceId(selProf);
+      const dev = getDevices()[devId];
+      const roleVal = $('prov-role') ? $('prov-role').value : (selProf && selProf.role) || 'CLIENT';
+      const hasWifi = Boolean((dev && dev.has_wifi) || state.selectedProfile === 'lead_v4');
+      const favIds = (roleVal === 'CLIENT_BASE' || state.selectedProfile === 'lead_v4')
         ? state.nodes.filter((n) => n.node_id !== (state.status.local_node && state.status.local_node.node_id)).map((n) => n.node_id)
         : [];
       const payload = {
@@ -1978,17 +2304,24 @@ function wireEvents() {
         set_admin_key: $('prov-admin-key').checked,
         apply_v4_gps_pins: $('prov-v4-pins').checked,
         favorite_node_ids: favIds,
-        hardware_class: hwClass,
-        role_preset: state.draftRolePreset || undefined,
-        role: rpObj ? rpObj.role : undefined,
+        device_id: devId,
+        use_case: state.draftUseCase || (dev && dev.default_use_case) || 'phone_client',
+        hardware_class: (dev && dev.hardware_class) || 'gps_handheld',
+        role: roleVal,
         rebroadcast_mode: $('prov-rebroadcast') ? $('prov-rebroadcast').value : undefined,
         tx_power: $('prov-tx-power') ? Number($('prov-tx-power').value || 0) : undefined,
         rx_boosted_gain: $('prov-rx-boost') ? $('prov-rx-boost').checked : undefined,
         has_gps: $('prov-gps-mode') ? ($('prov-gps-mode').value === 'ENABLED') : undefined,
+        fixed_position: $('prov-fixed-pos') ? $('prov-fixed-pos').checked : undefined,
+        gps_attempt_time: $('prov-gps-attempt') ? Number($('prov-gps-attempt').value || 0) : undefined,
         cadence: $('prov-cadence') ? $('prov-cadence').value : undefined,
         store_forward_server: $('prov-sf-server') ? $('prov-sf-server').checked : undefined,
+        is_power_saving: $('prov-power-saving') ? $('prov-power-saving').checked : undefined,
+        on_battery_shutdown_after_secs: $('prov-shutdown-secs') ? Number($('prov-shutdown-secs').value || 0) : undefined,
+        screen_on_secs: $('prov-screen-on') ? Number($('prov-screen-on').value || 60) : undefined,
+        led_heartbeat_disabled: $('prov-led-off') ? $('prov-led-off').checked : undefined,
       };
-      if (isPaBase) {
+      if (hasWifi) {
         payload.v4_wifi_enabled = $('prov-v4-wifi-enabled').checked;
         payload.v4_wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
         payload.v4_wifi_psk = $('prov-v4-wifi-psk').value;
@@ -1999,6 +2332,8 @@ function wireEvents() {
       });
       if (res.blueprint) {
         state.blueprint = res.blueprint;
+        renderProfilePicker();
+        renderProfileDetail();
       }
       renderAudit(res.audit);
       toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
@@ -2225,7 +2560,7 @@ function wireEvents() {
   $('btn-rt-on').addEventListener('click', async () => {
     try {
       await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: true, save: true, sender_interval: 0 }) });
-      toast('RangeTest RX + Flash Save enabled (ESP32 V4).', 'ok');
+      toast('RangeTest RX + Flash Save enabled (ESP32).', 'ok');
     } catch (e) { toast(e.message, 'err'); }
   });
   $('btn-rt-off').addEventListener('click', async () => {

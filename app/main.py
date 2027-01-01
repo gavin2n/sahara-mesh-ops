@@ -44,19 +44,25 @@ from .models import (
 )
 from .device_catalog import (
     CADENCE_PRESETS,
+    DEVICE_CATALOG,
     HARDWARE_PRESETS,
+    REGION_DEFAULTS,
     ROLE_PRESETS,
+    USE_CASE_PRESETS,
     compose_node_profile,
     detect_hardware_class,
+    device_supports_wifi,
     slugify_profile_key,
 )
 from .profiles import (
     apply_profile_tuning,
     create_default_blueprint,
+    default_profiles,
     encode_channel_url,
     generate_ble_pin,
     generate_psk_b64,
     load_blueprint,
+    sahara_starter_profiles,
     save_blueprint,
 )
 from .tiles import (
@@ -88,12 +94,13 @@ STATIC_DIR = BUNDLE_ROOT / "app" / "static"
 DOCS_DIR = BUNDLE_ROOT / "docs"
 
 DOC_META = [
-    ("README", "Field Manual Index", "60-second fleet cheat sheet & top Meshtastic 2.8 gotchas"),
-    ("JOINING_THE_CONVOY", "Joining the Convoy (Setup Guide)", "Step-by-step firmware 2.8.4 flashing, guest invite JSON import, generic device setup & ATAK pairing"),
+    ("README", "Field Manual Index", "Generic off-grid convoy cheat sheet, starter fleet & top Meshtastic 2.8 gotchas"),
+    ("USE_CASE_PRESETS", "Use-Case Presets & Justifications", "Optimised settings & engineering rationale for Car, Solar, Battery Saving, Phone Client & Standalone Tracker"),
+    ("DEVICE_SETTINGS", "Hardware Catalog & Settings Matrix", "Specs, capabilities, pin quirks & advisories for all supported boards + Sahara starter pack"),
+    ("JOINING_THE_CONVOY", "Joining the Convoy (Setup Guide)", "Step-by-step firmware 2.8.4 flashing, guest invite JSON import, device setup & ATAK pairing"),
     ("ANDROID_ATAK_SETUP", "Android + ATAK + Offline Topo", "Full Android walkthrough: Meshtastic 2.8, Local TAK Server, OpenTopoMap MBTiles & GPX routes"),
-    ("RADIO_ARCHITECTURE", "Radio Architecture & Why", "EU_868, Private Ch 0, Mode A/B, EU 10% airtime budget, security"),
-    ("DEVICE_SETTINGS", "Per-Device Settings Matrix", "Exact settings & rationale for V4, T114×2, MeshPocket & RAK Tag"),
-    ("ATAK_AND_OFFLINE_MAPS", "ATAK 2.8, Routes & Topo Maps", "Local TAK Server, Morocco 2027 GPXs & Offline OpenTopoMap"),
+    ("RADIO_ARCHITECTURE", "Radio Architecture & Regions", "Regional frequency slots, ERP & duty-cycle caps, Private Ch 0, Mode A/B & security"),
+    ("ATAK_AND_OFFLINE_MAPS", "ATAK 2.8, Routes & Topo Maps", "Local TAK Server, bundled Morocco 2027 GPXs & Offline OpenTopoMap"),
 ]
 
 
@@ -166,7 +173,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         radio.disconnect()
         db.close()
 
-    app = FastAPI(title="Sahara Mesh Ops", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Convoy Mesh Ops", version="1.2.0", lifespan=lifespan)
     app.state.db = db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
@@ -285,10 +292,35 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.post("/api/blueprint/reset-default")
     def api_reset_blueprint() -> Dict[str, Any]:
-        bp = create_default_blueprint()
+        bp = create_default_blueprint(pack="generic", region=blueprint_holder["bp"].region)
         saved = save_blueprint(bp, bp_path)
         blueprint_holder["bp"] = saved
-        return {"blueprint": saved.model_dump()}
+        return {
+            "blueprint": saved.model_dump(),
+            "channel_url_public": encode_channel_url(saved, mode="public_convoy", include_public=True),
+            "channel_url_secure": encode_channel_url(saved, mode="offgrid_secure", include_public=False),
+        }
+
+    @app.post("/api/blueprint/load-starter/{pack}")
+    def api_load_starter(pack: str, keep_secrets: bool = Query(True)) -> Dict[str, Any]:
+        clean = pack.strip().lower()
+        if clean not in ("generic", "sahara"):
+            raise HTTPException(status_code=400, detail=f"Unknown starter pack: {pack!r} (expected 'generic' or 'sahara').")
+        cur = blueprint_holder["bp"]
+        if keep_secrets:
+            bp = cur.model_copy(deep=True)
+            bp.profiles = sahara_starter_profiles(bp.region) if clean == "sahara" else default_profiles(bp.region)
+        else:
+            bp = create_default_blueprint(pack=clean, region=cur.region)
+        saved = save_blueprint(bp, bp_path)
+        blueprint_holder["bp"] = saved
+        return {
+            "ok": True,
+            "pack": clean,
+            "blueprint": saved.model_dump(),
+            "channel_url_public": encode_channel_url(saved, mode="public_convoy", include_public=True),
+            "channel_url_secure": encode_channel_url(saved, mode="offgrid_secure", include_public=False),
+        }
 
     @app.post("/api/blueprint/grab-admin-key")
     def api_grab_admin_key() -> Dict[str, Any]:
@@ -343,6 +375,9 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     def api_device_catalog() -> Dict[str, Any]:
         local = (radio.status().get("local_node") or {})
         return {
+            "devices": DEVICE_CATALOG,
+            "use_cases": USE_CASE_PRESETS,
+            "regions": REGION_DEFAULTS,
             "hardware_presets": HARDWARE_PRESETS,
             "role_presets": ROLE_PRESETS,
             "cadence_presets": CADENCE_PRESETS,
@@ -351,6 +386,10 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
 
     @app.post("/api/blueprint/profiles")
     def api_create_profile(req: ProfileCreateRequest) -> Dict[str, Any]:
+        if req.device_id is not None and req.device_id not in DEVICE_CATALOG:
+            raise HTTPException(status_code=400, detail=f"Unknown device_id: {req.device_id}")
+        if req.use_case is not None and req.use_case not in USE_CASE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown use_case: {req.use_case}")
         if req.hardware_class not in HARDWARE_PRESETS:
             raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {req.hardware_class}")
         if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
@@ -363,22 +402,33 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             if key in bp.profiles:
                 raise HTTPException(status_code=400, detail=f"Profile key already exists: {key}")
         else:
-            seed = req.short_name or req.long_name or req.hardware_class
+            seed = req.short_name or req.long_name or req.device_id or req.hardware_class
             key = slugify_profile_key(seed, bp.profiles.keys())
 
         prof = compose_node_profile(
             key=key,
             hardware_class=req.hardware_class,
             role_preset=req.role_preset,
+            role=req.role,
+            device_id=req.device_id,
+            use_case=req.use_case,
+            region=bp.region,
             long_name=req.long_name or "",
             short_name=req.short_name or "",
             label=req.label or "",
             tx_power=req.tx_power,
             rx_boosted_gain=req.rx_boosted_gain,
             has_gps=req.has_gps,
+            fixed_position=req.fixed_position,
+            gps_attempt_time=req.gps_attempt_time,
             cadence=req.cadence,
             rebroadcast_mode=req.rebroadcast_mode,
             store_forward_server=req.store_forward_server,
+            is_power_saving=req.is_power_saving,
+            on_battery_shutdown_after_secs=req.on_battery_shutdown_after_secs,
+            screen_on_secs=req.screen_on_secs,
+            led_heartbeat_disabled=req.led_heartbeat_disabled,
+            node_info_broadcast_secs=req.node_info_broadcast_secs,
         )
         bp.profiles[key] = prof
         saved = save_blueprint(bp, bp_path)
@@ -390,6 +440,10 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         bp = blueprint_holder["bp"].model_copy(deep=True)
         if profile_key not in bp.profiles:
             raise HTTPException(status_code=404, detail=f"Unknown profile: {profile_key}")
+        if req.device_id is not None and req.device_id not in DEVICE_CATALOG:
+            raise HTTPException(status_code=400, detail=f"Unknown device_id: {req.device_id}")
+        if req.use_case is not None and req.use_case not in USE_CASE_PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown use_case: {req.use_case}")
         if req.hardware_class is not None and req.hardware_class not in HARDWARE_PRESETS:
             raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {req.hardware_class}")
         if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
@@ -397,16 +451,27 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         updated = apply_profile_tuning(
             bp.profiles[profile_key],
             label=req.label,
+            device_id=req.device_id,
+            use_case=req.use_case,
             hardware_class=req.hardware_class,
             role_preset=req.role_preset,
+            role=req.role,
+            region=bp.region,
             long_name=req.long_name,
             short_name=req.short_name,
             rebroadcast_mode=req.rebroadcast_mode,
             tx_power=req.tx_power,
             rx_boosted_gain=req.rx_boosted_gain,
             has_gps=req.has_gps,
+            fixed_position=req.fixed_position,
+            gps_attempt_time=req.gps_attempt_time,
             cadence=req.cadence,
             store_forward_server=req.store_forward_server,
+            is_power_saving=req.is_power_saving,
+            on_battery_shutdown_after_secs=req.on_battery_shutdown_after_secs,
+            screen_on_secs=req.screen_on_secs,
+            led_heartbeat_disabled=req.led_heartbeat_disabled,
+            node_info_broadcast_secs=req.node_info_broadcast_secs,
         )
         bp.profiles[profile_key] = updated
         saved = save_blueprint(bp, bp_path)
@@ -435,6 +500,8 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 has_tuning = any(
                     v is not None
                     for v in (
+                        req.device_id,
+                        req.use_case,
                         req.hardware_class,
                         req.role_preset,
                         req.role,
@@ -442,11 +509,24 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                         req.tx_power,
                         req.rx_boosted_gain,
                         req.has_gps,
+                        req.fixed_position,
+                        req.gps_attempt_time,
                         req.cadence,
                         req.store_forward_server,
+                        req.is_power_saving,
+                        req.on_battery_shutdown_after_secs,
+                        req.screen_on_secs,
+                        req.led_heartbeat_disabled,
+                        req.node_info_broadcast_secs,
+                        req.override_long_name,
+                        req.override_short_name,
                     )
                 )
                 if has_tuning:
+                    if req.device_id is not None and req.device_id not in DEVICE_CATALOG:
+                        raise ValueError(f"Unknown device_id: {req.device_id}")
+                    if req.use_case is not None and req.use_case not in USE_CASE_PRESETS:
+                        raise ValueError(f"Unknown use_case: {req.use_case}")
                     if req.hardware_class is not None and req.hardware_class not in HARDWARE_PRESETS:
                         raise ValueError(f"Unknown hardware_class: {req.hardware_class}")
                     if req.role_preset is not None and req.role_preset not in ROLE_PRESETS:
@@ -454,15 +534,27 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                     bp_mod = bp_cur.model_copy(deep=True)
                     bp_mod.profiles[req.profile_key] = apply_profile_tuning(
                         bp_mod.profiles[req.profile_key],
+                        device_id=req.device_id,
+                        use_case=req.use_case,
                         hardware_class=req.hardware_class,
                         role_preset=req.role_preset,
+                        region=bp_mod.region,
+                        long_name=req.override_long_name,
+                        short_name=req.override_short_name,
                         role=req.role,
                         rebroadcast_mode=req.rebroadcast_mode,
                         tx_power=req.tx_power,
                         rx_boosted_gain=req.rx_boosted_gain,
                         has_gps=req.has_gps,
+                        fixed_position=req.fixed_position,
+                        gps_attempt_time=req.gps_attempt_time,
                         cadence=req.cadence,
                         store_forward_server=req.store_forward_server,
+                        is_power_saving=req.is_power_saving,
+                        on_battery_shutdown_after_secs=req.on_battery_shutdown_after_secs,
+                        screen_on_secs=req.screen_on_secs,
+                        led_heartbeat_disabled=req.led_heartbeat_disabled,
+                        node_info_broadcast_secs=req.node_info_broadcast_secs,
                     )
                     blueprint_holder["bp"] = save_blueprint(bp_mod, bp_path)
 
@@ -488,14 +580,23 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 v4_wifi_ssid=req.v4_wifi_ssid,
                 v4_wifi_psk=req.v4_wifi_psk,
             )
-            is_pa_base = req.profile_key == "lead_v4" or (prof_now is not None and prof_now.hardware_class == "pa_base")
-            if is_pa_base and req.v4_wifi_enabled is not None:
+            supports_wifi = prof_now is not None and device_supports_wifi(prof_now)
+            is_legacy_pa = req.profile_key == "lead_v4" or (prof_now is not None and prof_now.hardware_class == "pa_base")
+            if supports_wifi and req.v4_wifi_enabled is not None:
                 bp = blueprint_holder["bp"].model_copy(deep=True)
-                bp.v4_wifi_enabled = bool(req.v4_wifi_enabled)
-                if req.v4_wifi_ssid and req.v4_wifi_ssid.strip():
-                    bp.v4_wifi_ssid = req.v4_wifi_ssid.strip()
-                if req.v4_wifi_psk:
-                    bp.v4_wifi_psk = req.v4_wifi_psk
+                p_save = bp.profiles.get(req.profile_key)
+                if p_save is not None:
+                    p_save.wifi_enabled_default = bool(req.v4_wifi_enabled)
+                    if req.v4_wifi_ssid and req.v4_wifi_ssid.strip():
+                        p_save.wifi_ssid = req.v4_wifi_ssid.strip()
+                    if req.v4_wifi_psk:
+                        p_save.wifi_psk = req.v4_wifi_psk
+                if is_legacy_pa:
+                    bp.v4_wifi_enabled = bool(req.v4_wifi_enabled)
+                    if req.v4_wifi_ssid and req.v4_wifi_ssid.strip():
+                        bp.v4_wifi_ssid = req.v4_wifi_ssid.strip()
+                    if req.v4_wifi_psk:
+                        bp.v4_wifi_psk = req.v4_wifi_psk
                 blueprint_holder["bp"] = save_blueprint(bp, bp_path)
             _record_profile_binding(req.profile_key, res.get("audit") or {})
             res["blueprint"] = blueprint_holder["bp"].model_dump()
@@ -601,7 +702,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             "schema_version": 1,
             "exported_at": utc_now_iso(),
             "note": (
-                "CONTAINS SECRETS (Ch 0 AES-256 PSK, Fixed BLE PIN, V4 Wi-Fi PSK, and per-node radio YAML "
+                "CONTAINS SECRETS (Ch 0 AES-256 PSK, Fixed BLE PIN, Wi-Fi PSKs, and per-node radio YAML "
                 "backups with private keys). Store ONLY in 1Password or an encrypted USB — never commit to Git."
             ),
             "blueprint": blueprint_holder["bp"].model_dump(),
@@ -614,7 +715,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             return Response(
                 content=json.dumps(bundle, indent=2),
                 media_type="application/json",
-                headers={"Content-Disposition": 'attachment; filename="sahara_secrets_bundle.json"'},
+                headers={"Content-Disposition": 'attachment; filename="convoy_secrets_bundle.json"'},
             )
         return bundle
 
@@ -622,14 +723,22 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
     def api_secrets_export_guest(
         long_name: str = "",
         short_name: str = "",
+        device_id: str = "",
+        use_case: str = "",
         hardware_class: str = "",
         role_preset: str = "",
         download: bool = False,
     ) -> Any:
         src = blueprint_holder["bp"]
+        dev_arg = device_id.strip()
+        uc_arg = use_case.strip()
         hw_arg = hardware_class.strip()
         rp_arg = role_preset.strip()
-        if hw_arg or rp_arg:
+        if dev_arg or uc_arg or hw_arg or rp_arg:
+            if dev_arg and dev_arg not in DEVICE_CATALOG:
+                raise HTTPException(status_code=400, detail=f"Unknown device_id: {dev_arg}")
+            if uc_arg and uc_arg not in USE_CASE_PRESETS:
+                raise HTTPException(status_code=400, detail=f"Unknown use_case: {uc_arg}")
             if hw_arg and hw_arg not in HARDWARE_PRESETS:
                 raise HTTPException(status_code=400, detail=f"Unknown hardware_class: {hw_arg}")
             if rp_arg and rp_arg not in ROLE_PRESETS:
@@ -640,85 +749,49 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                     key="guest_device",
                     hardware_class=eff_hw,
                     role_preset=rp_arg or None,
-                    long_name=long_name.strip()[:24] or "SC Guest Device",
-                    short_name=short_name.strip()[:4] or "SCG1",
+                    device_id=dev_arg or None,
+                    use_case=uc_arg or None,
+                    region=src.region,
+                    long_name=long_name.strip()[:24] or "Convoy Guest",
+                    short_name=short_name.strip()[:4] or "GST1",
                 )
             }
         else:
             guest_profiles = {
-                "guest_gps": NodeProfile(
+                "guest_gps": compose_node_profile(
                     key="guest_gps",
-                    label="Convoy Guest (with GPS — T-Beam / T-Echo / T114)",
-                    hw_summary="GPS-equipped radio (LilyGO T-Beam, T-Echo, T-Deck Plus, Heltec T114)",
-                    vehicle_role="Guest Vehicle / Convoy Member • CLIENT + ATAK",
-                    hardware_class="gps_handheld",
-                    role_preset="client",
-                    cadence="normal",
-                    long_name=(long_name.strip()[:24] or "SC Guest Vehicle"),
-                    short_name=(short_name.strip()[:4] or "SCG1"),
-                    role="CLIENT",
-                    rebroadcast_mode="ALL",
-                    secure_rebroadcast_mode="LOCAL_ONLY",
-                    tx_power=0,
-                    rx_boosted_gain=True,
-                    has_gps=True,
-                    gps_mode="ENABLED",
-                    gps_update_interval=30,
-                    smart_min_dist=100,
-                    smart_min_interval=30,
-                    position_broadcast_secs=900,
-                    device_telemetry_interval=1800,
-                    neighbor_info_lora=True,
-                    neighbor_info_interval=14400,
-                    store_forward_server=False,
-                    tak_role="TeamMember",
-                    tak_team="Blue",
-                    screen_on_secs=60,
-                    wifi_enabled_default=False,
-                    range_test_supported=False,
-                    advisories=[
-                        "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
-                        "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
-                        "After provisioning, send your !xxxxxxxx Node ID to the convoy lead so you can be added as a Favorite on the lead relay node.",
-                    ],
+                    device_id="generic_gps",
+                    use_case="phone_client",
+                    region=src.region,
+                    label="Convoy Guest (with GPS — T-Beam / T-Echo / T114 / Wio L1)",
+                    long_name=(long_name.strip()[:24] or "Convoy Guest GPS"),
+                    short_name=(short_name.strip()[:4] or "GST1"),
                 ),
-                "guest_nogps": NodeProfile(
+                "guest_nogps": compose_node_profile(
                     key="guest_nogps",
+                    device_id="generic_no_gps",
+                    use_case="phone_client",
+                    region=src.region,
                     label="Convoy Guest (no GPS — LoRa32 / MeshPocket)",
-                    hw_summary="No onboard GPS (LilyGO TTGO LoRa32 / T3-S3, base T-Deck, Heltec MeshPocket)",
-                    vehicle_role="Guest Pocket / Phone-GPS Node • CLIENT_MUTE",
-                    hardware_class="no_gps",
-                    role_preset="client_mute",
-                    cadence="normal",
-                    long_name=(long_name.strip()[:24] or "SC Guest Pocket"),
-                    short_name=(short_name.strip()[:4] or "SCG2"),
-                    role="CLIENT_MUTE",
-                    rebroadcast_mode="ALL",
-                    secure_rebroadcast_mode="LOCAL_ONLY",
-                    tx_power=0,
-                    rx_boosted_gain=True,
-                    has_gps=False,
-                    gps_mode="NOT_PRESENT",
-                    gps_update_interval=0,
-                    smart_min_dist=100,
-                    smart_min_interval=30,
-                    position_broadcast_secs=900,
-                    device_telemetry_interval=1800,
-                    neighbor_info_lora=False,
-                    neighbor_info_interval=14400,
-                    store_forward_server=False,
-                    tak_role="TeamMember",
-                    tak_team="Cyan",
-                    screen_on_secs=60,
-                    wifi_enabled_default=False,
-                    range_test_supported=False,
-                    advisories=[
-                        "Enable 'Provide phone location to mesh' in the Meshtastic app (Precise + Allow all the time).",
-                        "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
-                        "Confirm your hardware is 868 MHz (EU_868) with an 868 MHz antenna attached before powering on.",
-                    ],
+                    long_name=(long_name.strip()[:24] or "Convoy Guest Pocket"),
+                    short_name=(short_name.strip()[:4] or "GST2"),
                 ),
             }
+            guest_profiles["guest_gps"].advisories.insert(
+                0,
+                "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+            )
+            guest_profiles["guest_nogps"].advisories.insert(
+                0,
+                "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+            )
+        # Ensure zero Wi-Fi credentials or owner bindings leak into any guest profile
+        for gp in guest_profiles.values():
+            gp.wifi_enabled_default = False
+            gp.wifi_ssid = ""
+            gp.wifi_psk = ""
+            gp.bound_node_id = ""
+            gp.bound_public_key_sha256 = ""
         guest_bp = FleetBlueprint(
             region=src.region,
             mode=src.mode,
@@ -747,7 +820,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             "exported_at": utc_now_iso(),
             "note": (
                 "CONVOY GUEST INVITE (shared Ch 0 PSK + Fixed BLE PIN only; contains NO other vehicles' "
-                "private keys or callsigns). Never commit to Git."
+                "private keys, Wi-Fi creds, or callsigns). Never commit to Git."
             ),
             "blueprint": guest_bp.model_dump(),
             "backups": {},
@@ -756,7 +829,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             return Response(
                 content=json.dumps(bundle, indent=2),
                 media_type="application/json",
-                headers={"Content-Disposition": 'attachment; filename="sahara_guest_invite.json"'},
+                headers={"Content-Disposition": 'attachment; filename="convoy_guest_invite.json"'},
             )
         return bundle
 
@@ -778,7 +851,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         else:
             raise HTTPException(
                 status_code=400,
-                detail="Unrecognized JSON format. Expected sahara_secrets_bundle.json or fleet_blueprint.json.",
+                detail="Unrecognized JSON format. Expected convoy_secrets_bundle.json, convoy_guest_invite.json, or fleet_blueprint.json.",
             )
 
         # Validate all backup filenames BEFORE writing anything
@@ -1105,10 +1178,10 @@ app = create_app(start_demo=False)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sahara Mesh Ops — Offline Meshtastic 2.8 Fleet Manager")
+    parser = argparse.ArgumentParser(description="Convoy Mesh Ops — Offline Meshtastic 2.8 Fleet Manager")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    parser.add_argument("--demo", action="store_true", help="Auto-start 5-radio Moroccan Sahara simulator")
+    parser.add_argument("--demo", action="store_true", help="Auto-start 5-radio convoy demo simulator")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when running as a packaged executable")
     args = parser.parse_args()
 

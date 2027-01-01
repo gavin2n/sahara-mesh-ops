@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sahara Mesh Ops — Meshtastic 2.8 &amp; ATAK Fleet Console</title>
-  <meta name="description" content="Offline-first Windows &amp; Web fleet provisioner, key backup vault, RF telemetry logger, and Sahara convoy map for Meshtastic 2.8 and ATAK." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23d9913b'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='800' font-size='14' text-anchor='middle' fill='%23111418'%3ESM%3C/text%3E%3C/svg%3E" />
+  <title>Convoy Mesh Ops — Off-Grid Meshtastic 2.8 &amp; ATAK Console</title>
+  <meta name="description" content="Offline-first off-grid convoy fleet provisioner, key backup vault, RF telemetry logger, and map console for Meshtastic 2.8 and ATAK." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23d9913b'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='800' font-size='14' text-anchor='middle' fill='%23111418'%3ECM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -14,10 +14,10 @@
     <!-- TOP COMMAND BAR -->
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">SM</div>
+        <div class="brand-mark">CM</div>
         <div>
-          <h1 class="brand-title">Sahara Mesh Ops</h1>
-          <div class="brand-sub">EU_868 • Meshtastic 2.8 + ATAK V2 • Offline Ready</div>
+          <h1 class="brand-title">Convoy Mesh Ops</h1>
+          <div id="brand-sub" class="brand-sub">EU_868 • Meshtastic 2.8 + ATAK V2 • Offline Ready</div>
         </div>
       </div>
 
@@ -36,7 +36,7 @@
         <span id="chip-mode" class="status-chip">PUBLIC + CONVOY</span>
         <span id="chip-op" class="status-chip mono" style="display:none;"></span>
         <span id="chip-db" class="status-chip mono">0 pkts</span>
-        <button id="btn-theme" class="btn btn-sm" title="Switch Night / Sahara Daylight Theme">Day Mode</button>
+        <button id="btn-theme" class="btn btn-sm" title="Switch Night / Daylight Theme">Day Mode</button>
       </div>
     </header>
 
@@ -82,7 +82,7 @@
 
           <div class="panel">
             <div class="panel-title">
-              <span>Battery &amp; EU 10% Airtime Trends</span>
+              <span id="trend-panel-title">Battery &amp; Airtime Trends</span>
               <select id="trend-node-select" style="width:160px;padding:3px 6px;font-size:11.5px;"></select>
             </div>
             <div id="trend-charts" style="display:flex;flex-direction:column;gap:12px;">
@@ -185,8 +185,13 @@
       <!-- ==================== TAB 3: FLEET SETUP ==================== -->
       <section id="tab-setup" class="tab-panel">
         <div class="section-header">
-          <h2>Closed-Group Device Setup &amp; 2.8 Provisioning Wizard</h2>
-          <div class="inline-row">
+          <h2>Off-Grid Device Setup &amp; 2.8 Provisioning Wizard</h2>
+          <div class="inline-row" style="flex-wrap:wrap;">
+            <select id="starter-pack-select" aria-label="Starter Pack" style="width:195px;padding:4px 7px;font-size:11.5px;">
+              <option value="generic">Generic 5-Use-Case Fleet</option>
+              <option value="sahara">Sahara 5-Radio Expedition</option>
+            </select>
+            <button id="btn-load-starter" type="button" class="btn btn-sm">Load Pack</button>
             <button id="btn-save-blueprint" class="btn btn-primary btn-sm">Save Blueprint</button>
           </div>
         </div>
@@ -203,15 +208,12 @@
                 <div class="form-row">
                   <label for="bp-region">LoRa Region</label>
                   <select id="bp-region">
-                    <option value="EU_868">EU_868 (869.525 MHz)</option>
-                    <option value="EU_433">EU_433 (433 MHz)</option>
-                    <option value="EU_866">EU_866 (866 MHz)</option>
-                    <option value="US">US (915 MHz)</option>
+                    <option value="EU_868">EU_868 — Europe / UK / North Africa (869.525 MHz)</option>
                   </select>
                 </div>
                 <div class="form-row">
                   <label for="bp-slot">Frequency Slot Pin</label>
-                  <input id="bp-slot" type="number" min="0" max="32" class="mono" />
+                  <input id="bp-slot" type="number" min="0" max="104" class="mono" />
                 </div>
                 <div class="form-row">
                   <label for="bp-ch0-name">Ch 0 Private Name (&lt;12B)</label>
@@ -248,7 +250,7 @@
               </div>
 
               <div class="form-row">
-                <label for="bp-pin">Fleet Fixed BLE PIN (replaces 123456 on RAK Tag)</label>
+                <label for="bp-pin">Fleet Fixed BLE PIN (replaces default 123456 on screenless/solar nodes)</label>
                 <div class="inline-row">
                   <input id="bp-pin" type="number" min="100000" max="999999" class="mono" />
                   <button id="btn-gen-pin" class="btn btn-sm">Random</button>
@@ -263,7 +265,7 @@
                 </div>
               </div>
 
-              <label class="check-row"><input type="checkbox" id="bp-aead" /> Enable experimental AES-CCM AEAD (firmware 2.8.1+, all 5 must match)</label>
+              <label class="check-row"><input type="checkbox" id="bp-aead" /> Enable experimental AES-CCM AEAD (firmware 2.8.1+, all convoy nodes must match)</label>
 
               <div class="mt-3" style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;">
                 <div class="qr-box">
@@ -318,10 +320,17 @@
               </div>
 
               <div class="form-row">
-                <label>Role Sub-Profile</label>
-                <div id="role-pill-bar" class="role-pills"></div>
-                <div id="role-subprofile-desc" class="small text-muted" style="margin-top:4px;"></div>
+                <label for="prov-device-id">Device Model</label>
+                <select id="prov-device-id"></select>
+                <div id="prov-device-meta" class="small text-muted"></div>
+              </div>
+
+              <div class="form-row">
+                <label>Deployment Use Case</label>
+                <div id="use-case-pill-bar" class="role-pills"></div>
+                <div id="use-case-desc" class="small text-muted" style="margin-top:4px;"></div>
                 <div id="role-warning-banner" class="role-warning-banner" style="display:none;"></div>
+                <div id="compat-warning-banner" class="compat-warning-banner" style="display:none;"></div>
               </div>
 
               <details id="rf-tuning-drawer" class="tuning-drawer">
@@ -332,17 +341,27 @@
                 <div class="tuning-drawer-body">
                   <div class="form-grid">
                     <div class="form-row">
-                      <label for="prov-hw-class">Hardware Class</label>
-                      <select id="prov-hw-class"></select>
+                      <label for="prov-role">Device Role</label>
+                      <select id="prov-role">
+                        <option value="CLIENT">CLIENT (Standard mobile / relay)</option>
+                        <option value="CLIENT_MUTE">CLIENT_MUTE (No rebroadcast)</option>
+                        <option value="CLIENT_BASE">CLIENT_BASE (Base prioritizing favorites)</option>
+                        <option value="ROUTER_LATE">ROUTER_LATE (Stationary camp relay ONLY)</option>
+                        <option value="TRACKER">TRACKER (Deep-sleep beacon — no LoRa RX)</option>
+                      </select>
                     </div>
                     <div class="form-row">
                       <label for="prov-tx-power">TX Power Limit</label>
                       <select id="prov-tx-power">
-                        <option value="0">0 — Auto / Region Max (Recommended)</option>
+                        <option value="0">0 — Auto / Region Max</option>
+                        <option value="10">10 dBm (EU_433 ERP Cap)</option>
+                        <option value="14">14 dBm (EU_866 / UA_868 Cap)</option>
                         <option value="17">17 dBm (Low / Short Range)</option>
-                        <option value="20">20 dBm (SX1276 Standard)</option>
-                        <option value="22">22 dBm (External PA Thermal/ERP Cap)</option>
+                        <option value="20">20 dBm (SX1276 / Battery Cap)</option>
+                        <option value="22">22 dBm (EU_868 External PA Cap)</option>
                         <option value="24">24 dBm (High PA Cap)</option>
+                        <option value="27">27 dBm (US / ANZ External PA Cap)</option>
+                        <option value="30">30 dBm (1W Full Power — US/ANZ only)</option>
                       </select>
                     </div>
                     <div class="form-row">
@@ -353,10 +372,21 @@
                       </select>
                     </div>
                     <div class="form-row">
+                      <label for="prov-gps-attempt">GPS Attempt Limit (secs)</label>
+                      <select id="prov-gps-attempt">
+                        <option value="0">0 — Firmware Default (900s)</option>
+                        <option value="60">60s (Battery Saver / Solar)</option>
+                        <option value="90">90s (Standalone Tracker)</option>
+                        <option value="120">120s (Car / Phone Client)</option>
+                        <option value="300">300s (Weak Sky / Cold Start)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
                       <label for="prov-cadence">Position &amp; Telemetry Cadence</label>
                       <select id="prov-cadence">
-                        <option value="normal">Normal Convoy (30s smart / 15m pos)</option>
-                        <option value="battery_saver">Battery Saver (120s smart / 30m pos)</option>
+                        <option value="normal">Normal Convoy (30s smart / 15m pos / 30m tel)</option>
+                        <option value="battery_saver">Battery Saver (120s smart / 30m pos / 60m tel)</option>
+                        <option value="solar_stationary">Solar / Stationary (Fixed / 60m pos &amp; tel)</option>
                       </select>
                     </div>
                     <div class="form-row">
@@ -367,12 +397,34 @@
                         <option value="NONE">NONE (Never relay — max battery)</option>
                       </select>
                     </div>
-                  </div>
-                  <div class="inline-row" style="flex-wrap:wrap;justify-content:space-between;margin-top:4px;">
-                    <div class="inline-row" style="flex-wrap:wrap;gap:14px;">
-                      <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-rx-boost" /> SX126x RX Boosted Gain</label>
-                      <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-sf-server" /> Store &amp; Forward Server (PSRAM)</label>
+                    <div class="form-row">
+                      <label for="prov-screen-on">Screen Timeout</label>
+                      <select id="prov-screen-on">
+                        <option value="0">0s — Off / Screenless</option>
+                        <option value="15">15s (Tracker / Solar)</option>
+                        <option value="30">30s (Battery Saver)</option>
+                        <option value="60">60s (Standard)</option>
+                        <option value="120">120s (Extended)</option>
+                      </select>
                     </div>
+                    <div class="form-row">
+                      <label for="prov-shutdown-secs">Auto-Shutdown on Battery (after USB off)</label>
+                      <select id="prov-shutdown-secs">
+                        <option value="0">0 — Never (stay on battery)</option>
+                        <option value="900">15 min (ignition-off saver)</option>
+                        <option value="1800">30 min (car parked)</option>
+                        <option value="3600">60 min (camp stop)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="tuning-check-grid">
+                    <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-rx-boost" /> SX126x RX Boosted Gain</label>
+                    <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-sf-server" /> Store &amp; Forward Server (PSRAM)</label>
+                    <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-power-saving" /> Power Saving Sleep (ESP32)</label>
+                    <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-fixed-pos" /> Fixed Position (Stationary)</label>
+                    <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-led-off" /> Disable LED Heartbeat</label>
+                  </div>
+                  <div class="inline-row" style="justify-content:flex-end;">
                     <button id="btn-save-device-tuning" type="button" class="btn btn-sm">Save Device Profile</button>
                   </div>
                 </div>
@@ -387,7 +439,7 @@
               <div id="v4-wifi-panel" class="mb-2" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);">
                 <label class="check-row" style="margin:0 0 6px 0;">
                   <input type="checkbox" id="prov-v4-wifi-enabled" />
-                  <strong>Enable / Keep V4 Wi-Fi ON (2.4 GHz — required for Wi-Fi/TCP)</strong>
+                  <strong>Enable / Keep Wi-Fi ON (2.4 GHz — ESP32 TCP / rangetest.csv)</strong>
                 </label>
                 <div id="v4-wifi-creds" class="form-grid" style="display:none;margin-top:6px;">
                   <div class="form-row" style="margin-bottom:0;">
@@ -403,7 +455,7 @@
                   </div>
                 </div>
                 <div id="v4-wifi-hint" class="small text-muted" style="margin-top:6px;">
-                  2.4 GHz only (e.g. Windows Mobile Hotspot). Wi-Fi disables BLE on ESP32-S3; leave SSID/password blank to keep credentials already saved on the V4.
+                  2.4 GHz only (e.g. mobile hotspot). Wi-Fi disables BLE on ESP32; leave SSID/password blank to keep credentials already saved on the radio.
                 </div>
               </div>
 
@@ -478,7 +530,7 @@
                 <li>Meshtastic App → <code>Settings → Advanced → TAK Server</code> → <strong>Enable Local TAK Server</strong> (<code>127.0.0.1:8089</code>).</li>
                 <li>Set <strong>TAK Mesh Channel</strong> = <code>Ch 0 (Convoy)</code> and toggle <strong>Mesh to CoT Converter = ON</strong>.</li>
                 <li>Tap <strong>Export TAK Data Package</strong> → import <code>.zip</code> into ATAK-CIV Import Manager.</li>
-                <li>Verify green TAK connection; pre-cache Sahara satellite tiles &amp; SRTM elevation before departure.</li>
+                <li>Verify green TAK connection; pre-cache offline map tiles &amp; elevation before departure.</li>
               </ol>
             </div>
           </div>
@@ -507,7 +559,7 @@
           <div class="mode-banner">
             <div>
               <strong>Mode A — Public + Convoy (Transit / Towns)</strong><br />
-              <span class="small text-muted">Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • EU_868 Slot 1</span>
+              <span id="mode-a-desc" class="small text-muted">Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • Pinned regional slot</span>
             </div>
             <div class="inline-row">
               <button class="btn btn-sm" data-mode-switch="public_convoy" data-target="local">Local USB → Mode A</button>
@@ -516,7 +568,7 @@
           </div>
           <div class="mode-banner" style="margin-bottom:0;">
             <div>
-              <strong>Mode B — Off-Grid Secure (Deep Sahara)</strong><br />
+              <strong>Mode B — Off-Grid Secure (Remote Trail / Backcountry)</strong><br />
               <span class="small text-muted">Ch 1 LongFast DISABLED • Rebroadcast LOCAL_ONLY • Optional AEAD / MEDIUM_FAST • Zero public surface</span>
             </div>
             <div class="inline-row">
@@ -596,7 +648,7 @@
               <hr style="border:none;border-top:1px solid var(--border);margin:10px 0;" />
 
               <div class="form-row">
-                <label for="v4-host">Pull Heltec V4 Wi-Fi <code>rangetest.csv</code></label>
+                <label for="v4-host">Pull ESP32 Wi-Fi <code>rangetest.csv</code></label>
                 <div class="inline-row">
                   <input id="v4-host" type="text" class="mono" value="meshtastic.local" />
                   <button id="btn-pull-v4" class="btn btn-sm">Pull CSV</button>
@@ -668,8 +720,8 @@
       <!-- ==================== TAB 6: FIELD DOCS ==================== -->
       <section id="tab-docs" class="tab-panel">
         <div class="section-header">
-          <h2>Offline Field Docs &amp; Settings Rationale</h2>
-          <span class="meta">Mirrors docs/*.md inside gavin2n/sahara-mesh-ops</span>
+          <h2>Offline Field Docs &amp; Preset Justifications</h2>
+          <span class="meta">Bundled offline from docs/*.md</span>
         </div>
         <div class="docs-layout">
           <div class="panel">
@@ -692,31 +744,32 @@
       <h3 id="add-dev-modal-title">Add Meshtastic Device to Group</h3>
       <div id="add-dev-detect-banner" class="hw-detect-banner" style="display:none;"></div>
       <div class="form-row">
-        <label for="add-dev-hw">Hardware Class</label>
-        <select id="add-dev-hw"></select>
-        <div id="add-dev-hw-examples" class="small text-muted"></div>
+        <label for="add-dev-device">Device Model</label>
+        <select id="add-dev-device"></select>
+        <div id="add-dev-hw-summary" class="small text-muted"></div>
       </div>
       <div class="form-row">
-        <label>Role Sub-Profile</label>
-        <div id="add-dev-role-pills" class="role-pills"></div>
+        <label>Deployment Use Case</label>
+        <div id="add-dev-usecase-pills" class="role-pills"></div>
         <div id="add-dev-role-desc" class="small text-muted" style="margin-top:4px;"></div>
         <div id="add-dev-role-warn" class="role-warning-banner" style="display:none;"></div>
+        <div id="add-dev-compat-warn" class="compat-warning-banner" style="display:none;"></div>
       </div>
       <div class="form-row">
         <label for="add-dev-label">Card Label (optional)</label>
-        <input id="add-dev-label" type="text" maxlength="48" placeholder="e.g. LilyGO T-Beam (Scout Car)" />
+        <input id="add-dev-label" type="text" maxlength="48" placeholder="e.g. Wio Tracker L1 Pro (Scout Car)" />
       </div>
       <div class="form-grid">
         <div class="form-row">
           <label for="add-dev-long">Long Name / Callsign (≤24B)</label>
-          <input id="add-dev-long" type="text" maxlength="24" placeholder="SC Desert Fox" />
+          <input id="add-dev-long" type="text" maxlength="24" placeholder="Trail Fox" />
         </div>
         <div class="form-row">
           <label for="add-dev-short">Short Name (≤4 chars)</label>
-          <input id="add-dev-short" type="text" maxlength="4" placeholder="SCFX" />
+          <input id="add-dev-short" type="text" maxlength="4" placeholder="FOX1" />
         </div>
       </div>
-      <div id="add-dev-preview" class="code-view" style="max-height:80px;margin-bottom:12px;"></div>
+      <div id="add-dev-preview" class="code-view" style="max-height:110px;margin-bottom:12px;"></div>
       <div class="inline-row" style="justify-content:flex-end;">
         <button id="btn-add-device-cancel" type="button" class="btn btn-sm">Cancel</button>
         <button id="btn-add-device-confirm" type="button" class="btn btn-primary btn-sm">Add to Group</button>
@@ -729,28 +782,29 @@
     <div class="modal">
       <h3 id="tg-modal-title">Tailor Guest Invite JSON</h3>
       <p class="small text-muted">
-        Export a single pre-tuned <code>sahara_guest_invite.json</code> containing <strong>only</strong> shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and this one guest profile — zero other node names, IDs, Wi-Fi creds, or private keys.
+        Export a single pre-tuned <code>convoy_guest_invite.json</code> containing <strong>only</strong> shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and this one guest profile — zero other node names, IDs, Wi-Fi creds, or private keys.
       </p>
       <div class="form-row">
-        <label for="tg-hw">Guest Hardware Class</label>
-        <select id="tg-hw"></select>
+        <label for="tg-device">Guest Device Model</label>
+        <select id="tg-device"></select>
       </div>
       <div class="form-row">
-        <label>Guest Role Sub-Profile</label>
-        <div id="tg-role-pills" class="role-pills"></div>
+        <label>Guest Use Case</label>
+        <div id="tg-usecase-pills" class="role-pills"></div>
         <div id="tg-role-warn" class="role-warning-banner" style="display:none;"></div>
+        <div id="tg-compat-warn" class="compat-warning-banner" style="display:none;"></div>
       </div>
       <div class="form-grid">
         <div class="form-row">
           <label for="tg-long">Optional Guest Long Name (≤24B)</label>
-          <input id="tg-long" type="text" maxlength="24" placeholder="SC Guest Device" />
+          <input id="tg-long" type="text" maxlength="24" placeholder="Convoy Guest" />
         </div>
         <div class="form-row">
           <label for="tg-short">Optional Short Name (≤4)</label>
-          <input id="tg-short" type="text" maxlength="4" placeholder="SCG1" />
+          <input id="tg-short" type="text" maxlength="4" placeholder="GST1" />
         </div>
       </div>
-      <div id="tg-preview" class="code-view" style="max-height:80px;margin-bottom:12px;"></div>
+      <div id="tg-preview" class="code-view" style="max-height:110px;margin-bottom:12px;"></div>
       <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap;">
         <a id="btn-tg-standard" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Download Standard 2-Profile Pack</a>
         <div class="inline-row">
@@ -766,7 +820,7 @@
     <div class="modal">
       <h3 id="secrets-modal-title">Import 1Password / Secrets JSON</h3>
       <p class="small text-muted">
-        Choose a saved <code>sahara_guest_invite.json</code> (shared convoy keys + guest profiles only), <code>sahara_secrets_bundle.json</code> (full blueprint + YAML backups), or paste JSON from 1Password directly below. Raw <code>fleet_blueprint.json</code> is also supported.
+        Choose a saved <code>convoy_guest_invite.json</code> (shared convoy keys + guest profiles only), <code>convoy_secrets_bundle.json</code> (full blueprint + YAML backups), or paste JSON from 1Password directly below. Legacy <code>sahara_*.json</code> and raw <code>fleet_blueprint.json</code> are also supported.
       </p>
       <div class="form-row">
         <label for="secrets-file-input">Load JSON File</label>
@@ -774,7 +828,7 @@
       </div>
       <div class="form-row">
         <label for="secrets-json-input">Or Paste JSON</label>
-        <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste sahara_guest_invite.json, sahara_secrets_bundle.json, or fleet_blueprint.json…"></textarea>
+        <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste convoy_guest_invite.json, convoy_secrets_bundle.json, or fleet_blueprint.json…"></textarea>
       </div>
       <div class="inline-row" style="justify-content:flex-end;">
         <button id="btn-secrets-cancel" class="btn btn-sm">Cancel</button>
@@ -812,7 +866,7 @@
     <div class="modal">
       <h3 id="reset-modal-title">Factory Reset Connected Radio</h3>
       <p class="small text-muted">
-        Always take a backup first. For a clean flash-level wipe on Windows (especially nRF52 T114 / MeshPocket / RAK Tag), use <strong>flasher.meshtastic.org</strong> Erase UF2 or Full Erase &amp; Install.
+        Always take a backup first. For a clean flash-level wipe (especially nRF52 boards), use <strong>flasher.meshtastic.org</strong> Erase UF2 or Full Erase &amp; Install.
       </p>
       <label class="check-row"><input type="checkbox" id="reset-wipe-keys" /> Wipe private/public keys &amp; BLE bonds (generates brand-new 2.8 Node ID)</label>
       <div class="form-row mt-2">

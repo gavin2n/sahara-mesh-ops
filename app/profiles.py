@@ -1,7 +1,8 @@
-"""Default Sahara 5-radio fleet blueprint, 2.8 config builder, QR URL encoder, and auditor."""
+"""Generic off-grid convoy fleet blueprints, Sahara starter pack, 2.8 config builder, QR URL encoder, and auditor."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import secrets
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from meshtastic.protobuf import apponly_pb2, channel_pb2, config_pb2
 
-from .models import FleetBlueprint, GpsPinConfig, NodeProfile, OperatingMode
+from .models import FleetBlueprint, NodeProfile, OperatingMode
 from .paths import DATA_DIR
 
 DEFAULT_DATA_DIR = DATA_DIR
@@ -39,203 +40,130 @@ def generate_ble_pin() -> int:
             return pin
 
 
-def default_profiles() -> Dict[str, NodeProfile]:
+def default_profiles(region: str = "EU_868") -> Dict[str, NodeProfile]:
+    """Generic 5-use-case off-grid convoy starter fleet."""
+    from .device_catalog import compose_node_profile
+
     return {
-        "lead_v4": NodeProfile(
-            key="lead_v4",
-            label="Heltec V4 (Lead Base)",
-            hw_summary="ESP32-S3 • 2MB PSRAM • GC1109 PA (28 dBm) • L76K GPS • Wi-Fi",
-            vehicle_role="Lead / Command Vehicle Base Relay & Store-Forward Server",
-            hardware_class="pa_base",
-            role_preset="client_base",
-            cadence="normal",
-            long_name="SC Excess Thermal Margin",
-            short_name="SCV4",
-            role="CLIENT_BASE",
-            rebroadcast_mode="ALL",
-            secure_rebroadcast_mode="LOCAL_ONLY",
-            tx_power=22,
-            rx_boosted_gain=True,
-            has_gps=True,
-            gps_mode="ENABLED",
-            gps_update_interval=30,
-            smart_min_dist=100,
-            smart_min_interval=30,
-            position_broadcast_secs=900,
-            device_telemetry_interval=1800,
-            neighbor_info_lora=True,
-            neighbor_info_interval=14400,
-            store_forward_server=True,
-            sf_records=200,
-            sf_history_return_max=25,
-            sf_history_return_window=240,
-            sf_heartbeat=False,
-            tak_role="TeamLead",
-            tak_team="Blue",
-            screen_on_secs=60,
-            wifi_enabled_default=False,
-            range_test_supported=True,
-            gps_pins=GpsPinConfig(rx_gpio=39, tx_gpio=38, gps_en_gpio=34),
-            favorite_other_convoy_nodes=True,
-            advisories=[
-                "Never power on without an 868 MHz antenna attached (GC1109 PA risk).",
-                "tx_power capped at 22 dBm for roof-antenna ERP compliance & lower heat in 50°C+ cab.",
-                "Mount shaded with airflow; keep Wi-Fi OFF while driving (enable at camp to pull rangetest.csv).",
-                "Mark all other 4 convoy nodes as Favorites so CLIENT_BASE prioritizes relaying them.",
-            ],
+        "lead_base": compose_node_profile(
+            key="lead_base",
+            device_id="heltec_v4",
+            use_case="car_powered",
+            region=region,
+            label="Vehicle Base Relay (Heltec V4)",
+            long_name="Convoy Base",
+            short_name="BASE",
         ),
-        "veh2_t114": NodeProfile(
-            key="veh2_t114",
-            label="Heltec T114 #1 (Vehicle 2)",
-            hw_summary="nRF52840 • SX1262 (22 dBm) • TFT • L76K GPS",
-            vehicle_role="Vehicle #2 • Paired to Android ATAK EUD",
-            hardware_class="gps_handheld",
-            role_preset="client",
-            cadence="normal",
-            long_name="SC Minimal Current Draw",
-            short_name="SCT1",
-            role="CLIENT",
-            rebroadcast_mode="ALL",
-            secure_rebroadcast_mode="LOCAL_ONLY",
-            tx_power=0,
-            rx_boosted_gain=True,
-            has_gps=True,
-            gps_mode="ENABLED",
-            gps_update_interval=30,
-            smart_min_dist=100,
-            smart_min_interval=30,
-            position_broadcast_secs=900,
-            device_telemetry_interval=1800,
-            neighbor_info_lora=True,
-            neighbor_info_interval=14400,
-            store_forward_server=False,
-            tak_role="TeamMember",
-            tak_team="Blue",
-            screen_on_secs=60,
-            wifi_enabled_default=False,
-            range_test_supported=False,
-            advisories=[
-                "Run an external mag-mount or window-edge 868 MHz antenna outside the steel cab (+10–15 dB).",
-                "CLIENT role keeps NodeInfo & onboard L76K GPS active even without a phone; pairs with Meshtastic Android 2.8 Local TAK Server (127.0.0.1:8089, Mesh to CoT Converter = ON).",
-                "On-flash rangetest.csv is ESP32-only; use Android Debug Log or this laptop logger for SNR logs.",
-            ],
+        "mobile_gps": compose_node_profile(
+            key="mobile_gps",
+            device_id="wio_tracker_l1_pro",
+            use_case="phone_client",
+            region=region,
+            label="Mobile GPS Node (Wio Tracker L1 Pro)",
+            long_name="Convoy Mobile 1",
+            short_name="MOB1",
         ),
-        "veh3_t114": NodeProfile(
-            key="veh3_t114",
-            label="Heltec T114 #2 (Tail / Veh 3)",
-            hw_summary="nRF52840 • SX1262 (22 dBm) • TFT • L76K GPS",
-            vehicle_role="Vehicle #3 / Tail-End Charlie • Paired to ATAK EUD",
-            hardware_class="gps_handheld",
-            role_preset="client",
-            cadence="normal",
-            long_name="SC Last Over The Dune",
-            short_name="SCT2",
-            role="CLIENT",
-            rebroadcast_mode="ALL",
-            secure_rebroadcast_mode="LOCAL_ONLY",
-            tx_power=0,
-            rx_boosted_gain=True,
-            has_gps=True,
-            gps_mode="ENABLED",
-            gps_update_interval=30,
-            smart_min_dist=100,
-            smart_min_interval=30,
-            position_broadcast_secs=900,
-            device_telemetry_interval=1800,
-            neighbor_info_lora=True,
-            neighbor_info_interval=14400,
-            store_forward_server=False,
-            tak_role="TeamMember",
-            tak_team="Blue",
-            screen_on_secs=60,
-            wifi_enabled_default=False,
-            range_test_supported=False,
-            advisories=[
-                "CLIENT role keeps onboard L76K GPS & NodeInfo active even if Vehicle #3 runs unattended without a phone.",
-                "External 868 MHz antenna strongly recommended when trailing across dune crests.",
-                "Pair USB-OTG to ATAK tablet on bumpy pistes to avoid Bluetooth disconnects.",
-            ],
+        "battery_handheld": compose_node_profile(
+            key="battery_handheld",
+            device_id="heltec_t114",
+            use_case="battery_saving",
+            region=region,
+            label="Handheld Saver (Heltec T114)",
+            long_name="Convoy Handheld",
+            short_name="HND1",
         ),
-        "nav_pocket": NodeProfile(
-            key="nav_pocket",
-            label="Heltec MeshPocket (Navigator)",
-            hw_summary="nRF52840 • SX1262 • E-ink • Qi2 Powerbank • NO GPS",
-            vehicle_role="Lead Navigator / Camp Walkabout (snapped to phone)",
-            hardware_class="no_gps",
-            role_preset="client_mute",
-            cadence="normal",
-            long_name="SC No Fixed Coordinates",
-            short_name="SCPK",
-            role="CLIENT_MUTE",
-            rebroadcast_mode="ALL",
-            secure_rebroadcast_mode="LOCAL_ONLY",
-            tx_power=0,
-            rx_boosted_gain=True,
-            has_gps=False,
-            gps_mode="NOT_PRESENT",
-            gps_update_interval=0,
-            smart_min_dist=100,
-            smart_min_interval=30,
-            position_broadcast_secs=900,
-            device_telemetry_interval=1800,
-            neighbor_info_lora=False,
-            neighbor_info_interval=14400,
-            store_forward_server=False,
-            tak_role="TeamLead",
-            tak_team="Cyan",
-            screen_on_secs=60,
-            wifi_enabled_default=False,
-            range_test_supported=False,
-            advisories=[
-                "No onboard GPS: set gps_mode=NOT_PRESENT and enable phone location sharing ('Allow all the time' + Precise).",
-                "CLIENT_MUTE prevents fighting the V4 roof antenna; LEAD-V4 relays it automatically via CLIENT_BASE.",
-                "Desert heat warning: LiPo rated to 45°C max — avoid Qi2 wireless charging in hot cab/sun; use USB-C.",
-            ],
+        "standalone_beacon": compose_node_profile(
+            key="standalone_beacon",
+            device_id="rak_wismesh_tag",
+            use_case="standalone_tracker",
+            region=region,
+            label="Standalone Beacon (RAK WisMesh Tag)",
+            long_name="Convoy Tracker",
+            short_name="TRK1",
         ),
-        "scout_tag": NodeProfile(
-            key="scout_tag",
-            label="RAK WisMesh Tag (Scout Beacon)",
-            hw_summary="nRF52840 • SX1262 • IP66 • 1000mAh • AT6558R GPS",
-            vehicle_role="Standalone Unattended Beacon (foot scout / recovery / moto)",
-            hardware_class="compact_tracker",
-            role_preset="tracker_beacon",
-            cadence="battery_saver",
-            long_name="SC Quietly Confident",
-            short_name="SCTK",
-            role="CLIENT_MUTE",
-            rebroadcast_mode="NONE",
-            secure_rebroadcast_mode="NONE",
-            tx_power=0,
-            rx_boosted_gain=False,
-            has_gps=True,
-            gps_mode="ENABLED",
-            gps_update_interval=60,
-            smart_min_dist=100,
-            smart_min_interval=120,
-            position_broadcast_secs=1800,
-            device_telemetry_interval=3600,
-            neighbor_info_lora=False,
-            neighbor_info_interval=14400,
-            store_forward_server=False,
-            tak_role="ForwardObserver",
-            tak_team="Yellow",
-            screen_on_secs=0,
-            wifi_enabled_default=False,
-            range_test_supported=False,
-            advisories=[
-                "Screenless device: ALWAYS replace default BLE PIN 123456 with your fleet Fixed PIN.",
-                "Rebroadcast NONE + RX boosted gain OFF stretches the 1000 mAh battery to 2–3 days.",
-                "Uses proprietary magnetic charging cable — pack a spare cable inside your charging roll!",
-            ],
+        "camp_solar": compose_node_profile(
+            key="camp_solar",
+            device_id="seeed_solar_node",
+            use_case="solar",
+            region=region,
+            label="Camp Solar Relay (Solar Node)",
+            long_name="Camp Solar Relay",
+            short_name="SOLR",
         ),
     }
 
 
-def create_default_blueprint() -> FleetBlueprint:
+def sahara_starter_profiles(region: str = "EU_868") -> Dict[str, NodeProfile]:
+    """Classic 5-radio Sahara Expedition starter pack (compatible with demo simulator)."""
+    from .device_catalog import compose_node_profile
+
+    lead_v4 = compose_node_profile(
+        key="lead_v4",
+        device_id="heltec_v4",
+        use_case="car_powered",
+        region=region,
+        label="Heltec V4 (Lead Base)",
+        long_name="SC Excess Thermal Margin",
+        short_name="SCV4",
+    )
+    veh2_t114 = compose_node_profile(
+        key="veh2_t114",
+        device_id="heltec_t114",
+        use_case="car_powered",
+        region=region,
+        label="Heltec T114 #1 (Vehicle 2)",
+        long_name="SC Minimal Current Draw",
+        short_name="SCT1",
+    )
+    veh3_t114 = compose_node_profile(
+        key="veh3_t114",
+        device_id="heltec_t114",
+        use_case="car_powered",
+        region=region,
+        label="Heltec T114 #2 (Tail / Veh 3)",
+        long_name="SC Last Over The Dune",
+        short_name="SCT2",
+    )
+    nav_pocket = compose_node_profile(
+        key="nav_pocket",
+        device_id="heltec_mesh_pocket",
+        use_case="phone_client",
+        region=region,
+        label="Heltec MeshPocket (Navigator)",
+        long_name="SC No Fixed Coordinates",
+        short_name="SCPK",
+    )
+    nav_pocket.tak_role = "TeamLead"
+    nav_pocket.tak_team = "Cyan"
+    scout_tag = compose_node_profile(
+        key="scout_tag",
+        device_id="rak_wismesh_tag",
+        use_case="standalone_tracker",
+        region=region,
+        label="RAK WisMesh Tag (Scout Beacon)",
+        long_name="SC Quietly Confident",
+        short_name="SCTK",
+    )
+    return {
+        "lead_v4": lead_v4,
+        "veh2_t114": veh2_t114,
+        "veh3_t114": veh3_t114,
+        "nav_pocket": nav_pocket,
+        "scout_tag": scout_tag,
+    }
+
+
+def create_default_blueprint(pack: str = "generic", region: str = "EU_868") -> FleetBlueprint:
+    from .device_catalog import get_region_defaults
+
+    reg = get_region_defaults(region)
+    profiles = sahara_starter_profiles(region) if pack == "sahara" else default_profiles(region)
     return FleetBlueprint(
+        region=region,
+        channel_num=int(reg["default_slot"]),
         convoy_psk=generate_psk_b64(),
         fixed_ble_pin=generate_ble_pin(),
-        profiles=default_profiles(),
+        profiles=profiles,
     )
 
 
@@ -248,7 +176,7 @@ def load_blueprint(path: Optional[Path] = None) -> FleetBlueprint:
             if not bp.convoy_psk:
                 bp.convoy_psk = generate_psk_b64()
             if not bp.profiles:
-                bp.profiles = default_profiles()
+                bp.profiles = default_profiles(bp.region)
             return bp
         except Exception:
             pass
@@ -270,8 +198,11 @@ def apply_profile_tuning(
     profile: NodeProfile,
     *,
     label: Optional[str] = None,
+    device_id: Optional[str] = None,
+    use_case: Optional[str] = None,
     hardware_class: Optional[str] = None,
     role_preset: Optional[str] = None,
+    region: str = "EU_868",
     long_name: Optional[str] = None,
     short_name: Optional[str] = None,
     role: Optional[str] = None,
@@ -279,95 +210,171 @@ def apply_profile_tuning(
     tx_power: Optional[int] = None,
     rx_boosted_gain: Optional[bool] = None,
     has_gps: Optional[bool] = None,
+    fixed_position: Optional[bool] = None,
+    gps_attempt_time: Optional[int] = None,
     cadence: Optional[str] = None,
     store_forward_server: Optional[bool] = None,
+    is_power_saving: Optional[bool] = None,
+    on_battery_shutdown_after_secs: Optional[int] = None,
+    screen_on_secs: Optional[int] = None,
+    led_heartbeat_disabled: Optional[bool] = None,
+    node_info_broadcast_secs: Optional[int] = None,
 ) -> NodeProfile:
-    """Return an updated copy of ``profile`` with tuning overrides applied, preserving bindings."""
+    """Return an updated copy of ``profile`` with tuning overrides applied, preserving bindings & Wi-Fi creds."""
     from .device_catalog import (
         CADENCE_PRESETS,
+        DEVICE_CATALOG,
         HARDWARE_PRESETS,
         ROLE_PRESETS,
+        USE_CASE_PRESETS,
         compose_node_profile,
+        evaluate_compatibility,
+        get_device_spec,
+        infer_device_id,
         infer_hardware_class,
         infer_role_preset,
+        infer_use_case,
     )
 
     p = profile.model_copy(deep=True)
-    hw_changed = hardware_class is not None and hardware_class in HARDWARE_PRESETS and hardware_class != infer_hardware_class(p)
-    rp_changed = role_preset is not None and role_preset in ROLE_PRESETS and role_preset != infer_role_preset(p)
+    cur_dev_id = infer_device_id(p)
+    cur_uc = infer_use_case(p)
+    cur_hw = infer_hardware_class(p)
+    cur_rp = infer_role_preset(p)
 
-    if hw_changed or rp_changed:
-        eff_hw = hardware_class if (hardware_class and hardware_class in HARDWARE_PRESETS) else infer_hardware_class(p)
-        eff_rp = role_preset if (role_preset and role_preset in ROLE_PRESETS) else infer_role_preset(p)
+    dev_changed = device_id is not None and device_id in DEVICE_CATALOG and device_id != cur_dev_id
+    uc_changed = use_case is not None and use_case in USE_CASE_PRESETS and use_case != cur_uc
+    hw_changed = hardware_class is not None and hardware_class in HARDWARE_PRESETS and hardware_class != cur_hw and device_id is None
+    rp_changed = role_preset is not None and role_preset in ROLE_PRESETS and role_preset != cur_rp and use_case is None
+
+    if dev_changed or uc_changed or hw_changed or rp_changed:
+        eff_dev_id = device_id if (device_id and device_id in DEVICE_CATALOG) else (None if hw_changed else cur_dev_id)
+        eff_hw = hardware_class if (hardware_class and hardware_class in HARDWARE_PRESETS) else cur_hw
+        eff_uc = use_case if (use_case and use_case in USE_CASE_PRESETS) else (None if rp_changed else cur_uc)
+        eff_rp = role_preset if (role_preset and role_preset in ROLE_PRESETS and eff_uc is None) else None
         rebuilt = compose_node_profile(
             key=p.key,
             hardware_class=eff_hw,
             role_preset=eff_rp,
+            device_id=eff_dev_id,
+            use_case=eff_uc,
+            region=region,
             long_name=long_name if long_name is not None else p.long_name,
             short_name=short_name if short_name is not None else p.short_name,
             label=label if label is not None else p.label,
+            role=role,
             tx_power=tx_power,
             rx_boosted_gain=rx_boosted_gain,
             has_gps=has_gps,
+            fixed_position=fixed_position,
+            gps_attempt_time=gps_attempt_time,
             cadence=cadence,
             rebroadcast_mode=rebroadcast_mode,
             store_forward_server=store_forward_server,
+            is_power_saving=is_power_saving,
+            on_battery_shutdown_after_secs=on_battery_shutdown_after_secs,
+            screen_on_secs=screen_on_secs,
+            led_heartbeat_disabled=led_heartbeat_disabled,
+            node_info_broadcast_secs=node_info_broadcast_secs,
         )
+        # Preserve identity bindings and per-profile Wi-Fi settings
         rebuilt.bound_node_id = p.bound_node_id
         rebuilt.bound_public_key_sha256 = p.bound_public_key_sha256
         rebuilt.last_verified_at = p.last_verified_at
         rebuilt.last_audit_ready = p.last_audit_ready
-        p = rebuilt
-    else:
-        if hardware_class and hardware_class in HARDWARE_PRESETS:
-            p.hardware_class = hardware_class
-        if role_preset and role_preset in ROLE_PRESETS:
-            p.role_preset = role_preset
-        if label is not None and label.strip():
-            p.label = label.strip()
-        if long_name is not None and long_name.strip():
-            p.long_name = long_name.strip().encode("utf-8")[:24].decode("utf-8", errors="ignore")
-        if short_name is not None and short_name.strip():
-            p.short_name = short_name.strip()[:4]
-        if tx_power is not None:
-            p.tx_power = int(tx_power)
-        if rx_boosted_gain is not None:
-            p.rx_boosted_gain = bool(rx_boosted_gain)
-        if has_gps is not None:
-            p.has_gps = bool(has_gps)
-            p.gps_mode = "ENABLED" if p.has_gps else "NOT_PRESENT"
-            if not p.has_gps:
-                p.gps_update_interval = 0
-                p.neighbor_info_lora = False
-            elif p.gps_update_interval == 0:
-                cad = CADENCE_PRESETS.get(cadence or p.cadence or "normal", CADENCE_PRESETS["normal"])
-                p.gps_update_interval = int(cad["gps_update_interval"])
-        if cadence is not None and cadence in CADENCE_PRESETS:
-            cad = CADENCE_PRESETS[cadence]
-            p.cadence = cadence
-            p.gps_update_interval = int(cad["gps_update_interval"]) if p.has_gps else 0
-            p.smart_min_dist = int(cad["smart_min_dist"])
-            p.smart_min_interval = int(cad["smart_min_interval"])
-            p.position_broadcast_secs = int(cad["position_broadcast_secs"])
-            p.device_telemetry_interval = int(cad["device_telemetry_interval"])
-        if rebroadcast_mode in ("ALL", "LOCAL_ONLY", "NONE"):
-            p.rebroadcast_mode = rebroadcast_mode
-            if rebroadcast_mode == "NONE":
-                p.secure_rebroadcast_mode = "NONE"
-            elif p.secure_rebroadcast_mode == "NONE":
-                p.secure_rebroadcast_mode = "LOCAL_ONLY"
-        if store_forward_server is not None:
-            p.store_forward_server = bool(store_forward_server)
+        rebuilt.wifi_enabled_default = p.wifi_enabled_default
+        rebuilt.wifi_ssid = p.wifi_ssid
+        rebuilt.wifi_psk = p.wifi_psk
+        return rebuilt
 
+    if device_id and device_id in DEVICE_CATALOG:
+        p.device_id = device_id
+    if use_case and use_case in USE_CASE_PRESETS:
+        p.use_case = use_case
+    if hardware_class and hardware_class in HARDWARE_PRESETS:
+        p.hardware_class = hardware_class
+    if role_preset and role_preset in ROLE_PRESETS:
+        p.role_preset = role_preset
+    if label is not None and label.strip():
+        p.label = label.strip()
+    if long_name is not None and long_name.strip():
+        p.long_name = long_name.strip().encode("utf-8")[:24].decode("utf-8", errors="ignore")
+    if short_name is not None and short_name.strip():
+        p.short_name = short_name.strip()[:4]
+    if tx_power is not None:
+        p.tx_power = int(tx_power)
+    if rx_boosted_gain is not None:
+        p.rx_boosted_gain = bool(rx_boosted_gain)
+    if has_gps is not None:
+        p.has_gps = bool(has_gps)
+        p.gps_mode = "ENABLED" if p.has_gps else "NOT_PRESENT"
+        if not p.has_gps:
+            p.gps_update_interval = 0
+            p.gps_attempt_time = 0
+        elif p.gps_update_interval == 0:
+            cad = CADENCE_PRESETS.get(cadence or p.cadence or "normal", CADENCE_PRESETS["normal"])
+            p.gps_update_interval = int(cad["gps_update_interval"])
+            if p.gps_attempt_time == 0:
+                p.gps_attempt_time = int(cad["gps_attempt_time"])
+    if fixed_position is not None:
+        p.fixed_position = bool(fixed_position)
+    if gps_attempt_time is not None:
+        p.gps_attempt_time = int(gps_attempt_time) if p.has_gps else 0
+    if cadence is not None and cadence in CADENCE_PRESETS:
+        cad = CADENCE_PRESETS[cadence]
+        p.cadence = cadence
+        p.gps_update_interval = int(cad["gps_update_interval"]) if p.has_gps else 0
+        if gps_attempt_time is None:
+            p.gps_attempt_time = int(cad["gps_attempt_time"]) if p.has_gps else 0
+        p.smart_min_dist = int(cad["smart_min_dist"])
+        p.smart_min_interval = int(cad["smart_min_interval"])
+        p.position_broadcast_secs = int(cad["position_broadcast_secs"])
+        p.device_telemetry_interval = int(cad["device_telemetry_interval"])
+        if node_info_broadcast_secs is None:
+            p.node_info_broadcast_secs = int(cad["node_info_broadcast_secs"])
+    if node_info_broadcast_secs is not None:
+        p.node_info_broadcast_secs = int(node_info_broadcast_secs)
+    if rebroadcast_mode in ("ALL", "LOCAL_ONLY", "NONE"):
+        p.rebroadcast_mode = rebroadcast_mode
+        if rebroadcast_mode == "NONE":
+            p.secure_rebroadcast_mode = "NONE"
+        elif p.secure_rebroadcast_mode == "NONE":
+            p.secure_rebroadcast_mode = "LOCAL_ONLY"
+    if store_forward_server is not None:
+        p.store_forward_server = bool(store_forward_server)
+    if is_power_saving is not None:
+        p.is_power_saving = bool(is_power_saving)
+        dev_spec = get_device_spec(p)
+        is_esp32 = str(dev_spec.get("mcu") or "").lower() in ("esp32", "esp32s3")
+        if p.is_power_saving and is_esp32:
+            p.wait_bluetooth_secs = p.wait_bluetooth_secs or 60
+            p.ls_secs = p.ls_secs or 300
+            p.min_wake_secs = p.min_wake_secs or 10
+        elif not p.is_power_saving:
+            p.wait_bluetooth_secs = 0
+            p.ls_secs = 0
+            p.min_wake_secs = 0
+    if on_battery_shutdown_after_secs is not None:
+        p.on_battery_shutdown_after_secs = int(on_battery_shutdown_after_secs)
+    if screen_on_secs is not None:
+        p.screen_on_secs = int(screen_on_secs)
+    if led_heartbeat_disabled is not None:
+        p.led_heartbeat_disabled = bool(led_heartbeat_disabled)
     if role:
         p.role = role
+
+    p.compatibility_warnings = evaluate_compatibility(
+        get_device_spec(p),
+        infer_use_case(p),
+        role=p.role,
+        has_gps=p.has_gps,
+        region=region,
+    )
     return p
 
 
 def psk_fingerprint(psk_str: str) -> str:
     """Short SHA-256 fingerprint of a base64 PSK (safe to display/log; not reversible)."""
-    import hashlib
-
     s = (psk_str or "").strip()
     if not s:
         return "none"
@@ -396,7 +403,9 @@ def build_desired_config(
     v4_wifi_ssid: Optional[str] = None,
     v4_wifi_psk: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build structured Meshtastic 2.8 configuration dict for a given hardware profile & mode."""
+    """Build structured Meshtastic 2.8 configuration dict for a given profile & operating mode."""
+    from .device_catalog import device_supports_v4_pins, device_supports_wifi
+
     if profile_key not in blueprint.profiles:
         raise KeyError(f"Unknown hardware profile: {profile_key}")
     p = blueprint.profiles[profile_key]
@@ -405,8 +414,6 @@ def build_desired_config(
 
     preset = blueprint.secure_preset if is_secure else blueprint.public_preset
     rebroadcast = p.secure_rebroadcast_mode if is_secure else p.rebroadcast_mode
-    if p.role in ("CLIENT_MUTE",) and rebroadcast != "NONE":
-        rebroadcast = "ALL"  # mute ignores rebroadcasting regardless
     if p.role == "TAK_TRACKER":
         rebroadcast = "NONE"
 
@@ -422,7 +429,7 @@ def build_desired_config(
                 "psk": blueprint.convoy_psk,
                 "uplink_enabled": False,
                 "downlink_enabled": False,
-                "use_aead": bool(blueprint.use_aead) if is_secure else bool(blueprint.use_aead),
+                "use_aead": bool(blueprint.use_aead),
                 "module_settings": {
                     "position_precision": 32,
                     "is_muted": False,
@@ -462,32 +469,45 @@ def build_desired_config(
             }
         )
 
+    smart_enabled = bool(p.has_gps and not p.fixed_position)
     pos_cfg: Dict[str, Any] = {
         "gps_mode": p.gps_mode,
         "gps_update_interval": p.gps_update_interval,
-        "fixed_position": False,
-        "position_broadcast_smart_enabled": True if p.has_gps else False,
+        "gps_attempt_time": int(p.gps_attempt_time) if p.has_gps else 0,
+        "fixed_position": bool(p.fixed_position),
+        "position_broadcast_smart_enabled": smart_enabled,
         "broadcast_smart_minimum_distance": p.smart_min_dist,
         "broadcast_smart_minimum_interval_secs": p.smart_min_interval,
         "position_broadcast_secs": p.position_broadcast_secs,
         "position_flags": compute_position_flags_mask(),
     }
-    if apply_v4_gps_pins and p.gps_pins:
+    if apply_v4_gps_pins and p.gps_pins and device_supports_v4_pins(p):
         pos_cfg["rx_gpio"] = p.gps_pins.rx_gpio
         pos_cfg["tx_gpio"] = p.gps_pins.tx_gpio
         pos_cfg["gps_en_gpio"] = p.gps_pins.gps_en_gpio
 
-    if profile_key == "lead_v4" or p.hardware_class == "pa_base":
-        wifi_en = blueprint.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
-        wifi_ssid = (blueprint.v4_wifi_ssid if v4_wifi_ssid is None else v4_wifi_ssid).strip()
-        wifi_psk = blueprint.v4_wifi_psk if v4_wifi_psk is None else v4_wifi_psk
+    is_legacy_pa = profile_key == "lead_v4" or p.hardware_class == "pa_base"
+    if device_supports_wifi(p):
+        if v4_wifi_enabled is not None:
+            wifi_en = bool(v4_wifi_enabled)
+        elif p.wifi_enabled_default:
+            wifi_en = True
+        elif is_legacy_pa:
+            wifi_en = bool(blueprint.v4_wifi_enabled)
+        else:
+            wifi_en = False
+
+        raw_ssid = v4_wifi_ssid if v4_wifi_ssid is not None else (p.wifi_ssid or (blueprint.v4_wifi_ssid if is_legacy_pa else ""))
+        raw_psk = v4_wifi_psk if v4_wifi_psk is not None else (p.wifi_psk or (blueprint.v4_wifi_psk if is_legacy_pa else ""))
+        wifi_ssid = (raw_ssid or "").strip()
+        wifi_psk = raw_psk or ""
         net_cfg: Dict[str, Any] = {"wifi_enabled": wifi_en}
         if wifi_ssid:
             net_cfg["wifi_ssid"] = wifi_ssid
         if wifi_psk:
             net_cfg["wifi_psk"] = wifi_psk
     else:
-        net_cfg = {"wifi_enabled": p.wifi_enabled_default}
+        net_cfg = {"wifi_enabled": False}
 
     cfg: Dict[str, Any] = {
         "profile_key": profile_key,
@@ -510,8 +530,17 @@ def build_desired_config(
         "device": {
             "role": p.role,
             "rebroadcast_mode": rebroadcast,
+            "node_info_broadcast_secs": int(p.node_info_broadcast_secs),
+            "led_heartbeat_disabled": bool(p.led_heartbeat_disabled),
         },
         "position": pos_cfg,
+        "power": {
+            "is_power_saving": bool(p.is_power_saving),
+            "on_battery_shutdown_after_secs": int(p.on_battery_shutdown_after_secs),
+            "wait_bluetooth_secs": int(p.wait_bluetooth_secs),
+            "ls_secs": int(p.ls_secs),
+            "min_wake_secs": int(p.min_wake_secs),
+        },
         "display": {
             "screen_on_secs": p.screen_on_secs,
         },
@@ -618,8 +647,18 @@ def audit_node_config(
     profile_key: str,
     mode: Optional[OperatingMode] = None,
 ) -> Dict[str, Any]:
-    """Audit live/exported radio config against Sahara Meshtastic 2.8 rules."""
+    """Audit live/exported radio config against Meshtastic 2.8 convoy rules."""
+    from .device_catalog import (
+        device_supports_wifi,
+        get_device_spec,
+        get_region_defaults,
+        infer_use_case,
+    )
+
     p = blueprint.profiles[profile_key]
+    dev_spec = get_device_spec(p)
+    use_case = infer_use_case(p)
+    reg_info = get_region_defaults(blueprint.region)
     active_mode: OperatingMode = mode or blueprint.mode
     desired = build_desired_config(blueprint, profile_key, active_mode)
     is_secure = active_mode == "offgrid_secure"
@@ -627,6 +666,7 @@ def audit_node_config(
     lora = actual.get("lora") or {}
     dev = actual.get("device") or {}
     pos = actual.get("position") or {}
+    pwr = actual.get("power") or {}
     bt = actual.get("bluetooth") or {}
     ch_list = actual.get("channels") or []
     mods = actual.get("modules") or {}
@@ -677,7 +717,7 @@ def audit_node_config(
             blueprint.channel_num,
             act_slot,
             "pass" if act_slot == blueprint.channel_num else "fail",
-            "Must pin slot 1 on EU_868 LONG_FAST when Ch 0 has a custom name.",
+            f"Pin slot {reg_info['default_slot']} ({reg_info['default_freq_mhz']} MHz) on {blueprint.region} LONG_FAST when Ch 0 has a custom name.",
         )
     )
 
@@ -692,8 +732,6 @@ def audit_node_config(
         and ch0_psk_len == 32
         and ch0_s.get("psk") == blueprint.convoy_psk
     )
-    # Show a short, non-reversible fingerprint so a PSK mismatch between radios is visible
-    # (radios with different Ch 0 PSKs silently cannot decode each other).
     ch0_note = "Private Ch 0 encrypts telemetry, Neighbor Info, and Store & Forward."
     if not ch0_ok and ch0_s.get("name") == blueprint.convoy_channel_name[:11] and ch0_psk_len == 32:
         ch0_note = (
@@ -743,7 +781,6 @@ def audit_node_config(
             and ch1_s.get("psk") == want_pub_psk
             and ch1_ms.get("position_precision") in (0, None)
         )
-        # Name + PSK must match the public mesh or this radio will never see public nodes.
         checks.append(
             _chk(
                 "ch1_public",
@@ -754,7 +791,7 @@ def audit_node_config(
                     f"PSK #{psk_fingerprint(ch1_s.get('psk', ''))}, precision={ch1_ms.get('position_precision')}"
                 ),
                 "pass" if ch1_ok else "fail",
-                "Position precision MUST be 0 on public LongFast; name+PSK must match the public mesh to see public nodes.",
+                "Position precision MUST be 0 on public LongFast; name+PSK must match the public mesh to hear public nodes.",
             )
         )
 
@@ -784,7 +821,7 @@ def audit_node_config(
         )
     )
 
-    # 7. Role & rebroadcast
+    # 7. Role & rebroadcast (audit NONE even on CLIENT_MUTE!)
     act_role = dev.get("role")
     role_note = "Stationary hilltop/camp relay only — do not use in a moving vehicle." if p.role == "ROUTER_LATE" else ""
     checks.append(
@@ -797,9 +834,10 @@ def audit_node_config(
             role_note,
         )
     )
-    if p.role not in ("CLIENT_MUTE",):
-        exp_rb = desired["device"]["rebroadcast_mode"]
+    exp_rb = desired["device"]["rebroadcast_mode"]
+    if p.role not in ("CLIENT_MUTE",) or exp_rb == "NONE":
         act_rb = dev.get("rebroadcast_mode")
+        rb_note = "Rebroadcast NONE stops relay drain on battery/tracker nodes." if exp_rb == "NONE" else ""
         checks.append(
             _chk(
                 "rebroadcast",
@@ -807,6 +845,7 @@ def audit_node_config(
                 exp_rb,
                 act_rb,
                 "pass" if act_rb == exp_rb else "warn",
+                rb_note,
             )
         )
 
@@ -822,7 +861,7 @@ def audit_node_config(
         )
     )
 
-    # 9. GPS mode
+    # 9. GPS mode & optional Fixed Position check
     act_gps = pos.get("gps_mode")
     checks.append(
         _chk(
@@ -831,15 +870,52 @@ def audit_node_config(
             p.gps_mode,
             act_gps,
             "pass" if act_gps == p.gps_mode else "fail",
-            "MeshPocket has no GPS (NOT_PRESENT); V4/T114/Tag should be ENABLED.",
+            "No-GPS boards should use NOT_PRESENT (paired phone GNSS); GPS-equipped boards use ENABLED.",
+        )
+    )
+    if p.fixed_position:
+        act_fixed = bool(pos.get("fixed_position", False))
+        act_smart = bool(pos.get("position_broadcast_smart_enabled", False))
+        checks.append(
+            _chk(
+                "fixed_position",
+                "Stationary Fixed Position",
+                "fixed=true, smart=false",
+                f"fixed={act_fixed}, smart={act_smart}",
+                "pass" if (act_fixed and not act_smart) else "warn",
+                "Stationary solar relays should use Fixed Position to stop continuous GNSS polling.",
+            )
+        )
+
+    # 10. Power Saving Sleep check
+    act_ps = bool(pwr.get("is_power_saving", False))
+    exp_ps = bool(p.is_power_saving)
+    ps_note = (
+        "ESP32 sleep cuts idle draw significantly on battery/solar."
+        if exp_ps
+        else "Sleep OFF keeps BLE/USB/LoRa RX instantly responsive (nRF52840 idles at low mA)."
+    )
+    checks.append(
+        _chk(
+            "power_saving",
+            "Power Saving Sleep",
+            exp_ps,
+            act_ps,
+            "pass" if act_ps == exp_ps else "warn",
+            ps_note,
         )
     )
 
-    # 10. BLE PIN
+    # 11. BLE PIN
     bt_mode = bt.get("mode")
     bt_pin = bt.get("fixed_pin")
     pin_ok = bt_mode == "FIXED_PIN" and bt_pin == blueprint.fixed_ble_pin and bt_pin != 123456
-    strict_pin = p.key == "scout_tag" or p.hardware_class in ("compact_tracker", "solar_relay") or p.screen_on_secs == 0
+    strict_pin = (
+        p.key == "scout_tag"
+        or use_case in ("solar", "standalone_tracker")
+        or p.hardware_class in ("compact_tracker", "solar_relay")
+        or p.screen_on_secs == 0
+    )
     checks.append(
         _chk(
             "ble_pin",
@@ -847,11 +923,11 @@ def audit_node_config(
             f"FIXED_PIN ({blueprint.fixed_ble_pin})",
             f"{bt_mode} ({bt_pin})",
             "pass" if pin_ok else ("fail" if strict_pin else "warn"),
-            "Critical on screenless devices (RAK WisMesh Tag, T1000-E, solar relays) to replace default 123456.",
+            "Critical on screenless or unattended devices (trackers, solar relays) to replace default 123456.",
         )
     )
 
-    # 11. Hardware & tuning-specific checks
+    # 12. Capability & tuning-specific checks
     if p.store_forward_server:
         sf_ok = bool(sf.get("enabled")) and bool(sf.get("is_server"))
         checks.append(
@@ -865,17 +941,19 @@ def audit_node_config(
             )
         )
 
-    if p.key == "lead_v4":
+    if p.key == "lead_v4" or (bool(dev_spec.get("has_external_pa")) and p.tx_power > 0):
         txp = lora.get("tx_power")
-        tx_status = "pass" if (txp is not None and 1 <= txp <= 24) else "warn"
+        tx_cap_max = max(p.tx_power + 2, 24) if p.key == "lead_v4" else p.tx_power + 2
+        tx_cap_max = min(tx_cap_max, int(reg_info["max_erp_dbm"]))
+        tx_status = "pass" if (txp is not None and 1 <= txp <= tx_cap_max) else "warn"
         checks.append(
             _chk(
-                "v4_tx_power",
-                "V4 PA Thermal & ERP Cap",
-                "22–24 dBm",
+                "v4_tx_power" if p.key == "lead_v4" else "tx_power_cap",
+                "External PA Thermal & ERP Cap",
+                f"1–{tx_cap_max} dBm (target {p.tx_power})",
                 f"{txp} dBm",
                 tx_status,
-                "Limits GC1109 PA heat inside hot 4x4 cab & keeps roof-antenna ERP ≤27 dBm.",
+                f"Limits external PA heat and keeps {blueprint.region} ERP ≤{reg_info['max_erp_dbm']} dBm.",
             )
         )
     elif p.tx_power > 0:
@@ -889,46 +967,48 @@ def audit_node_config(
                 f"1–{tx_cap_max} dBm (target {p.tx_power})",
                 f"{txp} dBm",
                 tx_status,
-                "Caps external PA heat and keeps antenna ERP within regional limits.",
+                "Caps transmit power for battery life, thermals, or regional ERP compliance.",
             )
         )
 
-    if p.key == "lead_v4" or (p.hardware_class == "pa_base" and (blueprint.v4_wifi_enabled or p.wifi_enabled_default)):
+    is_legacy_pa = p.key == "lead_v4" or p.hardware_class == "pa_base"
+    if device_supports_wifi(p):
         net = actual.get("network") or {}
         act_wifi = bool(net.get("wifi_enabled", False))
         act_ssid = str(net.get("wifi_ssid") or "")
-        exp_wifi = bool(blueprint.v4_wifi_enabled)
-        exp_ssid = (blueprint.v4_wifi_ssid or "").strip()
-        if exp_wifi:
-            if not act_wifi:
-                wifi_status = "fail"
-                wifi_note = "Blueprint expects V4 Wi-Fi ON for TCP access / rangetest.csv pull."
-            elif exp_ssid and act_ssid and act_ssid != exp_ssid:
-                wifi_status = "warn"
-                wifi_note = f"Wi-Fi is ON, but saved SSID '{act_ssid}' differs from blueprint '{exp_ssid}'."
+        exp_wifi = bool(p.wifi_enabled_default or (blueprint.v4_wifi_enabled if is_legacy_pa else False))
+        exp_ssid = (p.wifi_ssid or (blueprint.v4_wifi_ssid if is_legacy_pa else "")).strip()
+        if is_legacy_pa or exp_wifi or act_wifi:
+            if exp_wifi:
+                if not act_wifi:
+                    wifi_status = "fail"
+                    wifi_note = "Profile expects Wi-Fi ON for TCP access / rangetest.csv pull."
+                elif exp_ssid and act_ssid and act_ssid != exp_ssid:
+                    wifi_status = "warn"
+                    wifi_note = f"Wi-Fi is ON, but saved SSID '{act_ssid}' differs from expected '{exp_ssid}'."
+                else:
+                    wifi_status = "pass"
+                    wifi_note = "Wi-Fi is ON (note: disables BLE on ESP32)."
+                exp_label = f"ON ({exp_ssid})" if exp_ssid else "ON"
             else:
-                wifi_status = "pass"
-                wifi_note = "Wi-Fi is ON (note: disables BLE on ESP32-S3)."
-            exp_label = f"ON ({exp_ssid})" if exp_ssid else "ON"
-        else:
-            if not act_wifi:
-                wifi_status = "pass"
-                wifi_note = "Wi-Fi OFF saves cab heat & keeps BLE active while driving."
-            else:
-                wifi_status = "warn"
-                wifi_note = "Wi-Fi is ON (disables BLE on ESP32-S3). Tick 'Enable / Keep V4 Wi-Fi ON' in Fleet Setup to opt in."
-            exp_label = "OFF"
-        act_label = f"ON ({act_ssid})" if (act_wifi and act_ssid) else ("ON" if act_wifi else "OFF")
-        checks.append(
-            _chk(
-                "v4_wifi",
-                "V4 Wi-Fi / TCP Access",
-                exp_label,
-                act_label,
-                wifi_status,
-                wifi_note,
+                if not act_wifi:
+                    wifi_status = "pass"
+                    wifi_note = "Wi-Fi OFF saves heat/power & keeps BLE active while mobile."
+                else:
+                    wifi_status = "warn"
+                    wifi_note = "Wi-Fi is ON (disables BLE & adds draw on ESP32). Opt in via Fleet Setup if using TCP."
+                exp_label = "OFF"
+            act_label = f"ON ({act_ssid})" if (act_wifi and act_ssid) else ("ON" if act_wifi else "OFF")
+            checks.append(
+                _chk(
+                    "v4_wifi",
+                    "Wi-Fi / TCP Access",
+                    exp_label,
+                    act_label,
+                    wifi_status,
+                    wifi_note,
+                )
             )
-        )
 
     if p.neighbor_info_lora:
         ni_ok = bool(ni.get("enabled")) and bool(ni.get("transmit_over_lora"))
@@ -939,23 +1019,11 @@ def audit_node_config(
                 True,
                 ni_ok,
                 "pass" if ni_ok else "warn",
-                "Builds 0-hop SNR link matrix between vehicles.",
+                "Builds 0-hop SNR link matrix between convoy nodes.",
             )
         )
 
-    if p.key == "scout_tag":
-        rx_boost = lora.get("sx126x_rx_boosted_gain")
-        checks.append(
-            _chk(
-                "tag_rx_boost",
-                "RAK Tag Battery Tuning (RX Boost)",
-                False,
-                rx_boost,
-                "pass" if rx_boost is False else "warn",
-                "Keeping RX boost OFF maximizes 1000 mAh Tag battery life.",
-            )
-        )
-    elif p.rx_boosted_gain is False:
+    if p.rx_boosted_gain is False and bool(dev_spec.get("supports_rx_boost", True)):
         rx_boost = lora.get("sx126x_rx_boosted_gain")
         checks.append(
             _chk(
@@ -965,6 +1033,18 @@ def audit_node_config(
                 rx_boost,
                 "pass" if rx_boost is False else "warn",
                 "Keeping SX126x RX boosted gain OFF reduces idle draw on compact batteries.",
+            )
+        )
+    elif p.key == "scout_tag":
+        rx_boost = lora.get("sx126x_rx_boosted_gain")
+        checks.append(
+            _chk(
+                "tag_rx_boost",
+                "RAK Tag Battery Tuning (RX Boost)",
+                False,
+                rx_boost,
+                "pass" if rx_boost is False else "warn",
+                "Keeping RX boost OFF maximizes 1000 mAh Tag battery life.",
             )
         )
 
@@ -987,21 +1067,26 @@ def audit_node_config(
 # Write-verification diff: which sections did the radio NOT keep?
 # ---------------------------------------------------------------------------
 
-# Fields we actively manage and can reliably read back with the installed SDK.
-# (tx_power is deliberately excluded: 0 = "region max" and firmware substitutes its own value;
-#  the 2.8 'tak' module is excluded: the pinned SDK wheel cannot read it back.)
 _DIFF_FIELDS: Dict[str, Tuple[str, ...]] = {
     "lora": ("region", "use_preset", "modem_preset", "channel_num", "hop_limit", "sx126x_rx_boosted_gain", "ignore_mqtt", "config_ok_to_mqtt"),
-    "device": ("role", "rebroadcast_mode"),
+    "device": ("role", "rebroadcast_mode", "node_info_broadcast_secs", "led_heartbeat_disabled"),
     "position": (
         "gps_mode",
         "gps_update_interval",
+        "gps_attempt_time",
         "fixed_position",
         "position_broadcast_smart_enabled",
         "broadcast_smart_minimum_distance",
         "broadcast_smart_minimum_interval_secs",
         "position_broadcast_secs",
         "position_flags",
+    ),
+    "power": (
+        "is_power_saving",
+        "on_battery_shutdown_after_secs",
+        "wait_bluetooth_secs",
+        "ls_secs",
+        "min_wake_secs",
     ),
     "display": ("screen_on_secs",),
     "bluetooth": ("enabled", "mode", "fixed_pin"),
@@ -1026,11 +1111,7 @@ def _same_value(want: Any, got: Any) -> bool:
 
 
 def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a patch (same shape as a desired config) containing only the parts the radio did not keep.
-
-    ``actual`` MUST come from a fresh read of the radio (after a reconnect), never from the SDK's
-    in-memory copy that we just mutated ourselves. An empty dict means everything stuck.
-    """
+    """Return a patch containing only the parts the radio did not keep after a fresh read."""
     patch: Dict[str, Any] = {}
 
     if desired.get("owner") and (actual.get("owner") != desired.get("owner") or actual.get("owner_short") != desired.get("owner_short")):
@@ -1043,7 +1124,6 @@ def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> 
             continue
         got_sec = actual.get(section) or {}
         check_fields = list(fields)
-        # Optional GPS pin overrides (Heltec V4) are only compared when requested.
         if section == "position":
             check_fields += [f for f in ("rx_gpio", "tx_gpio", "gps_en_gpio") if f in want_sec and want_sec.get(f)]
         if section == "network" and want_sec.get("wifi_ssid"):

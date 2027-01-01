@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .database import MeshDatabase, bearing_deg, haversine_m, utc_now_iso
-from .profiles import build_desired_config, generate_psk_b64
+from .profiles import build_desired_config, generate_psk_b64, sahara_starter_profiles
 from .models import FleetBlueprint, OperatingMode
 
 # Real Moroccan Sahara expedition corridor: Merzouga (Erg Chebbi) -> Taouz -> Ouzina -> Tafraoute -> Zagora -> M'Hamid -> Erg Chigaga
@@ -151,8 +151,19 @@ class SaharaSimulator:
         }
         self._init_nodes()
 
+    def _sim_blueprint(self, bp: FleetBlueprint) -> FleetBlueprint:
+        if all(m["profile_key"] in bp.profiles for m in DEMO_NODES_META):
+            return bp
+        merged = bp.model_copy(deep=True)
+        starter = sahara_starter_profiles(bp.region)
+        for m in DEMO_NODES_META:
+            pkey = m["profile_key"]
+            if pkey not in merged.profiles and pkey in starter:
+                merged.profiles[pkey] = starter[pkey]
+        return merged
+
     def _init_nodes(self) -> None:
-        bp = self.get_blueprint()
+        bp = self._sim_blueprint(self.get_blueprint())
         for m in DEMO_NODES_META:
             pkey = m["profile_key"]
             cfg = build_desired_config(bp, pkey, bp.mode)
@@ -636,8 +647,10 @@ class SaharaSimulator:
                 "owner": "Meshtastic",
                 "owner_short": "MSH",
                 "lora": {"region": "UNSET", "modem_preset": "LONG_FAST", "channel_num": 0, "hop_limit": 3, "tx_power": 0, "ignore_mqtt": False, "config_ok_to_mqtt": False},
-                "device": {"role": "CLIENT", "rebroadcast_mode": "ALL"},
-                "position": {"gps_mode": "ENABLED", "position_flags": 0},
+                "device": {"role": "CLIENT", "rebroadcast_mode": "ALL", "node_info_broadcast_secs": 10800, "led_heartbeat_disabled": False},
+                "position": {"gps_mode": "ENABLED", "position_flags": 0, "fixed_position": False, "gps_attempt_time": 900},
+                "power": {"is_power_saving": False, "on_battery_shutdown_after_secs": 0, "wait_bluetooth_secs": 0, "ls_secs": 0, "min_wake_secs": 0},
+                "display": {"screen_on_secs": 60},
                 "bluetooth": {"enabled": True, "mode": "FIXED_PIN", "fixed_pin": 123456},
                 "security": {
                     "public_key": generate_psk_b64() if wipe_keys else old_meta["public_key"],
@@ -668,6 +681,7 @@ class SaharaSimulator:
                     temp_bp.public_preset = preset  # type: ignore[assignment]
             if use_aead is not None:
                 temp_bp.use_aead = use_aead
+            temp_bp = self._sim_blueprint(temp_bp)
             cfg = build_desired_config(temp_bp, meta["profile_key"], mode)
             cfg["security"]["public_key"] = meta["public_key"]
             cfg["security"]["private_key"] = meta["private_key"]

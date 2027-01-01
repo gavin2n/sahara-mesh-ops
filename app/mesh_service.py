@@ -579,7 +579,7 @@ class RadioManager:
             self.disconnect(silent=True)
             self._last_error = ""
             target_label = (
-                "Sahara 5-Radio Simulator"
+                "5-Radio Convoy Demo Simulator"
                 if transport == "demo"
                 else (port or "auto-serial" if transport == "serial" else (f"{host}:{tcp_port}" if transport == "tcp" else (ble_address or "auto-ble")))
             )
@@ -593,11 +593,11 @@ class RadioManager:
                 ],
             )
             if transport == "demo":
-                self._step_start("open", "Starting 5-radio Sahara simulator")
+                self._step_start("open", "Starting 5-radio convoy demo simulator")
                 self.simulator = SaharaSimulator(self.db, self.get_blueprint, self._emit)
                 self.simulator.start()
                 self._step_done("open", "done", "Simulator thread started")
-                self._step_start("handshake", "Seeding Merzouga → Erg Chigaga fleet")
+                self._step_start("handshake", "Seeding convoy demo fleet")
                 self.transport = "demo"
                 self.connection_target = target_label
                 self.connected_at = utc_now_iso()
@@ -1132,10 +1132,13 @@ class RadioManager:
                 "device": {
                     "role": _enum_name(config_pb2.Config.DeviceConfig.Role, lc.device.role),
                     "rebroadcast_mode": _enum_name(config_pb2.Config.DeviceConfig.RebroadcastMode, lc.device.rebroadcast_mode),
+                    "node_info_broadcast_secs": int(getattr(lc.device, "node_info_broadcast_secs", 0) or 0),
+                    "led_heartbeat_disabled": bool(getattr(lc.device, "led_heartbeat_disabled", False)),
                 },
                 "position": {
                     "gps_mode": _enum_name(config_pb2.Config.PositionConfig.GpsMode, lc.position.gps_mode),
                     "gps_update_interval": int(lc.position.gps_update_interval),
+                    "gps_attempt_time": int(getattr(lc.position, "gps_attempt_time", 0) or 0),
                     "fixed_position": bool(lc.position.fixed_position),
                     "position_broadcast_smart_enabled": bool(lc.position.position_broadcast_smart_enabled),
                     "broadcast_smart_minimum_distance": int(lc.position.broadcast_smart_minimum_distance),
@@ -1145,6 +1148,13 @@ class RadioManager:
                     "rx_gpio": int(lc.position.rx_gpio),
                     "tx_gpio": int(lc.position.tx_gpio),
                     "gps_en_gpio": int(lc.position.gps_en_gpio),
+                },
+                "power": {
+                    "is_power_saving": bool(getattr(lc.power, "is_power_saving", False)) if hasattr(lc, "power") else False,
+                    "on_battery_shutdown_after_secs": int(getattr(lc.power, "on_battery_shutdown_after_secs", 0) or 0) if hasattr(lc, "power") else 0,
+                    "wait_bluetooth_secs": int(getattr(lc.power, "wait_bluetooth_secs", 0) or 0) if hasattr(lc, "power") else 0,
+                    "ls_secs": int(getattr(lc.power, "ls_secs", 0) or 0) if hasattr(lc, "power") else 0,
+                    "min_wake_secs": int(getattr(lc.power, "min_wake_secs", 0) or 0) if hasattr(lc, "power") else 0,
                 },
                 "display": {
                     "screen_on_secs": int(lc.display.screen_on_secs),
@@ -1223,7 +1233,7 @@ class RadioManager:
                 ("cfg_lora", ("lora",)),
                 ("cfg_device", ("device",)),
                 ("cfg_position", ("position",)),
-                ("cfg_system", ("display", "bluetooth", "network", "security")),
+                ("cfg_system", ("power", "display", "bluetooth", "network", "security")),
             ]
             for step_key, sec_names in section_groups:
                 present = [s for s in sec_names if isinstance(cfg.get(s), dict) and (simulated or (lc is not None and hasattr(lc, s)))]
@@ -1474,16 +1484,25 @@ class RadioManager:
         v4_wifi_ssid: Optional[str] = None,
         v4_wifi_psk: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from .device_catalog import device_supports_wifi
+
         bp = self.get_blueprint()
-        is_pa_base = profile_key == "lead_v4" or (
-            profile_key in bp.profiles and bp.profiles[profile_key].hardware_class == "pa_base"
-        )
-        if self.transport == "tcp" and is_pa_base:
-            effective_wifi = bp.v4_wifi_enabled if v4_wifi_enabled is None else bool(v4_wifi_enabled)
+        prof = bp.profiles.get(req_key := profile_key)
+        supports_wifi = (prof is not None and device_supports_wifi(prof)) or profile_key == "lead_v4"
+        is_legacy_pa = profile_key == "lead_v4" or (prof is not None and prof.hardware_class == "pa_base")
+        if self.transport == "tcp" and supports_wifi:
+            if v4_wifi_enabled is not None:
+                effective_wifi = bool(v4_wifi_enabled)
+            elif prof is not None and prof.wifi_enabled_default:
+                effective_wifi = True
+            elif is_legacy_pa:
+                effective_wifi = bool(bp.v4_wifi_enabled)
+            else:
+                effective_wifi = False
             if not effective_wifi:
                 err_msg = (
-                    "Connected over Wi-Fi/TCP — refusing to disable V4 Wi-Fi and drop your session. "
-                    "Tick 'Enable / Keep V4 Wi-Fi ON' in Fleet Setup, or switch to USB Serial to turn Wi-Fi off."
+                    "Connected over Wi-Fi/TCP — refusing to disable Wi-Fi and drop your session. "
+                    "Tick 'Enable / Keep Wi-Fi ON' in Fleet Setup, or switch to USB Serial to turn Wi-Fi off."
                 )
                 self.log_op("error", "preflight", err_msg)
                 raise ValueError(err_msg)
@@ -1496,7 +1515,7 @@ class RadioManager:
             ("cfg_lora", "LoRa"),
             ("cfg_device", "Device Role"),
             ("cfg_position", "GNSS / Pos"),
-            ("cfg_system", "BLE / Wi-Fi / Keys"),
+            ("cfg_system", "Power / BLE / Wi-Fi / Keys"),
             ("cfg_modules", "Modules"),
             ("channels", "Channels"),
         ]
@@ -1559,17 +1578,22 @@ class RadioManager:
                 else:
                     self._step_done("reboot", "done", "Config re-read from the radio matches")
 
-            if self.transport == "tcp" and is_pa_base:
+            if self.transport == "tcp" and supports_wifi:
                 note = "Provisioned over Wi-Fi/TCP: device may reboot briefly after committing settings."
                 notes.append(note)
                 self.log_op("info", "provision", note)
 
             audit_bp = bp.model_copy(deep=True)
-            if is_pa_base:
+            if supports_wifi and req_key in audit_bp.profiles:
+                audit_prof = audit_bp.profiles[req_key]
                 if v4_wifi_enabled is not None:
-                    audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
+                    audit_prof.wifi_enabled_default = bool(v4_wifi_enabled)
+                    if is_legacy_pa:
+                        audit_bp.v4_wifi_enabled = bool(v4_wifi_enabled)
                 if v4_wifi_ssid and v4_wifi_ssid.strip():
-                    audit_bp.v4_wifi_ssid = v4_wifi_ssid.strip()
+                    audit_prof.wifi_ssid = v4_wifi_ssid.strip()
+                    if is_legacy_pa:
+                        audit_bp.v4_wifi_ssid = v4_wifi_ssid.strip()
 
             self._step_start("verify", "Reading back config & running Meshtastic 2.8 Audit")
             actual = self.export_current_config()

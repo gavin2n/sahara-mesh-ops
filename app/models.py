@@ -1,4 +1,4 @@
-"""Pydantic models for Sahara Mesh Ops API and configuration blueprints."""
+"""Pydantic models for Convoy Mesh Ops API and configuration blueprints."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 
 OperatingMode = Literal["public_convoy", "offgrid_secure"]
+CadenceKey = Literal["normal", "battery_saver", "solar_stationary"]
 ModemPreset = Literal[
     "LONG_FAST",
     "MEDIUM_FAST",
@@ -29,6 +30,8 @@ class NodeProfile(BaseModel):
     label: str
     hw_summary: str
     vehicle_role: str
+    device_id: str = ""
+    use_case: str = ""
     hardware_class: str = ""
     role_preset: str = ""
     cadence: str = "normal"
@@ -41,11 +44,20 @@ class NodeProfile(BaseModel):
     rx_boosted_gain: bool = True
     has_gps: bool = True
     gps_mode: str = "ENABLED"
+    fixed_position: bool = False
     gps_update_interval: int = 30
+    gps_attempt_time: int = 120
     smart_min_dist: int = 100
     smart_min_interval: int = 30
     position_broadcast_secs: int = 900
     device_telemetry_interval: int = 1800
+    node_info_broadcast_secs: int = 10800
+    led_heartbeat_disabled: bool = False
+    is_power_saving: bool = False
+    on_battery_shutdown_after_secs: int = 0
+    wait_bluetooth_secs: int = 0
+    ls_secs: int = 0
+    min_wake_secs: int = 0
     neighbor_info_lora: bool = False
     neighbor_info_interval: int = 14400
     store_forward_server: bool = False
@@ -57,6 +69,8 @@ class NodeProfile(BaseModel):
     tak_team: str = "Blue"
     screen_on_secs: int = 60
     wifi_enabled_default: bool = False
+    wifi_ssid: str = ""
+    wifi_psk: str = ""
     range_test_supported: bool = False
     gps_pins: Optional[GpsPinConfig] = None
     favorite_other_convoy_nodes: bool = False
@@ -65,6 +79,7 @@ class NodeProfile(BaseModel):
     last_verified_at: str = ""
     last_audit_ready: Optional[bool] = None
     advisories: List[str] = Field(default_factory=list)
+    compatibility_warnings: List[str] = Field(default_factory=list)
 
 
 class FleetBlueprint(BaseModel):
@@ -74,7 +89,7 @@ class FleetBlueprint(BaseModel):
     convoy_psk: str = ""
     public_channel_name: str = Field(default="LongFast", min_length=1, max_length=11)
     public_psk: str = "AQ=="
-    channel_num: int = Field(default=1, ge=0, le=32)
+    channel_num: int = Field(default=1, ge=0, le=104)
     hop_limit: int = Field(default=3, ge=1, le=7)
     public_preset: ModemPreset = "LONG_FAST"
     secure_preset: ModemPreset = "LONG_FAST"
@@ -110,6 +125,8 @@ class ProvisionRequest(BaseModel):
     v4_wifi_enabled: Optional[bool] = None
     v4_wifi_ssid: Optional[str] = None
     v4_wifi_psk: Optional[str] = None
+    device_id: Optional[str] = None
+    use_case: Optional[str] = None
     hardware_class: Optional[str] = None
     role_preset: Optional[str] = None
     role: Optional[str] = None
@@ -117,37 +134,64 @@ class ProvisionRequest(BaseModel):
     tx_power: Optional[int] = Field(default=None, ge=0, le=30)
     rx_boosted_gain: Optional[bool] = None
     has_gps: Optional[bool] = None
-    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    fixed_position: Optional[bool] = None
+    gps_attempt_time: Optional[int] = Field(default=None, ge=0, le=3600)
+    cadence: Optional[CadenceKey] = None
     store_forward_server: Optional[bool] = None
+    is_power_saving: Optional[bool] = None
+    on_battery_shutdown_after_secs: Optional[int] = Field(default=None, ge=0, le=86400)
+    screen_on_secs: Optional[int] = Field(default=None, ge=0, le=3600)
+    led_heartbeat_disabled: Optional[bool] = None
+    node_info_broadcast_secs: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
 class ProfileCreateRequest(BaseModel):
     key: Optional[str] = None
     label: Optional[str] = None
+    device_id: Optional[str] = None
+    use_case: Optional[str] = None
     hardware_class: str = "gps_handheld"
     role_preset: Optional[str] = None
+    role: Optional[str] = None
     long_name: Optional[str] = Field(default=None, max_length=24)
     short_name: Optional[str] = Field(default=None, max_length=4)
     tx_power: Optional[int] = Field(default=None, ge=0, le=30)
     rx_boosted_gain: Optional[bool] = None
     has_gps: Optional[bool] = None
-    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    fixed_position: Optional[bool] = None
+    gps_attempt_time: Optional[int] = Field(default=None, ge=0, le=3600)
+    cadence: Optional[CadenceKey] = None
     rebroadcast_mode: Optional[Literal["ALL", "LOCAL_ONLY", "NONE"]] = None
     store_forward_server: Optional[bool] = None
+    is_power_saving: Optional[bool] = None
+    on_battery_shutdown_after_secs: Optional[int] = Field(default=None, ge=0, le=86400)
+    screen_on_secs: Optional[int] = Field(default=None, ge=0, le=3600)
+    led_heartbeat_disabled: Optional[bool] = None
+    node_info_broadcast_secs: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
 class ProfileUpdateRequest(BaseModel):
     label: Optional[str] = None
+    device_id: Optional[str] = None
+    use_case: Optional[str] = None
     hardware_class: Optional[str] = None
     role_preset: Optional[str] = None
+    role: Optional[str] = None
     long_name: Optional[str] = Field(default=None, max_length=24)
     short_name: Optional[str] = Field(default=None, max_length=4)
     tx_power: Optional[int] = Field(default=None, ge=0, le=30)
     rx_boosted_gain: Optional[bool] = None
     has_gps: Optional[bool] = None
-    cadence: Optional[Literal["normal", "battery_saver"]] = None
+    fixed_position: Optional[bool] = None
+    gps_attempt_time: Optional[int] = Field(default=None, ge=0, le=3600)
+    cadence: Optional[CadenceKey] = None
     rebroadcast_mode: Optional[Literal["ALL", "LOCAL_ONLY", "NONE"]] = None
     store_forward_server: Optional[bool] = None
+    is_power_saving: Optional[bool] = None
+    on_battery_shutdown_after_secs: Optional[int] = Field(default=None, ge=0, le=86400)
+    screen_on_secs: Optional[int] = Field(default=None, ge=0, le=3600)
+    led_heartbeat_disabled: Optional[bool] = None
+    node_info_broadcast_secs: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
 class AuditRequest(BaseModel):
