@@ -5,7 +5,9 @@ import csv
 import io
 import json
 import math
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -391,12 +393,12 @@ class MeshDatabase:
         with self._lock:
             if node_id:
                 rows = self._conn.execute(
-                    "SELECT * FROM positions WHERE node_id = ? ORDER BY id ASC LIMIT ?",
+                    "SELECT * FROM (SELECT * FROM positions WHERE node_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
                     (node_id, limit),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM positions ORDER BY id ASC LIMIT ?", (limit,)
+                    "SELECT * FROM (SELECT * FROM positions ORDER BY id DESC LIMIT ?) ORDER BY id ASC", (limit,)
                 ).fetchall()
             return [dict(r) for r in rows]
 
@@ -607,7 +609,28 @@ class MeshDatabase:
                 ])
         return buf.getvalue()
 
-    def export_gpx(self) -> str:
+    def export_sqlite_snapshot(self) -> Path:
+        """Write a consistent single-file copy of the DB (includes uncheckpointed WAL frames).
+
+        Returns the temp file path; the caller is responsible for deleting it.
+        """
+        fd, tmp_name = tempfile.mkstemp(prefix="sahara_export_", suffix=".db")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with self._lock:
+                dest = sqlite3.connect(str(tmp_path))
+                try:
+                    self._conn.backup(dest)
+                    dest.execute("PRAGMA journal_mode=DELETE;")
+                finally:
+                    dest.close()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path
+
+    def export_gpx(self, limit: int = 10000) -> str:
         gpx = ET.Element(
             "gpx",
             {
@@ -632,7 +655,7 @@ class MeshDatabase:
                     f"SNR={n.get('snr')}dB HW={n.get('hw_model')}"
                 )
 
-        positions = self.get_positions(limit=10000)
+        positions = self.get_positions(limit=limit)
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for p in positions:
             grouped.setdefault(p["node_id"], []).append(p)
@@ -650,7 +673,7 @@ class MeshDatabase:
 
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(gpx, encoding="unicode")
 
-    def export_kml(self) -> str:
+    def export_kml(self, limit: int = 10000) -> str:
         """ATAK and Google Earth ready KML with color-coded convoy tracks."""
         colors = [
             "ff20a8e0",  # amber-blue AABBGGRR
@@ -671,7 +694,7 @@ class MeshDatabase:
             ET.SubElement(ls, "color").text = colors[idx % len(colors)]
             ET.SubElement(ls, "width").text = "3"
 
-        positions = self.get_positions(limit=10000)
+        positions = self.get_positions(limit=limit)
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for p in positions:
             grouped.setdefault(p["node_id"], []).append(p)

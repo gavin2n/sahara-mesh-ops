@@ -15,6 +15,7 @@ import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import re
 
@@ -1049,10 +1050,12 @@ def create_app(
                 headers={"Content-Disposition": 'attachment; filename="sahara_convoy.kml"'},
             )
         if kind == "sqlite":
+            snapshot = db.export_sqlite_snapshot()
             return FileResponse(
-                path=str(db.db_path),
+                path=str(snapshot),
                 filename="sahara_mesh_ops.db",
                 media_type="application/octet-stream",
+                background=BackgroundTask(snapshot.unlink, missing_ok=True),
             )
         raise HTTPException(status_code=404, detail=f"Unknown export kind: {kind}")
 

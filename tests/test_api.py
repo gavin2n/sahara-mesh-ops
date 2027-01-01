@@ -66,6 +66,38 @@ def test_api_end_to_end_demo(tmp_path: Path):
         assert "Convoy Mesh Ops" in idx.text
 
 
+def test_sqlite_export_includes_uncheckpointed_wal_rows(tmp_path: Path):
+    import sqlite3
+
+    app = create_app(start_demo=False, data_dir=tmp_path)
+    db = app.state.db
+    for i in range(25):
+        db.log_position({
+            "node_id": "!wal00001",
+            "lat": 31.0 + i * 0.001,
+            "lon": -4.0,
+            "ts": f"2026-01-01T00:00:{i:02d}+00:00",
+        })
+
+    # Writes must still be pending in the -wal file (not checkpointed into the main .db)
+    wal_path = Path(str(db.db_path) + "-wal")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+
+    with TestClient(app) as client:
+        r = client.get("/api/exports/sqlite")
+    assert r.status_code == 200
+
+    exported = tmp_path / "exported.db"
+    exported.write_bytes(r.content)
+    conn = sqlite3.connect(str(exported))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        (count,) = conn.execute("SELECT COUNT(*) FROM positions").fetchone()
+    finally:
+        conn.close()
+    assert count == 25
+
+
 def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
     from app.database import MeshDatabase
     from app.device_catalog import compose_node_profile
