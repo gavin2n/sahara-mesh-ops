@@ -54,7 +54,10 @@ def _json_default(obj: Any) -> str:
 class MeshDatabase:
     """WAL-backed SQLite store with append-only daily JSONL logging."""
 
-    def __init__(self, db_path: Optional[Path] = None, logs_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self, db_path: Optional[Path] = None, logs_dir: Optional[Path] = None, is_demo: bool = False
+    ) -> None:
+        self.is_demo = is_demo
         self.db_path = Path(db_path) if db_path else DEFAULT_DATA_DIR / "sahara_mesh_ops.db"
         self.logs_dir = Path(logs_dir) if logs_dir else DEFAULT_DATA_DIR / "logs"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +203,10 @@ class MeshDatabase:
         with self._lock:
             self._conn.close()
 
-    def clear_demo_data(self) -> None:
+    def clear_demo_data(self) -> bool:
+        """Empty every table of a demo database. A real-log database is never touched (returns False)."""
+        if not self.is_demo:
+            return False
         with self._lock:
             for tbl in (
                 "nodes",
@@ -213,6 +219,7 @@ class MeshDatabase:
             ):
                 self._conn.execute(f"DELETE FROM {tbl}")
             self._conn.commit()
+        return True
 
     def _append_jsonl(self, record: Dict[str, Any]) -> None:
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")

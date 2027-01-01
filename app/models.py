@@ -1,8 +1,11 @@
 """Pydantic models for Convoy Mesh Ops API and configuration blueprints."""
 from __future__ import annotations
 
+import base64
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+
+from meshtastic.protobuf import config_pb2
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 OperatingMode = Literal["public_convoy", "offgrid_secure"]
@@ -83,6 +86,9 @@ class NodeProfile(BaseModel):
 
 
 class FleetBlueprint(BaseModel):
+    # Keeps rejected keys out of validation error strings.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     region: str = "EU_868"
     mode: OperatingMode = "public_convoy"
     convoy_channel_name: str = Field(default="Convoy", min_length=1, max_length=11)
@@ -103,6 +109,31 @@ class FleetBlueprint(BaseModel):
     v4_wifi_ssid: str = Field(default="", max_length=32)
     v4_wifi_psk: str = Field(default="", max_length=64)
     profiles: Dict[str, NodeProfile] = Field(default_factory=dict)
+
+    @field_validator("region")
+    @classmethod
+    def _check_region(cls, value: str) -> str:
+        known = config_pb2.Config.LoRaConfig.RegionCode.DESCRIPTOR.values_by_name
+        if value == "UNSET" or value not in known:
+            raise ValueError(f"Unknown or unset LoRa region: {value!r}")
+        return value
+
+    @field_validator("convoy_psk", "public_psk")
+    @classmethod
+    def _check_psk(cls, value: str, info: Any) -> str:
+        # Never include the key itself in an error message.
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except ValueError:
+            raise ValueError(f"{info.field_name} must be valid base64") from None
+        allowed = (16, 32) if info.field_name == "convoy_psk" else (1, 16, 32)
+        if len(raw) not in allowed:
+            sizes = ", ".join(str(n) for n in allowed)
+            raise ValueError(f"{info.field_name} must decode to {sizes} bytes, got {len(raw)}")
+        return base64.b64encode(raw).decode("ascii")
 
 
 class ConnectionRequest(BaseModel):

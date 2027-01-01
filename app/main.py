@@ -179,9 +179,15 @@ def create_app(
     )
     hosts = list(allowed_hosts or []) + os.environ.get("SAHARA_ALLOWED_HOSTS", "").split(",")
     db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
+    demo_db = MeshDatabase(
+        db_path=(data_dir or DATA_DIR) / "demo_mesh.db",
+        logs_dir=(data_dir or DATA_DIR) / "logs" / "demo",
+        is_demo=True,
+    )
     ws_hub = WebSocketHub()
     radio = RadioManager(
         db=db,
+        demo_db=demo_db,
         blueprint_getter=lambda: blueprint_holder["bp"],
         event_cb=ws_hub.broadcast_threadsafe,
         backups_dir=backups_dir,
@@ -196,11 +202,12 @@ def create_app(
         ws_hub.bind_loop(asyncio.get_running_loop())
         ensure_starter_mbtiles(tiles_dir=tiles_dir)
         if start_demo:
-            radio.connect("demo")
+            await asyncio.to_thread(radio.connect, "demo")
         yield
         tile_dl.cancel()
-        radio.disconnect()
+        await asyncio.to_thread(radio.disconnect)
         db.close()
+        demo_db.close()
 
     app = FastAPI(title="Convoy Mesh Ops", version="1.2.0", lifespan=lifespan)
 
@@ -217,6 +224,7 @@ def create_app(
 
     app.state.auth_token = token
     app.state.db = db
+    app.state.demo_db = demo_db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
     app.state.bp_path = bp_path
@@ -259,9 +267,10 @@ def create_app(
         return {"ports": list_serial_ports()}
 
     @app.post("/api/connect")
-    def api_connect(req: ConnectionRequest) -> Dict[str, Any]:
+    async def api_connect(req: ConnectionRequest) -> Dict[str, Any]:
         try:
-            return radio.connect(
+            return await asyncio.to_thread(
+                radio.connect,
                 transport=req.transport,
                 port=req.port,
                 host=req.host,
@@ -280,7 +289,7 @@ def create_app(
 
     @app.get("/api/nodes")
     def api_nodes() -> Dict[str, Any]:
-        return {"nodes": db.get_nodes()}
+        return {"nodes": radio.db.get_nodes()}
 
     @app.get("/api/packets")
     def api_packets(
@@ -290,27 +299,27 @@ def create_app(
         node_id: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return {"packets": db.get_packets(limit=limit, portnum=portnum, channel=channel, node_id=node_id, search=search)}
+        return {"packets": radio.db.get_packets(limit=limit, portnum=portnum, channel=channel, node_id=node_id, search=search)}
 
     @app.get("/api/positions")
     def api_positions(node_id: Optional[str] = None, limit: int = Query(2000, ge=1, le=10000)) -> Dict[str, Any]:
-        return {"positions": db.get_positions(node_id=node_id, limit=limit)}
+        return {"positions": radio.db.get_positions(node_id=node_id, limit=limit)}
 
     @app.get("/api/telemetry")
     def api_telemetry(node_id: Optional[str] = None, limit: int = Query(300, ge=1, le=2000)) -> Dict[str, Any]:
-        return {"telemetry": db.get_telemetry(node_id=node_id, limit=limit)}
+        return {"telemetry": radio.db.get_telemetry(node_id=node_id, limit=limit)}
 
     @app.get("/api/neighbors")
     def api_neighbors() -> Dict[str, Any]:
-        return {"neighbors": db.get_latest_neighbors()}
+        return {"neighbors": radio.db.get_latest_neighbors()}
 
     @app.get("/api/traceroutes")
     def api_traceroutes(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
-        return {"traceroutes": db.get_traceroutes(limit=limit)}
+        return {"traceroutes": radio.db.get_traceroutes(limit=limit)}
 
     @app.get("/api/range-points")
     def api_range_points(limit: int = Query(2000, ge=1, le=10000)) -> Dict[str, Any]:
-        return {"range_points": db.get_range_points(limit=limit)}
+        return {"range_points": radio.db.get_range_points(limit=limit)}
 
     # ---------------- Blueprint & QR ----------------
 
@@ -408,8 +417,9 @@ def create_app(
         prof = bp.profiles[profile_key]
         prof.bound_node_id = nid
         prof.bound_public_key_sha256 = sha256_short(local.get("public_key") or "")
-        prof.last_verified_at = utc_now_iso()
-        prof.last_audit_ready = bool(audit.get("ready"))
+        verified = audit.get("verified", True)
+        prof.last_verified_at = utc_now_iso() if verified else ""
+        prof.last_audit_ready = bool(verified and audit.get("ready"))
         blueprint_holder["bp"] = save_blueprint(bp, bp_path)
 
     @app.post("/api/blueprint/bind-node")
@@ -1013,6 +1023,7 @@ def create_app(
 
     @app.get("/api/exports/{kind}")
     def api_export(kind: str) -> Response:
+        db = radio.db
         if kind == "packets-csv":
             return PlainTextResponse(
                 db.export_packets_csv(),
@@ -1193,11 +1204,12 @@ def create_app(
     async def ws_endpoint(ws: WebSocket) -> None:
         await ws_hub.register(ws)
         try:
+            status = await asyncio.to_thread(radio.status)
             await ws.send_text(
                 json.dumps(
                     {
                         "type": "hello",
-                        "status": radio.status(),
+                        "status": status,
                         "ops_progress": radio.get_ops_state(),
                         "ops_logs": radio.get_ops_log(limit=150, include_verbose=True),
                     },

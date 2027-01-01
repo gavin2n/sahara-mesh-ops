@@ -1801,6 +1801,10 @@ function renderAudit(audit) {
   const badge = $('audit-summary-badge');
   badge.textContent = `${audit.passed}/${audit.total} PASS` + (audit.warned ? ` • ${audit.warned} WARN` : '') + (audit.failed ? ` • ${audit.failed} FAIL` : '');
   badge.className = `badge ${audit.failed ? 'err' : (audit.warned ? 'warn' : 'ok')}`;
+  if (audit.skipped) {
+    badge.textContent = 'NOT VERIFIED';
+    badge.className = 'badge warn';
+  }
   $('audit-tbody').innerHTML = (audit.checks || []).map((c) => {
     const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'warn' : 'err');
     return `
@@ -2372,7 +2376,13 @@ function wireEvents() {
         renderProfileDetail();
       }
       renderAudit(res.audit);
-      toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      if (res.verified === false) {
+        toast(res.audit.skipped
+          ? `Provisioned ${state.selectedProfile}: written, not verified`
+          : `Provisioned ${state.selectedProfile}: verification did not pass (${res.audit.passed}/${res.audit.total} PASS, ${res.audit.failed} FAIL)`, 'warn');
+      } else {
+        toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
+      }
       if (res.notes && res.notes.length) {
         toast(res.notes[0], 'info');
       }
