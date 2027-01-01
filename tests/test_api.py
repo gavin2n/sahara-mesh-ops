@@ -422,7 +422,7 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
         assert gbp["v4_wifi_ssid"] == ""
         assert gbp["v4_wifi_psk"] == ""
 
-        assert set(gbp["profiles"].keys()) == {"guest_gps", "guest_nogps"}
+        assert set(gbp["profiles"].keys()) == {"my_device"}
         serialized = exp.text
         for forbidden in (
             "lead_base",
@@ -450,8 +450,8 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
 
         custom = c1.get("/api/secrets/export-guest?long_name=Desert+Fox&short_name=DFOX")
         assert custom.status_code == 200
-        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["long_name"] == "Desert Fox"
-        assert custom.json()["blueprint"]["profiles"]["guest_gps"]["short_name"] == "DFOX"
+        assert custom.json()["blueprint"]["profiles"]["my_device"]["long_name"] == "Desert Fox"
+        assert custom.json()["blueprint"]["profiles"]["my_device"]["short_name"] == "DFOX"
 
     app2 = create_app(start_demo=True, data_dir=dst_dir)
     with TestClient(app2) as c2:
@@ -460,12 +460,21 @@ def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):
         body = imp.json()
         assert body["ok"] is True
         assert body["backups_imported"] == 0
-        assert set(body["blueprint"]["profiles"].keys()) == {"guest_gps", "guest_nogps"}
+        assert set(body["blueprint"]["profiles"].keys()) == {"my_device"}
         assert body["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
         assert body["blueprint"]["fixed_ble_pin"] == bp1["fixed_ble_pin"]
 
-        for gkey in ("guest_gps", "guest_nogps"):
-            prov = c2.post("/api/provision", json={"profile_key": gkey, "auto_backup": False})
+        # Guest can configure ANY device × use case on the single neutral my_device slot
+        for dev_id, uc in (("lilygo_tbeam", "car_powered"), ("lilygo_t3s3", "phone_client")):
+            prov = c2.post(
+                "/api/provision",
+                json={
+                    "profile_key": "my_device",
+                    "device_id": dev_id,
+                    "use_case": uc,
+                    "auto_backup": False,
+                },
+            )
             assert prov.status_code == 200
             assert prov.json()["audit"]["failed"] == 0
 

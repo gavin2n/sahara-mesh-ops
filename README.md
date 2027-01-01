@@ -20,7 +20,7 @@ Supported boards include **Heltec V4 / V3 / Wireless Tracker / T114 / MeshPocket
 
 Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies** and automatic **SQLite WAL + daily JSONL** logging.
 
-> **Joining a closed convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the sanitized **`convoy_guest_invite.json`** in **Backups & Mode → Import Secrets JSON…** *(use `convoy_secrets_bundle.json` for your own 1Password backup)*, **(C)** pick your Device + Use Case & verify `PASS`, and **(D)** pair ATAK-CIV `2.8`.
+> **Joining a closed convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the universal **`convoy_guest_invite.json`** in **Fleet Setup → Import Group Invite…** *(use `convoy_secrets_bundle.json` in Backups & Mode for your own 1Password backup)*, **(C)** click **Auto-Configure** (or pick your Device + Use Case) & verify `PASS`, and **(D)** pair ATAK-CIV `2.8`.
 
 ---
 
@@ -91,7 +91,7 @@ Extend zoom levels (`z11`/`z12`) or write-through cache **any** region in the wo
 4. **Secrets & Guest Invites (Never Commit to Git)**:
    - Backups live in `data/backups/` (gitignored). **Key-Guard** defaults to **Settings Only** and blocks cross-node private-key cloning.
    - **Export 1Password JSON** (`convoy_secrets_bundle.json`): full owner backup (all profiles, bindings, per-profile Wi-Fi creds, and YAML private-key backups).
-   - **Export Guest Invite JSON** / **Tailor Guest Invite…** (`convoy_guest_invite.json`): sanitized invite containing **only** shared RF settings, `Ch 0` PSK, Fixed BLE PIN, and isolated guest profile(s) — zero owner names, IDs, Wi-Fi creds, or private keys.
+   - **Export Group Invite** (`convoy_guest_invite.json`, directly in **Fleet Setup**): one universal sanitized file containing **only** shared RF settings, `Ch 0` PSK, Fixed BLE PIN, and a single neutral `My Radio` slot — zero owner names, IDs, Wi-Fi creds, or private keys. Guests plug in any radio and click **Auto-Configure** (or pick Device × Use Case).
 5. **Phone QR Pairing**: Click **Public+Convoy QR** or **Secure QR** for 100% offline SVG QR scanning.
 
 ---

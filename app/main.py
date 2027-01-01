@@ -174,6 +174,15 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         db.close()
 
     app = FastAPI(title="Convoy Mesh Ops", version="1.2.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _no_cache_static(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     app.state.db = db
     app.state.radio = radio
     app.state.blueprint_holder = blueprint_holder
@@ -758,32 +767,19 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
             }
         else:
             guest_profiles = {
-                "guest_gps": compose_node_profile(
-                    key="guest_gps",
+                "my_device": compose_node_profile(
+                    key="my_device",
                     device_id="generic_gps",
                     use_case="phone_client",
                     region=src.region,
-                    label="Convoy Guest (with GPS — T-Beam / T-Echo / T114 / Wio L1)",
-                    long_name=(long_name.strip()[:24] or "Convoy Guest GPS"),
-                    short_name=(short_name.strip()[:4] or "GST1"),
-                ),
-                "guest_nogps": compose_node_profile(
-                    key="guest_nogps",
-                    device_id="generic_no_gps",
-                    use_case="phone_client",
-                    region=src.region,
-                    label="Convoy Guest (no GPS — LoRa32 / MeshPocket)",
-                    long_name=(long_name.strip()[:24] or "Convoy Guest Pocket"),
-                    short_name=(short_name.strip()[:4] or "GST2"),
+                    label="My Radio (Pick Device Model & Use Case)",
+                    long_name=(long_name.strip()[:24] or "My Radio"),
+                    short_name=(short_name.strip()[:4] or "RAD1"),
                 ),
             }
-            guest_profiles["guest_gps"].advisories.insert(
+            guest_profiles["my_device"].advisories.insert(
                 0,
-                "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
-            )
-            guest_profiles["guest_nogps"].advisories.insert(
-                0,
-                "Change Long Name and Short Name to your own unique callsign before provisioning (no overlap with other vehicles).",
+                "Pick your exact Device Model + Deployment Use Case in Fleet Setup (or plug in USB and click Auto-Configure / + Add Connected Radio), then set your own Long Name & Short Name before provisioning.",
             )
         # Ensure zero Wi-Fi credentials or owner bindings leak into any guest profile
         for gp in guest_profiles.values():
@@ -1182,10 +1178,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--demo", action="store_true", help="Auto-start 5-radio convoy demo simulator")
+    parser.add_argument("--data-dir", default=None, help="Optional isolated data directory (for testing / multi-fleet)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when running as a packaged executable")
     args = parser.parse_args()
 
-    application = create_app(start_demo=args.demo)
+    application = create_app(start_demo=args.demo, data_dir=Path(args.data_dir) if args.data_dir else None)
     if is_frozen() and not args.no_browser:
         url = f"http://{args.host}:{args.port}"
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()

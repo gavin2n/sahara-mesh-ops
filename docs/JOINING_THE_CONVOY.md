@@ -2,7 +2,7 @@
 
 Follow this guide if you were sent this repository (**public**) plus the group's sanitized **`convoy_guest_invite.json`** file (shared separately via 1Password or encrypted transfer — **never commit it to Git**).
 
-> **`convoy_guest_invite.json` is safe for guests:** It includes **only** the shared group RF settings, region/slot, encrypted `Ch 0` PSK, custom Fixed BLE PIN, and isolated guest profile(s) (`guest_gps` / `guest_nogps`, or a single tailored `guest_device`). It strips out all owner callsigns, bound Node IDs, per-profile and global Wi-Fi credentials, and YAML private-key backups so you can't accidentally overwrite someone else's name or identity.
+> **`convoy_guest_invite.json` is safe for guests:** It includes **only** the shared group RF settings, region/slot, encrypted `Ch 0` PSK, custom Fixed BLE PIN, and a single clean **`My Radio`** slot (`my_device`) that you configure for your own hardware. It strips out all owner callsigns, bound Node IDs, per-profile and global Wi-Fi credentials, and YAML private-key backups so you can't accidentally overwrite someone else's name or identity.
 
 By the end, your radio will be running matching **Meshtastic `2.8.4` firmware**, **private encrypted `Ch 0` (`Convoy`)**, **safe public `Ch 1` (`LongFast`, `precision=0`)**, and optimized settings for your **Device × Use Case × Region**.
 
@@ -60,20 +60,20 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
   2. Clone or download this repository.
   3. Double-click **`setup.bat`** once, then double-click **`start.bat`**.
 
-### 2. Import the Guest Invite JSON
+### 2. Import the Group Invite JSON
 
-1. Open the **Backups & Mode** tab at `http://127.0.0.1:8765`.
-2. Click **Import Secrets JSON…**.
+1. Open the **Fleet Setup** tab at `http://127.0.0.1:8765` *(also available under **Backups & Mode**)*.
+2. Click **Import Group Invite…**.
 3. Select **`convoy_guest_invite.json`** with the file picker **or** paste its JSON directly *(full owner `convoy_secrets_bundle.json`, legacy `sahara_*.json`, or raw `fleet_blueprint.json` are all accepted)*.
 4. Click **Import Settings & Backups**.
-5. Switch to **Fleet Setup** and verify the shared fields populated cleanly:
+5. Stay on **Fleet Setup** and verify the shared fields populated cleanly:
    - **LoRa Region & Frequency Slot Pin** match your group *(e.g. `EU_868` / Slot `1`, or `US` / Slot `20`)*
    - **Ch 0 Private Name:** `Convoy` *(with the group's 32-byte AES-256 PSK)*
    - **Ch 1 Public Name:** `LongFast`
    - **Fleet Fixed BLE PIN:** custom 6-digit PIN *(never `123456`)*
 
 > [!NOTE]
-> The group lead can generate a fresh invite anytime from **Backups & Mode → Export Guest Invite JSON** (standard 2-profile GPS / No-GPS pack) or **Tailor Guest Invite…** (single pre-tuned `Device × Use Case` profile). Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`).
+> The group lead can generate a fresh invite anytime from **Fleet Setup → Export Group Invite** (one universal file works for every radio — no per-guest customization needed). Every radio MUST keep its own unique X25519 private key and Node ID (`!xxxxxxxx`).
 
 ---
 
@@ -81,10 +81,10 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
 
 1. **Connect over USB:** In the top bar, choose **`USB Serial` → `Scan` → select your radio's COM port → `Connect`**.
    - Check the **Status strip** confirms your expected hardware model and firmware **`2.8.4.x`**.
-2. **Select or add your radio profile** in **Fleet Setup**:
-   - **Standard guest invite?** Pick **`guest_gps`** *(radios with onboard GNSS)* or **`guest_nogps`** *(radios relying on paired phone GNSS)*.
-   - **Tailored invite?** Your single pre-tuned **`guest_device`** profile is already selected.
-   - **Configuring any other radio directly?** Click **`+ Add Connected Radio`** (or **`+ Add Device`**) to pick your exact board from the **18-board Device Catalog** (or 4 generic fallbacks) and choose one of the **5 Use-Case Pills**:
+2. **Configure your radio on the `My Radio` slot** in **Fleet Setup**:
+   - **Plugged in over USB?** Click **`Auto-Configure for <Detected Board>`** right on the top status strip (auto-picks your exact board and default Use Case), **or** choose your board manually from the **18-board Device Model dropdown** (plus 4 generic fallbacks).
+   - **Need another radio?** Click **`+ Add Connected Radio`** (or **`+ Add Device`**).
+   - Pick one of the **5 Deployment Use-Case Pills**:
      - **Car Powered** — 12V USB continuous, 30 s smart GPS, RX boost ON, LED ON; promotes PA/PSRAM boards to `CLIENT_BASE` + Store & Forward
      - **Solar Relay** — *stationary camp/ridge mast ONLY*: `ROUTER_LATE`, Fixed Position, LED off, strict BLE PIN, ESP32 light-sleep if applicable
      - **Battery Saving** — multi-day handheld (`CLIENT_MUTE` + `NONE`, RX boost OFF, 60 s GPS cap, 150 m/120 s smart GPS, LED off)

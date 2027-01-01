@@ -7,7 +7,7 @@
   <meta name="description" content="Offline-first off-grid convoy fleet provisioner, key backup vault, RF telemetry logger, and map console for Meshtastic 2.8 and ATAK." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23d9913b'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='800' font-size='14' text-anchor='middle' fill='%23111418'%3ECM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <div class="app-shell">
@@ -187,6 +187,8 @@
         <div class="section-header">
           <h2>Off-Grid Device Setup &amp; 2.8 Provisioning Wizard</h2>
           <div class="inline-row" style="flex-wrap:wrap;">
+            <a id="btn-export-invite-setup" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Group Invite</a>
+            <button id="btn-import-invite-setup" type="button" class="btn btn-sm">Import Group Invite…</button>
             <select id="starter-pack-select" aria-label="Starter Pack" style="width:195px;padding:4px 7px;font-size:11.5px;">
               <option value="generic">Generic 5-Use-Case Fleet</option>
               <option value="sahara">Sahara 5-Radio Expedition</option>
@@ -543,10 +545,9 @@
           <h2>Backup Vault (Key-Guard) &amp; Fleet Mode Switch</h2>
           <div class="inline-row" style="flex-wrap:wrap;">
             <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export 1Password JSON</a>
-            <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Guest Invite JSON</a>
-            <button id="btn-tailor-guest" type="button" class="btn btn-sm">Tailor Guest Invite…</button>
+            <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Group Invite JSON</a>
             <button id="btn-copy-secrets" class="btn btn-sm">Copy for 1Password</button>
-            <button id="btn-import-secrets" class="btn btn-sm">Import Secrets JSON…</button>
+            <button id="btn-import-secrets" class="btn btn-sm">Import Invite / Secrets JSON…</button>
             <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
           </div>
         </div>
@@ -777,50 +778,13 @@
     </div>
   </div>
 
-  <!-- TAILOR GUEST INVITE MODAL -->
-  <div id="modal-tailor-guest" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tg-modal-title">
-    <div class="modal">
-      <h3 id="tg-modal-title">Tailor Guest Invite JSON</h3>
-      <p class="small text-muted">
-        Export a single pre-tuned <code>convoy_guest_invite.json</code> containing <strong>only</strong> shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and this one guest profile — zero other node names, IDs, Wi-Fi creds, or private keys.
-      </p>
-      <div class="form-row">
-        <label for="tg-device">Guest Device Model</label>
-        <select id="tg-device"></select>
-      </div>
-      <div class="form-row">
-        <label>Guest Use Case</label>
-        <div id="tg-usecase-pills" class="role-pills"></div>
-        <div id="tg-role-warn" class="role-warning-banner" style="display:none;"></div>
-        <div id="tg-compat-warn" class="compat-warning-banner" style="display:none;"></div>
-      </div>
-      <div class="form-grid">
-        <div class="form-row">
-          <label for="tg-long">Optional Guest Long Name (≤24B)</label>
-          <input id="tg-long" type="text" maxlength="24" placeholder="Convoy Guest" />
-        </div>
-        <div class="form-row">
-          <label for="tg-short">Optional Short Name (≤4)</label>
-          <input id="tg-short" type="text" maxlength="4" placeholder="GST1" />
-        </div>
-      </div>
-      <div id="tg-preview" class="code-view" style="max-height:110px;margin-bottom:12px;"></div>
-      <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap;">
-        <a id="btn-tg-standard" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Download Standard 2-Profile Pack</a>
-        <div class="inline-row">
-          <button id="btn-tg-cancel" type="button" class="btn btn-sm">Cancel</button>
-          <button id="btn-tg-download" type="button" class="btn btn-primary btn-sm">Download Tailored JSON</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- IMPORT SECRETS JSON MODAL -->
+  <!-- IMPORT GROUP INVITE / SECRETS JSON MODAL -->
   <div id="modal-import-secrets" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="secrets-modal-title">
     <div class="modal">
-      <h3 id="secrets-modal-title">Import 1Password / Secrets JSON</h3>
+      <h3 id="secrets-modal-title">Import Group Invite / 1Password JSON</h3>
       <p class="small text-muted">
-        Choose a saved <code>convoy_guest_invite.json</code> (shared convoy keys + guest profiles only), <code>convoy_secrets_bundle.json</code> (full blueprint + YAML backups), or paste JSON from 1Password directly below. Legacy <code>sahara_*.json</code> and raw <code>fleet_blueprint.json</code> are also supported.
+        <strong>Joining a group?</strong> Choose <code>convoy_guest_invite.json</code> — imports <strong>only</strong> the shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and a clean <code>My Radio</code> slot (zero backups or other nodes).<br />
+        <strong>Restoring your own vault?</strong> Choose <code>convoy_secrets_bundle.json</code> from 1Password (legacy <code>sahara_*.json</code> and raw <code>fleet_blueprint.json</code> also work).
       </p>
       <div class="form-row">
         <label for="secrets-file-input">Load JSON File</label>
@@ -884,6 +848,6 @@
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
   <script src="/static/vendor/qrcode.js"></script>
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=3"></script>
 </body>
 </html>

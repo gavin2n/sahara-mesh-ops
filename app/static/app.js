@@ -11,7 +11,6 @@ const state = {
   selectedProfile: 'lead_base',
   draftUseCase: null,
   addDevUseCase: 'phone_client',
-  tgUseCase: 'phone_client',
   nodes: [],
   positions: [],
   telemetry: [],
@@ -1061,7 +1060,7 @@ function populateCatalogSelects() {
       const inner = items.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}</option>`).join('');
       return `<optgroup label="${esc(gName)}">${inner}</optgroup>`;
     }).join('');
-    for (const id of ['prov-device-id', 'add-dev-device', 'tg-device']) {
+    for (const id of ['prov-device-id', 'add-dev-device']) {
       const el = $(id);
       if (!el) continue;
       const prev = el.value;
@@ -1197,40 +1196,6 @@ function syncAddDeviceModal() {
   $('add-dev-preview').textContent = buildComposedPreviewText(devId, state.addDevUseCase);
 }
 
-function openTailorGuestModal() {
-  const modal = $('modal-tailor-guest');
-  if (!modal) return;
-  populateCatalogSelects();
-  const devs = getDevices();
-  const curDev = $('tg-device').value || 'wio_tracker_l1_pro';
-  if (devs[curDev]) $('tg-device').value = curDev;
-  state.tgUseCase = (devs[curDev] && devs[curDev].default_use_case) || 'phone_client';
-  syncTailorGuestModal();
-  modal.classList.add('open');
-}
-
-function syncTailorGuestModal() {
-  const devId = $('tg-device').value || 'generic_gps';
-  const dev = getDevices()[devId];
-  renderUseCasePills('tg-usecase-pills', state.tgUseCase, (ucKey) => {
-    state.tgUseCase = ucKey;
-    syncTailorGuestModal();
-  });
-  const uc = getUseCases()[state.tgUseCase];
-  const d = computeDeviceUseCaseDefaults(devId, state.tgUseCase);
-  const warnEl = $('tg-role-warn');
-  if (uc && uc.warning) {
-    warnEl.style.display = '';
-    warnEl.textContent = `⚠ ${uc.warning}`;
-  } else {
-    warnEl.style.display = 'none';
-  }
-  const compat = computeCompatWarnings(devId, state.tgUseCase, d && d.role, dev && dev.has_gps)
-    .filter((w) => !(uc && uc.warning && w.toLowerCase().includes('router_late')));
-  renderCompatBanner('tg-compat-warn', compat);
-  $('tg-preview').textContent = buildComposedPreviewText(devId, state.tgUseCase);
-}
-
 /* ---------- Flasher UX: Readiness Strip, Progress Bar, Step Pills & Debug Console ---------- */
 function renderTargetStrip() {
   const el = $('setup-target-strip');
@@ -1277,9 +1242,43 @@ function renderTargetStrip() {
     return;
   }
 
-  // 2. Unbound real radio: check exact device_id match against selected profile or other unbound profiles
+  // 2. Unbound real radio: offer 1-click Auto-Configure on neutral my_device slot, or match/add
   const selProf = profiles[state.selectedProfile];
   if (!boundKey && st.transport !== 'demo' && ln.node_id) {
+    if (state.selectedProfile === 'my_device' && det.detected && detDevId && getDevices()[detDevId]) {
+      el.className = 'target-strip';
+      el.innerHTML = `
+        <div class="target-strip-info">
+          <span class="badge info">DETECTED</span>
+          <strong>${esc(ln.long_name || ln.node_id)}</strong>
+          <span class="target-strip-meta">${esc(ln.node_id)} • ${esc(ln.hw_model || 'hw?')} → <strong>${esc(detLabel)}</strong> • fw ${esc(ln.firmware || '?')}</span>
+        </div>
+        <button id="btn-autoconfig-mydevice" type="button" class="btn btn-sm btn-primary">Auto-Configure for ${esc(detLabel)}</button>
+      `;
+      const acBtn = $('btn-autoconfig-mydevice');
+      if (acBtn) acBtn.addEventListener('click', () => {
+        const dev = getDevices()[detDevId];
+        const ucKey = (dev && dev.default_use_case) || 'phone_client';
+        $('prov-device-id').value = detDevId;
+        state.draftUseCase = ucKey;
+        if ($('prov-device-meta') && dev) {
+          $('prov-device-meta').textContent = `${dev.mcu.toUpperCase()} • ${dev.radio.toUpperCase()} • Display: ${dev.display} • Flasher target: ${dev.flasher_target}`;
+        }
+        renderUseCasePills('use-case-pill-bar', ucKey, applyUseCaseToTuning);
+        applyDefaultsToTuningForm(detDevId, ucKey);
+        if (ln.long_name && !ln.long_name.startsWith('Meshtastic ') && ($('prov-long').value === 'My Radio' || !$('prov-long').value.trim())) {
+          $('prov-long').value = ln.long_name.slice(0, 24);
+        }
+        if (ln.short_name && ln.short_name.length <= 4 && ($('prov-short').value === 'RAD1' || !$('prov-short').value.trim())) {
+          $('prov-short').value = ln.short_name;
+        }
+        renderUseCaseInfo(ucKey, detDevId, $('prov-role').value, $('prov-gps-mode').value === 'ENABLED');
+        updateTuningSummary();
+        toast(`Applied defaults for ${detLabel} (${ucKey}). Review your callsign and click 3. Provision Profile.`, 'ok');
+      });
+      return;
+    }
+
     const selMatches = det.detected && detDevId && selProf && inferDeviceId(selProf) === detDevId;
     if (selMatches) {
       el.className = 'target-strip';
@@ -1590,6 +1589,7 @@ function renderProfilePicker() {
   const bp = state.blueprint;
   if (!bp || !bp.profiles) return;
   const order = [
+    'my_device',
     'lead_base', 'mobile_gps', 'battery_handheld', 'standalone_beacon', 'camp_solar',
     'lead_v4', 'veh2_t114', 'veh3_t114', 'nav_pocket', 'scout_tag', 'wio_l1_pro',
   ];
@@ -2203,29 +2203,13 @@ function wireEvents() {
     }
   });
 
-  // Tailor Guest Invite modal
-  $('btn-tailor-guest').addEventListener('click', openTailorGuestModal);
-  $('btn-tg-cancel').addEventListener('click', () => $('modal-tailor-guest').classList.remove('open'));
-  $('tg-device').addEventListener('change', () => {
-    const dev = getDevices()[$('tg-device').value];
-    if (dev && dev.default_use_case) state.tgUseCase = dev.default_use_case;
-    syncTailorGuestModal();
-  });
-  $('btn-tg-download').addEventListener('click', () => {
-    const devId = $('tg-device').value;
-    const params = new URLSearchParams({
-      device_id: devId,
-      use_case: state.tgUseCase || 'phone_client',
-      download: 'true',
+  if ($('btn-import-invite-setup')) {
+    $('btn-import-invite-setup').addEventListener('click', () => {
+      $('secrets-file-input').value = '';
+      $('secrets-json-input').value = '';
+      $('modal-import-secrets').classList.add('open');
     });
-    const ln = $('tg-long').value.trim();
-    const sn = $('tg-short').value.trim();
-    if (ln) params.set('long_name', ln);
-    if (sn) params.set('short_name', sn);
-    window.location.href = `/api/secrets/export-guest?${params.toString()}`;
-    $('modal-tailor-guest').classList.remove('open');
-    toast('Downloading tailored convoy_guest_invite.json…', 'ok');
-  });
+  }
 
   $('btn-gen-psk').addEventListener('click', async () => {
     try {
