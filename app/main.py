@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
-from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -98,13 +97,7 @@ import threading
 import webbrowser
 
 from .paths import BUNDLE_ROOT, DATA_DIR, is_frozen
-from .security import (
-    SESSION_COOKIE,
-    LocalAccessMiddleware,
-    load_or_create_token,
-    session_value,
-    token_matches,
-)
+from .security import LocalAccessMiddleware
 
 REPO_ROOT = BUNDLE_ROOT
 STATIC_DIR = BUNDLE_ROOT / "app" / "static"
@@ -126,10 +119,6 @@ class TilePlanRequest(BaseModel):
     minzoom: int = Field(default=10, ge=5, le=13)
     maxzoom: int = Field(default=11, ge=5, le=13)
     pad: int = Field(default=0, ge=0, le=1)
-
-
-class LoginRequest(BaseModel):
-    token: str
 
 
 class WebSocketHub:
@@ -167,7 +156,6 @@ class WebSocketHub:
 def create_app(
     start_demo: bool = False,
     data_dir: Optional[Path] = None,
-    auth_token: Optional[str] = None,
     allowed_hosts: Optional[Sequence[str]] = None,
 ) -> FastAPI:
     db_path = (data_dir / "sahara_mesh_ops.db") if data_dir else None
@@ -177,11 +165,6 @@ def create_app(
 
     # Load first: a damaged blueprint must abort before any database handle is opened.
     blueprint_holder: Dict[str, FleetBlueprint] = {"bp": load_blueprint(bp_path)}
-    token = (
-        auth_token
-        or os.environ.get("SAHARA_AUTH_TOKEN", "").strip()
-        or load_or_create_token(data_dir or DATA_DIR)
-    )
     hosts = list(allowed_hosts or []) + os.environ.get("SAHARA_ALLOWED_HOSTS", "").split(",")
     db = MeshDatabase(db_path=db_path, logs_dir=logs_dir)
     demo_db = MeshDatabase(
@@ -226,9 +209,8 @@ def create_app(
         return response
 
     # Added last so that it is the outermost user middleware.
-    app.add_middleware(LocalAccessMiddleware, token=token, allowed_hosts=hosts)
+    app.add_middleware(LocalAccessMiddleware, allowed_hosts=hosts)
 
-    app.state.auth_token = token
     app.state.db = db
     app.state.demo_db = demo_db
     app.state.radio = radio
@@ -237,26 +219,11 @@ def create_app(
     app.state.tile_dl = tile_dl
     app.state.tiles_dir = tiles_dir
 
-    # ---------------- Access ----------------
+    # ---------------- Health ----------------
 
     @app.get("/api/health")
     def api_health() -> Dict[str, Any]:
         return {"ok": True, "packet_errors": radio.packet_errors}
-
-    @app.post("/api/auth/login")
-    def api_login(req: LoginRequest, response: Response) -> Dict[str, Any]:
-        if not token_matches(req.token, token):
-            raise HTTPException(status_code=401, detail="Invalid access token.")
-        # No Secure flag: the app is served over local HTTP.
-        response.set_cookie(
-            SESSION_COOKIE,
-            session_value(token),
-            max_age=30 * 24 * 3600,
-            path="/",
-            httponly=True,
-            samesite="strict",
-        )
-        return {"ok": True}
 
     # ---------------- Core Status & Connections ----------------
 
@@ -1287,11 +1254,7 @@ def main() -> None:
         raise SystemExit(2)
     url_host = "127.0.0.1" if wildcard else (f"[{args.host}]" if ":" in args.host else args.host)
     url = f"http://{url_host}:{args.port}"
-    if os.environ.get("SAHARA_AUTH_TOKEN", "").strip():
-        print(f"Open {url} and log in with the token from SAHARA_AUTH_TOKEN.")
-    else:
-        url = f"{url}/#token={quote(application.state.auth_token, safe='')}"
-        print(f"Open {url}")
+    print(f"Open {url}")
     if is_frozen() and not args.no_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(application, host=args.host, port=args.port, log_level="info")

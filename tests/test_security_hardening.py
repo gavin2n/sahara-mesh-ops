@@ -18,8 +18,6 @@ from app.mesh_service import RadioManager, _MeshtasticLoggingHandler, _OpsLogStr
 from app.profiles import BlueprintRecoveryError, create_default_blueprint, load_blueprint, save_blueprint
 
 ROOT = Path(__file__).resolve().parents[1]
-TOKEN = "test-auth-token"
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
 PSK = bytes(range(100, 132))
 PRIVATE = bytes(range(200, 232))
 ADMIN = bytes(range(150, 182))
@@ -185,7 +183,7 @@ def test_admin_replies_are_redacted_before_persistence(rm, tmp_path):
     assert json.loads(row["payload_json"])["text"] == text
 
 
-# ---------- #5: Host / Origin / auth ----------
+# ---------- #5: Host / Origin checks (no login token required) ----------
 
 @pytest.fixture
 def client(tmp_path):
@@ -193,52 +191,25 @@ def client(tmp_path):
         yield c
 
 
-def test_http_requires_auth(client):
-    for path in ("/api/status", "/api/blueprint", "/api/secrets/export", "/openapi.json", f"/api/status?token={TOKEN}"):
-        assert client.get(path).status_code == 401
-    assert client.post("/api/disconnect").status_code == 401
-    assert client.get("/api/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
-    for path in ("/", "/api/health", "/static/app.js"):
-        assert client.get(path).status_code == 200
-    assert client.get("/api/status", headers=AUTH).status_code == 200
-    assert client.get("/api/status", headers={"X-Auth-Token": TOKEN}).status_code == 200
-
-
-def test_login_cookie_session(client):
-    bad = client.post("/api/auth/login", json={"token": "wrong"})
-    assert bad.status_code == 401 and "set-cookie" not in bad.headers
-    good = client.post("/api/auth/login", json={"token": TOKEN})
-    assert good.status_code == 200
-    cookie = good.headers["set-cookie"]
-    assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
-    assert TOKEN not in cookie
-    client.cookies.clear()
-    session = {"cookie": cookie.split(";", 1)[0]}
-    assert client.get("/api/status", headers=session).status_code == 200
-    with client.websocket_connect("/ws", headers=dict(session)) as ws:
-        assert ws.receive_json()["type"] == "hello"
-
-
 def test_host_validation(client):
     for host in ("evil.example", "127.0.0.1.evil.example", "localhost:bad", "user@localhost"):
         assert client.get("/api/health", headers={"host": host}).status_code == 400
     for host in ("localhost:8765", "127.0.0.1:8765", "[::1]:8765"):
         assert client.get("/api/health", headers={"host": host}).status_code == 200
+        assert client.get("/api/status", headers={"host": host}).status_code == 200
 
 
 def test_cross_origin_state_changes_are_rejected(client):
     for origin in ("http://evil.example", "http://testserver:3000", "null"):
-        assert client.post("/api/disconnect", headers={**AUTH, "origin": origin}).status_code == 403
-    assert client.post("/api/disconnect", headers={**AUTH, "origin": "http://testserver"}).status_code == 200
-    assert client.post("/api/disconnect", headers=AUTH).status_code == 200
+        assert client.post("/api/disconnect", headers={"origin": origin}).status_code == 403
+    assert client.post("/api/disconnect", headers={"origin": "http://testserver"}).status_code == 200
+    assert client.post("/api/disconnect").status_code == 200
 
 
 @pytest.mark.parametrize("path,headers", [
-    ("/ws", {}),
-    ("/ws?token=wrong", {}),
-    ("/ws", {**AUTH, "host": "evil.example"}),
-    ("/ws", {**AUTH, "origin": "http://evil.example"}),
-    (f"/ws?token={TOKEN}", {"origin": "null"}),
+    ("/ws", {"host": "evil.example"}),
+    ("/ws", {"origin": "http://evil.example"}),
+    ("/ws", {"origin": "null"}),
 ])
 def test_websocket_rejected_before_accept(client, path, headers):
     with pytest.raises(WebSocketDisconnect) as exc:
@@ -248,30 +219,22 @@ def test_websocket_rejected_before_accept(client, path, headers):
 
 
 @pytest.mark.parametrize("path,headers", [
-    ("/ws", AUTH),
-    (f"/ws?token={TOKEN}", {"origin": "http://testserver"}),
+    ("/ws", {}),
+    ("/ws", {"origin": "http://testserver"}),
 ])
-def test_websocket_accepts_valid_auth(client, path, headers):
+def test_websocket_accepts_loopback_and_same_origin(client, path, headers):
     with client.websocket_connect(path, headers=dict(headers)) as ws:
         assert ws.receive_json()["type"] == "hello"
 
 
-def test_generated_token_persists_and_testserver_is_not_trusted_by_default(tmp_path, monkeypatch):
-    monkeypatch.delenv("SAHARA_AUTH_TOKEN")
+def test_testserver_is_not_trusted_by_default_and_loopback_needs_no_token(tmp_path, monkeypatch):
     monkeypatch.delenv("SAHARA_ALLOWED_HOSTS")
-    first = create_app(data_dir=tmp_path)
-    second = create_app(data_dir=tmp_path)
+    app = create_app(data_dir=tmp_path)
     try:
-        token_file = tmp_path / "auth_token"
-        token = first.state.auth_token
-        assert len(token) >= 32
-        assert token == second.state.auth_token == token_file.read_text(encoding="utf-8")
-        if os.name != "nt":
-            assert token_file.stat().st_mode & 0o777 == 0o600
-        c = TestClient(first)
+        assert not (tmp_path / "auth_token").exists()
+        c = TestClient(app)
         assert c.get("/api/health").status_code == 400
-        headers = {"host": "localhost:8765", "Authorization": f"Bearer {token}"}
-        assert c.get("/api/status", headers=headers).status_code == 200
+        assert c.get("/api/status", headers={"host": "localhost:8765"}).status_code == 200
     finally:
-        first.state.db.close()
-        second.state.db.close()
+        app.state.db.close()
+        app.state.demo_db.close()
