@@ -91,7 +91,7 @@ Open **[https://flasher.meshtastic.org/](https://flasher.meshtastic.org/)** in C
      - **Phone Client** — always-awake BLE/USB for messaging & ATAK (`CLIENT` w/ GPS, `CLIENT_MUTE` w/o GPS)
      - **Standalone Tracker** — unattended beacon (`CLIENT_MUTE` + `NONE` keeps BLE/OTA reachable, RX boost OFF, 90 s GPS cap, LED off, strict BLE PIN)
    - See **[`USE_CASE_PRESETS.md`](USE_CASE_PRESETS.md)** for the full rationale behind every setting and compatibility guardrail.
-   - Open the collapsible **RF, GPS, Power & Display Tuning** drawer only if you need to override individual knobs (TX power cap, GPS mode/attempt timeout, Fixed Position, Power Saving Sleep, auto-shutdown, screen timeout, LED heartbeat, or Store & Forward).
+   - Open the collapsible **RF, GPS & Power Tuning** drawer only if you need to override individual knobs (TX power cap, GPS mode/attempt timeout, Fixed Position, Power Saving Sleep, auto-shutdown, screen timeout, LED heartbeat, or Store & Forward).
 3. **Set your own unique callsign** before clicking Provision:
    - Edit **Long Name** (≤ 24 UTF-8 bytes) and **Short Name** (≤ 4 chars) so everyone can identify you on Meshtastic and ATAK.
 4. **Provision:** Click **`3. Provision Profile`**.

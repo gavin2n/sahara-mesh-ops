@@ -97,7 +97,7 @@ DOC_META = [
     ("README", "Field Manual Index", "Generic off-grid convoy cheat sheet, starter fleet & top Meshtastic 2.8 gotchas"),
     ("USE_CASE_PRESETS", "Use-Case Presets & Justifications", "Optimised settings & engineering rationale for Car, Solar, Battery Saving, Phone Client & Standalone Tracker"),
     ("DEVICE_SETTINGS", "Hardware Catalog & Settings Matrix", "Specs, capabilities, pin quirks & advisories for all supported boards + Sahara starter pack"),
-    ("JOINING_THE_CONVOY", "Joining the Convoy (Setup Guide)", "Step-by-step firmware 2.8.4 flashing, guest invite JSON import, device setup & ATAK pairing"),
+    ("JOINING_THE_CONVOY", "Joining the Convoy (Setup Guide)", "Step-by-step firmware 2.8.4 flashing, Group Invite JSON import, Auto-Configure & ATAK pairing"),
     ("ANDROID_ATAK_SETUP", "Android + ATAK + Offline Topo", "Full Android walkthrough: Meshtastic 2.8, Local TAK Server, OpenTopoMap MBTiles & GPX routes"),
     ("RADIO_ARCHITECTURE", "Radio Architecture & Regions", "Regional frequency slots, ERP & duty-cycle caps, Private Ch 0, Mode A/B & security"),
     ("ATAK_AND_OFFLINE_MAPS", "ATAK 2.8, Routes & Topo Maps", "Local TAK Server, bundled Morocco 2027 GPXs & Offline OpenTopoMap"),
@@ -156,6 +156,7 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
         db=db,
         blueprint_getter=lambda: blueprint_holder["bp"],
         event_cb=ws_hub.broadcast_threadsafe,
+        backups_dir=backups_dir,
     )
 
     tiles_dir = (data_dir / "tiles") if data_dir else DEFAULT_TILES_DIR

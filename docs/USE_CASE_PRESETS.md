@@ -143,7 +143,7 @@ Values shown assume `EU_868` defaults and `nRF52840` vs `ESP32 / ESP32-S3` hardw
 
 ## 3. Compatibility Guardrails
 
-When pairing a Device × Use Case, **Convoy Mesh Ops** surfaces live warnings in both the **Fleet Setup** composer and the **Add Device / Tailor Guest** modals:
+When pairing a Device × Use Case, **Convoy Mesh Ops** surfaces live warnings in both the **Fleet Setup** composer and the **Add Device** modal:
 
 | Trigger Combination | Warning & Recommended Action |
 | :--- | :--- |

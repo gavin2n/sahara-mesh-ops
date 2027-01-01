@@ -40,7 +40,7 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
 1. Double-click **`build_portable.bat`** (runs PyInstaller using `sahara_mesh_ops.spec`).
 2. Copy the entire **`dist\SaharaMeshOps\`** folder to the target Windows machine.
 3. Run **`SaharaMeshOps.exe`** — it auto-opens `http://127.0.0.1:8765` and stores writable runtime data (`data\backups\`, `data\logs\`, `data\tiles\`, `data\fleet_blueprint.json`, SQLite DB) right next to the EXE.
-   - Pass `--demo` to launch the simulator or `--no-browser` for headless runs.
+   - Pass `--demo` to launch the simulator, `--data-dir <path>` for an isolated/multi-fleet data directory, or `--no-browser` for headless runs.
 
 ---
 
@@ -83,7 +83,7 @@ Extend zoom levels (`z11`/`z12`) or write-through cache **any** region in the wo
    - Click **Save Blueprint**.
 3. Connect each radio over USB (`USB Serial → Scan → Connect`):
    - Pick an existing profile or click **`+ Add Connected Radio`** / **`+ Add Device`** → choose your **Device Model** + **Use Case Pill** (`Car Powered`, `Solar Relay`, `Battery Saving`, `Phone Client`, `Standalone Tracker`).
-   - Review any live **compatibility warnings** (e.g. ESP32 battery/solar draw, no-GPS standalone tracker, stationary `ROUTER_LATE`) and optionally fine-tune any field in the collapsible **RF, GPS, Power & Display Tuning** drawer.
+   - Review any live **compatibility warnings** (e.g. ESP32 battery/solar draw, no-GPS standalone tracker, stationary `ROUTER_LATE`) and optionally fine-tune any field in the collapsible **RF, GPS & Power Tuning** drawer.
    - On your **base relay (`CLIENT_BASE`)** first: click **Grab Connected** next to *Remote Admin Public Key* and **Save Blueprint** for OTA Fleet Mode Switching.
    - Click **1. Backup Current** → **3. Provision Profile** → verify **0 FAIL** in the **2.8 Configuration Audit** table.
    - *(Heltec V4 only: tick `Apply Heltec V4 L76K pins (39/38/34)` if a wipe reports `No GPS present`.)*

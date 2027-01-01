@@ -334,10 +334,12 @@ class RadioManager:
         db: MeshDatabase,
         blueprint_getter: Callable[[], FleetBlueprint],
         event_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        backups_dir: Optional[Path] = None,
     ) -> None:
         self.db = db
         self.get_blueprint = blueprint_getter
         self._event_cb = event_cb or (lambda _evt: None)
+        self.backups_dir = backups_dir
         self._lock = threading.RLock()
         self._ops_lock = threading.RLock()
         self._ops_logs: Deque[Dict[str, Any]] = deque(maxlen=500)
@@ -1428,7 +1430,7 @@ class RadioManager:
             if emit_op:
                 self._step_done("read", "done", f"Node {info.get('node_id') or '?'}")
                 self._step_start("save", "Writing Key-Guard YAML snapshot")
-            meta = save_backup(cfg, info, label=label)
+            meta = save_backup(cfg, info, label=label, backups_dir=self.backups_dir)
             if emit_op:
                 self._step_done("save", "done", f"{meta['filename']} ({meta['size_bytes']} B)")
                 self._finish_op("success", f"Backup saved: {meta['filename']}")
@@ -1448,6 +1450,7 @@ class RadioManager:
             target_node_info=info,
             restore_mode=mode,
             confirm_key_overwrite=confirm_key_overwrite,
+            backups_dir=self.backups_dir,
         )
         if not allowed or sanitized_cfg is None:
             self._step_done("guard", "warn", "Blocked by Key-Guard")

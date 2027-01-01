@@ -72,12 +72,12 @@ Convoy Mesh Ops ships with a pre-bundled starter pack (**`assets/morocco_opentop
 - Zooming past `z10` smoothly over-zooms cached topo contours (`maxNativeZoom`) instead of displaying broken tiles.
 
 ### Extending to z11 / z12 (or Caching Any Other Region)
-1. **In the Web UI (*Offline Map → Offline OpenTopoMap Pack*):** Pick which route(s) to cache, select target zoom (`z10`, `z11`, or `z12`), review the tile/MB estimate, and click **Download / Extend Pack**.
+1. **In the Web UI (*Offline Map → Offline OpenTopoMap Pack*):** Pick which route(s) to cache, select target zoom (`z10`, `z11`, or `z12`), review the tile/MB estimate, and click **Download / Extend**.
 2. **Via CLI:**
    ```powershell
    .venv\Scripts\python.exe scripts\download_opentopo.py --route Morocco_2027_OSM_Hybrid_v3.gpx --minzoom 11 --maxzoom 11 --pad 0
    ```
-3. **Live Auto-Cache:** While online on hotel/home Wi-Fi, switch **Base Map Source** to **`OpenTopoMap Live + Auto-Cache`** — every tile you pan/zoom over saves permanently into `data/tiles/morocco_opentopo.mbtiles` for offline use (works anywhere in the world). You can also drop custom MOBAC/QGIS `.mbtiles` packs directly into `data/tiles/`.
+3. **Live Auto-Cache:** While online on hotel/home Wi-Fi, switch **Base Map Source** to **`OpenTopoMap Live + Cache`** — every tile you pan/zoom over saves permanently into `data/tiles/morocco_opentopo.mbtiles` for offline use (works anywhere in the world). You can also drop custom MOBAC/QGIS `.mbtiles` packs directly into `data/tiles/`.
 
 > **Tile etiquette & ATAK reuse:** OpenTopoMap is volunteer-run (`CC-BY-SA`, © OpenStreetMap contributors, SRTM). Our downloader gently paces requests (`0.22 s` delay, PNG validation, `Retry-After` backoff). Standard **MBTiles 1.3** files copy straight into **ATAK-CIV** (`atak/imagery/mobile/` or `Import Manager`) or **Meshtastic Android**.
 

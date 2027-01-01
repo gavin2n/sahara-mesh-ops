@@ -1,6 +1,6 @@
 # Android Setup: Meshtastic 2.8 + ATAK-CIV + Offline Topo Maps
 
-Complete phone/tablet setup guide for running **Meshtastic Android `2.8.x`**, **stock ATAK-CIV** (native Local TAK Server — no legacy plugin), **Offline OpenTopoMap MBTiles**, and the **Morocco 2027 GPX routes** completely off-grid in the Sahara.
+Complete phone/tablet setup guide for running **Meshtastic Android `2.8.x`**, **stock ATAK-CIV** (native Local TAK Server — no legacy plugin), **Offline OpenTopoMap MBTiles**, and GPX routes completely off-grid (including the bundled Morocco 2027 GPX routes and Offline OpenTopoMap pack).
 
 > **Do your radio first:** Make sure your radio is already flashed to **`2.8.4`** and provisioned `PASS` via Convoy Mesh Ops before starting — see [`JOINING_THE_CONVOY.md`](JOINING_THE_CONVOY.md).
 
@@ -15,12 +15,12 @@ Complete phone/tablet setup guide for running **Meshtastic Android `2.8.x`**, **
    - **Nearby devices / Bluetooth:** `Allow`
    - **Notifications:** `Allow`
    - **Battery:** **`Unrestricted`** *(disable battery optimization so Android does not kill the Local TAK Server when the screen locks)*
-4. **Disconnect Windows USB first** — nRF52840 radios (*T114, MeshPocket, RAK Tag*) only serve one client API session at a time, so close/disconnect Convoy Mesh Ops on the laptop before connecting your phone.
+4. **Disconnect Windows USB first** — nRF52840 radios (*T114, Wio Tracker L1 Pro, T-Echo, MeshPocket, RAK4631 / WisMesh Tag, T1000-E*) only serve one client API session at a time, so close/disconnect Convoy Mesh Ops on the laptop before connecting your phone.
 5. **Pair your phone to your radio:**
    - **Forget any old Bluetooth pairing** from previous firmware flashes.
    - Open **Meshtastic → Connections**, pick your radio, and pair over **Bluetooth** using the convoy's **6-digit `FIXED_PIN`** *(never `123456`)*.
    - **Vehicle tip:** On corrugated *piste*, a **USB-OTG cable** between the T114/V4 and your cab tablet avoids Bluetooth drops.
-6. **MeshPocket users (no onboard GPS):** In the Meshtastic app, toggle **`Provide phone location to mesh` = ON**.
+6. **No-GPS radio users (*MeshPocket, LilyGO T3-S3, Heltec V3 no-GPS, etc.*):** In the Meshtastic app, toggle **`Provide phone location to mesh` = ON**.
 7. *(Optional)* **Sync channels via QR:** In Convoy Mesh Ops **Fleet Setup → Public+Convoy QR**, scan the code from the Meshtastic app to confirm `Ch 0 (Convoy)` + `Ch 1 (LongFast)` match.
 
 ---
@@ -55,9 +55,9 @@ In **Meshtastic Android**:
 
 ATAK defaults to fast Wi-Fi/LTE reporting rates that will burn through Meshtastic's **10% hourly EU duty-cycle limit** and trigger silent TX lockout:
 
-| Setting | Path in ATAK-CIV | Recommended Sahara Value |
+| Setting | Path in ATAK-CIV | Recommended LoRa Value |
 | :--- | :--- | :--- |
-| **My Callsign** | `Settings → Callsign and Device Preferences → My Callsign` | Match your radio short name (e.g. `SCV4`, `SCT1`, `SCT2`, `SCPK`) |
+| **My Callsign** | `Settings → Callsign and Device Preferences → My Callsign` | Match your radio short name (e.g. `BASE`, `MOB1`, `SCV4`, `SCT1`) |
 | **Team Color** | `Settings → Callsign and Device Preferences → Team` | `Blue` (vehicles), `Cyan` (navigator) |
 | **Stationary Reporting Rate** | `Settings → Network Preferences → Reporting Rate` | **`180–300 s`** (3–5 min) |
 | **Moving / Dynamic Rate** | `Settings → Network Preferences → Reporting Rate` | **`30–60 s`** (smart/reliable reporting ON) |
@@ -74,7 +74,7 @@ ATAK defaults to fast Wi-Fi/LTE reporting rates that will burn through Meshtasti
 Convoy Mesh Ops bundles **`assets/morocco_opentopo_starter.mbtiles`** (raster PNG MBTiles 1.3, ~18 MB, `z5–z8` full Morocco/Western Sahara, `z9` all 5 routes, `z10` main 4 routes), automatically copied to **`data/tiles/morocco_opentopo.mbtiles`** on first run.
 
 Before leaving internet, optionally extend **`data/tiles/morocco_opentopo.mbtiles`** to **`z11`** (sharper dune/pass contours) or **`z12`** (select stages):
-- **In Convoy Mesh Ops:** `Offline Map → Offline OpenTopoMap Pack` → select **`Hybrid v3 (Recommended)`**, target **`z11`**, click **Download / Extend Pack**.
+- **In Convoy Mesh Ops:** `Offline Map → Offline OpenTopoMap Pack` → select **`Hybrid v3 (Recommended)`**, target **`z11`**, click **Download / Extend**.
 - **Via CLI:**
   ```powershell
   .venv\Scripts\python.exe scripts\download_opentopo.py --route Morocco_2027_OSM_Hybrid_v3.gpx --minzoom 11 --maxzoom 11 --pad 0
@@ -150,6 +150,6 @@ Do this once on every phone **before leaving Wi-Fi**:
 | **TAK Server icon stays red / disconnected** | Re-check `Enable Local TAK Server = ON`, confirm old *Meshtastic ATAK Plugin* is uninstalled, verify **Battery = Unrestricted** for both apps, and re-import that phone's `.zip` Data Package. |
 | **Phone won't connect over BLE** | Disconnect Windows USB / Convoy Mesh Ops first (nRF52840 serves one client API at a time), forget old BLE pairing, and use the convoy `FIXED_PIN`. |
 | **Can't see my own radio short name on ATAK** | Expected — ATAK draws your phone as your own **self-marker** (`My Callsign`) rather than duplicating your tethered radio on top of you. |
-| **MeshPocket doesn't show on others' maps** | It has no onboard GPS — turn ON **`Provide phone location to mesh`** and grant **`Allow all the time` + `Precise`** location. |
+| **No-GPS radio doesn't show on others' maps** | It has no onboard GPS (*MeshPocket, T3-S3, Heltec V3 no-GPS, etc.*) — turn ON **`Provide phone location to mesh`** and grant **`Allow all the time` + `Precise`** location. |
 | **Radio shows `AirTX` > `6.5%` / stops sending** | Lower ATAK **Reporting Rate** (`Stationary 180–300 s`, `Moving 30–60 s`) to stay under the EU 10% hourly duty limit. |
 | **`morocco_opentopo` missing from ATAK Maps** | Confirm file is inside `Internal Storage/atak/imagery/mobile/` (and not double-nested or vector), then force-close & restart ATAK. |
