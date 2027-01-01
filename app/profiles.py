@@ -545,6 +545,10 @@ def build_desired_config(
         "position_broadcast_secs": p.position_broadcast_secs,
         "position_flags": compute_position_flags_mask(),
     }
+    if p.fixed_latitude is not None and p.fixed_longitude is not None:
+        pos_cfg["fixed_latitude"] = float(p.fixed_latitude)
+        pos_cfg["fixed_longitude"] = float(p.fixed_longitude)
+        pos_cfg["fixed_altitude"] = float(p.fixed_altitude or 0)
     if apply_v4_gps_pins and p.gps_pins and device_supports_v4_pins(p):
         pos_cfg["rx_gpio"] = p.gps_pins.rx_gpio
         pos_cfg["tx_gpio"] = p.gps_pins.tx_gpio

@@ -680,9 +680,7 @@ def create_app(
     @app.post("/api/audit")
     def api_audit(req: AuditRequest) -> Dict[str, Any]:
         try:
-            audit = radio.audit(profile_key=req.profile_key, mode=req.mode)
-            _record_profile_binding(req.profile_key, audit)
-            return audit
+            return radio.audit(profile_key=req.profile_key, mode=req.mode)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

@@ -20,7 +20,7 @@ from pubsub import pub
 from .backups import prepare_restore, save_backup
 from .database import MeshDatabase, haversine_m, utc_now_iso
 from .models import FleetBlueprint, OperatingMode
-from .profiles import audit_node_config, build_desired_config, diff_config_for_rewrite
+from .profiles import _same_value, audit_node_config, build_desired_config, diff_config_for_rewrite
 from .simulator import SaharaSimulator
 
 # How long to wait for a remote radio to confirm each over-the-air admin request.
@@ -356,6 +356,46 @@ def _safe_set_proto_field(msg: Any, field_name: str, value: Any) -> bool:
         return True
     except Exception:
         return False
+
+
+def _module_dict(msg: Any) -> Dict[str, Any]:
+    """Serialize a protobuf message keeping explicit False/0/default values (needed for backups)."""
+    try:
+        out = MessageToDict(msg, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+    except TypeError:  # older protobuf without always_print_fields_with_no_presence
+        out = MessageToDict(msg, preserving_proto_field_name=True, including_default_value_fields=True)
+    # Fields with explicit presence (proto3 optional) are still omitted when unset; add them back.
+    for field in msg.DESCRIPTOR.fields:
+        if field.name in out or field.label == field.LABEL_REPEATED or field.message_type is not None:
+            continue
+        value = getattr(msg, field.name)
+        if field.enum_type is not None:
+            enum_val = field.enum_type.values_by_number.get(int(value))
+            value = enum_val.name if enum_val else int(value)
+        elif isinstance(value, (bytes, bytearray)):
+            value = base64.b64encode(bytes(value)).decode("ascii")
+        out[field.name] = value
+    return out
+
+
+def _restore_mismatches(want: Dict[str, Any], got: Dict[str, Any]) -> List[str]:
+    """Sections of a restored snapshot that differ on read-back, checking every restored value."""
+
+    def differs(w: Dict[str, Any], g: Dict[str, Any]) -> bool:
+        # An empty admin key list is never written, so there is nothing to verify for it.
+        return any(k in g and not (k == "admin_keys" and not v) and not _same_value(v, g[k]) for k, v in w.items())
+
+    bad = set(diff_config_for_rewrite(want, got))
+    for section, values in want.items():
+        if not isinstance(values, dict):
+            continue
+        got_sec = got.get(section) or {}
+        if section == "modules":
+            if any(isinstance(v, dict) and differs(v, got_sec.get(m) or {}) for m, v in values.items()):
+                bad.add(section)
+        elif differs(values, got_sec):
+            bad.add(section)
+    return sorted(bad)
 
 
 def _enum_name(enum_cls: Any, number: Any) -> str:
@@ -1254,7 +1294,7 @@ class RadioManager:
             for m_name in ("telemetry", "neighbor_info", "store_forward", "range_test", "tak", "mqtt", "serial"):
                 if hasattr(mc, m_name):
                     try:
-                        modules[m_name] = MessageToDict(getattr(mc, m_name), preserving_proto_field_name=True)
+                        modules[m_name] = _module_dict(getattr(mc, m_name))
                     except Exception:
                         modules[m_name] = {}
 
@@ -1404,7 +1444,23 @@ class RadioManager:
                         continue
                     target_msg = getattr(lc, section)
                     changed = False
+                    fixed_coords = None
+                    if section == "position":
+                        sec_data = dict(sec_data)
+                        f_lat = sec_data.pop("fixed_latitude", None)
+                        f_lon = sec_data.pop("fixed_longitude", None)
+                        f_alt = sec_data.pop("fixed_altitude", None)
+                        if sec_data.get("fixed_position"):
+                            if f_lat is None or f_lon is None:
+                                # Keep a fixed position the radio already holds; never newly claim one.
+                                sec_data["fixed_position"] = bool(target_msg.fixed_position)
+                                notes.append("Fixed position NOT set: no latitude/longitude configured for this node.")
+                            else:
+                                # The SDK takes altitude as whole metres (int32).
+                                fixed_coords = (float(f_lat), float(f_lon), int(round(float(f_alt or 0))))
                     for fk, fv in sec_data.items():
+                        if section == "security" and fk == "admin_keys" and not fv:
+                            continue  # never overwrite the radio's existing admin keys with an empty list
                         proto_key = "admin_key" if (section == "security" and fk == "admin_keys") else fk
                         if _safe_set_proto_field(target_msg, proto_key, fv):
                             changed = True
@@ -1421,6 +1477,15 @@ class RadioManager:
                             written_secs.append(section)
                         except (Exception, SystemExit) as exc:
                             msg = f"Config '{section}' write note: {exc}"
+                            notes.append(msg)
+                            step_warn = step_warn or str(exc)
+                            self.log_op("warn", section, msg)
+                    if fixed_coords is not None:
+                        try:
+                            node.setFixedPosition(*fixed_coords)
+                            written_secs.append("fixed_coords")
+                        except (Exception, SystemExit) as exc:
+                            msg = f"Fixed position coordinates write note: {exc}"
                             notes.append(msg)
                             step_warn = step_warn or str(exc)
                             self.log_op("warn", section, msg)
@@ -1607,6 +1672,17 @@ class RadioManager:
             self.simulator.apply_config(sanitized_cfg)
         elif self.iface:
             self._apply_config_to_node(self.iface.localNode, sanitized_cfg, notes)
+            try:
+                # Re-open so the read-back comes from the radio, not the SDK's cache of what we just wrote.
+                if self._can_reopen():
+                    self._reopen_iface()
+                else:
+                    notes.append("Restore NOT verified: link cannot be re-opened automatically; reconnect and check settings.")
+                mismatched = _restore_mismatches(sanitized_cfg, self.export_current_config())
+                if mismatched:
+                    notes.append(f"Radio did not keep restored sections: {', '.join(mismatched)}")
+            except (Exception, SystemExit) as exc:
+                notes.append(f"Restore read-back note: {exc}")
         else:
             self._step_done("apply", "error", "No radio connected")
             self._finish_op("error", "No radio connected.")
@@ -1706,6 +1782,11 @@ class RadioManager:
                 self._step_done("backup", "skipped", "Auto-backup disabled")
 
             notes: List[str] = []
+            pos = desired["position"]
+            if pos.get("fixed_position") and "fixed_latitude" not in pos:
+                # Leave the radio's setting alone, so verify/heal never chases a position we cannot send.
+                del pos["fixed_position"]
+                notes.append("Fixed position NOT set: no latitude/longitude configured for this node.")
             if self.transport == "demo" and self.simulator:
                 self._apply_config_to_node(None, desired, notes, favorite_ids=favorite_node_ids, emit_steps=True, simulated=True)
                 self.simulator.apply_config(desired)

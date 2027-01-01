@@ -541,7 +541,7 @@ class SaharaSimulator:
             for k, v in cfg.items():
                 if k == "security" and isinstance(v, dict):
                     merged_sec = dict(current.get("security") or {})
-                    merged_sec.update(v)
+                    merged_sec.update({sk: sv for sk, sv in v.items() if sk != "admin_keys" or sv})
                     current["security"] = merged_sec
                     if v.get("public_key"):
                         self._node_meta[nid]["public_key"] = v["public_key"]

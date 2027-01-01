@@ -48,6 +48,9 @@ class NodeProfile(BaseModel):
     has_gps: bool = True
     gps_mode: str = "ENABLED"
     fixed_position: bool = False
+    fixed_latitude: Optional[float] = None
+    fixed_longitude: Optional[float] = None
+    fixed_altitude: Optional[float] = None
     gps_update_interval: int = 30
     gps_attempt_time: int = 120
     smart_min_dist: int = 100
