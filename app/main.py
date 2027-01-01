@@ -640,16 +640,17 @@ def create_app(start_demo: bool = False, data_dir: Optional[Path] = None) -> Fas
                 use_aead=req.use_aead,
                 node_ids=req.node_ids,
             )
-            bp = blueprint_holder["bp"].model_copy(deep=True)
-            bp.mode = req.mode
-            if req.preset:
-                if req.mode == "offgrid_secure":
-                    bp.secure_preset = req.preset
-                else:
-                    bp.public_preset = req.preset
-            if req.use_aead is not None:
-                bp.use_aead = req.use_aead
-            blueprint_holder["bp"] = save_blueprint(bp, bp_path)
+            if res.get("ok"):
+                bp = blueprint_holder["bp"].model_copy(deep=True)
+                bp.mode = req.mode
+                if req.preset:
+                    if req.mode == "offgrid_secure":
+                        bp.secure_preset = req.preset
+                    else:
+                        bp.public_preset = req.preset
+                if req.use_aead is not None:
+                    bp.use_aead = req.use_aead
+                blueprint_holder["bp"] = save_blueprint(bp, bp_path)
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))

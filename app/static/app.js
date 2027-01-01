@@ -2413,7 +2413,17 @@ function wireEvents() {
         const resEl = $('mode-switch-result');
         resEl.textContent = JSON.stringify(res.results, null, 2);
         resEl.style.display = 'block';
-        toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
+        if (res.ok) {
+          toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
+        } else {
+          const results = res.results || [];
+          const failed = results.filter((r) => !r.ok);
+          const reasons = failed.map((r) => `${r.node_id}: ${r.error}`).join('; ');
+          toast(
+            `Mode switch ${res.partial ? 'partially failed' : 'failed'}: ${results.length - failed.length}/${results.length} succeeded; fleet mode not saved. ${reasons}`,
+            res.partial ? 'warn' : 'err',
+          );
+        }
         await refreshAllData();
       } catch (e) { toast(e.message, 'err'); }
     });

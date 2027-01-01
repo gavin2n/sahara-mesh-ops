@@ -26,6 +26,9 @@ from .simulator import SaharaSimulator
 
 DEFAULT_LOGS_DIR = DATA_DIR / "logs"
 
+# How long to wait for a remote radio to confirm each over-the-air admin request.
+_REMOTE_ADMIN_TIMEOUT_SECS = 60.0
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SECRET_KEY_TOKENS = ("psk", "private_key", "password", "secret")
 _INLINE_SECRET_RE = re.compile(
@@ -1645,6 +1648,122 @@ class RadioManager:
             self._finish_op("error", f"Audit failed: {exc}")
             raise
 
+    def _remote_admin_request(self, node: Any, msg: Any, label: str, expect_config: Optional[str] = None) -> Any:
+        """Send one admin message to a remote node and require that node's own confirmation.
+
+        Returns the config section for reads (``expect_config`` set), otherwise None.
+        Raises RuntimeError on NAK, invalid reply or timeout.
+        """
+        done = threading.Event()
+        result: Dict[str, Any] = {"error": "", "section": None, "implicit": False}
+
+        def callback(packet: Dict[str, Any]) -> None:
+            decoded = packet.get("decoded") or {}
+            routing = decoded.get("routing")
+            reason = (routing or {}).get("errorReason", "NONE")
+            if reason != "NONE":
+                result["error"] = str(reason)
+            elif expect_config:
+                raw = (decoded.get("admin") or {}).get("raw")
+                if (
+                    raw is not None
+                    and raw.WhichOneof("payload_variant") == "get_config_response"
+                    and raw.get_config_response.WhichOneof("payload_variant") == expect_config
+                ):
+                    section = getattr(raw.get_config_response, expect_config)
+                    result["section"] = type(section)()
+                    result["section"].CopyFrom(section)
+                else:
+                    result["error"] = "invalid response"
+            elif int(packet.get("from", 0)) == int(self.iface.localNode.nodeNum):
+                # Implicit ACK from the mesh, not from the target: keep waiting for the real one.
+                result["implicit"] = True
+                request_id = decoded.get("requestId")
+                if request_id is not None:
+                    self.iface._addResponseHandler(request_id, callback, ackPermitted=True)
+                return
+            done.set()
+
+        if not expect_config:
+            callback.__name__ = "onAckNak"  # the SDK only delivers plain ACKs to this name
+        node._sendAdmin(msg, wantResponse=True, onResponse=callback)
+        if not done.wait(_REMOTE_ADMIN_TIMEOUT_SECS):
+            hint = " (only an implicit ACK was seen)" if result["implicit"] else ""
+            raise RuntimeError(f"{label}: no acknowledgement was received from the remote node{hint}")
+        if result["error"]:
+            raise RuntimeError(f"{label} failed: {result['error']}")
+        return result["section"]
+
+    def _switch_remote_node_mode(self, node: Any, patch: Dict[str, Any]) -> None:
+        """Read-modify-write a remote node's mode settings, confirming every step."""
+        from meshtastic.protobuf import admin_pb2, channel_pb2
+
+        def set_field(target: Any, key: str, value: Any, label: str) -> None:
+            if not _safe_set_proto_field(target, key, value):
+                raise RuntimeError(f"Could not apply {label}.{key} with the installed meshtastic SDK")
+
+        # Read and validate everything before the first write.
+        sections: Dict[str, Any] = {}
+        for name, config_type in (
+            ("lora", admin_pb2.AdminMessage.LORA_CONFIG),
+            ("device", admin_pb2.AdminMessage.DEVICE_CONFIG),
+        ):
+            request = admin_pb2.AdminMessage()
+            request.get_config_request = config_type
+            sections[name] = self._remote_admin_request(node, request, f"Read {name} config", expect_config=name)
+        if sections["lora"].region == 0:
+            raise RuntimeError("Remote LoRa config reports region UNSET; refusing to write")
+        if not sections["lora"].tx_enabled:
+            raise RuntimeError("Remote LoRa config reports tx_enabled=false; refusing to write")
+
+        for name, section in sections.items():
+            target = getattr(node.localConfig, name)
+            target.CopyFrom(section)
+            for key, value in patch[name].items():
+                set_field(target, key, value, name)
+
+        channels = []
+        for ch_cfg in patch["channels"]:
+            idx = int(ch_cfg["index"])
+            if idx >= len(node.channels or []):
+                raise RuntimeError(f"Remote channel {idx} was not loaded; refusing to write")
+            channel = node.channels[idx]
+            if "role" in ch_cfg:
+                channel.role = channel_pb2.Channel.Role.Value(ch_cfg["role"])
+            settings = ch_cfg.get("settings") or {}
+            for key in ("name", "psk", "use_aead"):
+                if key in settings:
+                    set_field(channel.settings, key, settings[key], f"channel{idx}")
+            for key, value in (settings.get("module_settings") or {}).items():
+                set_field(channel.settings.module_settings, key, value, f"channel{idx}.module_settings")
+            channels.append(channel)
+
+        writes: List[Tuple[str, Any]] = []
+        begin = admin_pb2.AdminMessage()
+        begin.begin_edit_settings = True
+        writes.append(("Begin settings transaction", begin))
+        device = admin_pb2.AdminMessage()
+        device.set_config.device.CopyFrom(node.localConfig.device)
+        writes.append(("Write device config", device))
+        for channel in channels:
+            message = admin_pb2.AdminMessage()
+            message.set_channel.CopyFrom(channel)
+            writes.append((f"Write channel {channel.index}", message))
+        lora = admin_pb2.AdminMessage()
+        lora.set_config.lora.CopyFrom(node.localConfig.lora)
+        writes.append(("Write LoRa config", lora))
+        for label, message in writes:
+            self._remote_admin_request(node, message, label)
+
+        commit = admin_pb2.AdminMessage()
+        commit.commit_edit_settings = True
+        try:
+            self._remote_admin_request(node, commit, "Commit settings")
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Switch unconfirmed, the radio may already have changed preset: {exc}"
+            ) from exc
+
     def mode_switch(
         self,
         target: str,
@@ -1670,9 +1789,7 @@ class RadioManager:
         if self.transport == "demo" and self.simulator:
             targets = [self.simulator.local_node_id] if target == "local" else (node_ids or self.simulator.list_fleet_ids())
             results = [self.simulator.switch_node_mode(nid, mode, temp_bp, preset=preset, use_aead=use_aead) for nid in targets]
-            self._step_done("apply", "done", f"Switched {len(results)} node(s)")
-            self._finish_op("success", f"Mode switched to {mode} ({len(results)} node(s))")
-            return {"ok": True, "target": target, "mode": mode, "results": results}
+            return self._finish_mode_switch(target, mode, results)
 
         if not self.iface:
             self._step_done("apply", "error", "No radio connected")
@@ -1696,16 +1813,37 @@ class RadioManager:
             else:
                 targets = [n["node_id"] for n in self.db.get_nodes()]
 
+        local_id = self._read_local_info_from_iface().get("node_id") or ""
+        if target != "local":
+            targets = list(dict.fromkeys(targets))
+            remote = [nid for nid in targets if nid not in (local_id, "^local")]
+            targets = remote + (["^local"] if len(remote) < len(targets) else [])
+
+        from meshtastic.protobuf import channel_pb2
+
+        aead_supported = "use_aead" in channel_pb2.ChannelSettings.DESCRIPTOR.fields_by_name
+        secure = mode == "offgrid_secure"
+
         for dest in targets:
             try:
                 node = self.iface.localNode if dest == "^local" else self.iface.getNode(dest)
                 notes: List[str] = []
+                bound_id = local_id if dest == "^local" else dest
+                profile = next((p for p in bp.profiles.values() if bound_id and p.bound_node_id == bound_id), None)
+                if profile is None:
+                    rebroadcast = "LOCAL_ONLY" if secure else "ALL"
+                elif profile.role == "TAK_TRACKER":
+                    rebroadcast = "NONE"
+                else:
+                    rebroadcast = profile.secure_rebroadcast_mode if secure else profile.rebroadcast_mode
                 # Minimal delta for LoRa + Ch 1 + Rebroadcast
                 patch: Dict[str, Any] = {
                     "lora": {
+                        "use_preset": True,
                         "modem_preset": active_preset,
                         "channel_num": temp_bp.channel_num,
                     },
+                    "device": {"rebroadcast_mode": rebroadcast},
                     "channels": [
                         {
                             "index": 1,
@@ -1720,17 +1858,47 @@ class RadioManager:
                 }
                 if dest != "^local" and not temp_bp.admin_public_key:
                     notes.append("No admin public key set in Blueprint — remote admin may fail without PKI admin key.")
-                self._apply_config_to_node(node, patch, notes)
+                if aead_supported:
+                    aead_entry: Dict[str, Any] = {"index": 0, "settings": {"use_aead": bool(temp_bp.use_aead)}}
+                    if dest == "^local":
+                        aead_entry["role"] = "PRIMARY"  # _apply_config_to_node defaults a missing role to DISABLED
+                    patch["channels"].insert(0, aead_entry)
+                elif temp_bp.use_aead:
+                    if secure:
+                        raise RuntimeError(
+                            "The installed meshtastic SDK cannot set use_aead. "
+                            "Turn AEAD off in the blueprint or upgrade the SDK."
+                        )
+                    notes.append("use_aead was not changed: the installed meshtastic SDK cannot set it.")
+                if dest == "^local":
+                    apply_notes: List[str] = []
+                    self._apply_config_to_node(node, patch, apply_notes)
+                    if apply_notes:
+                        raise RuntimeError("; ".join(apply_notes))
+                else:
+                    self._switch_remote_node_mode(node, patch)
                 self.log_op("ok", "mode_switch", f"Switched {dest} → {mode} ({active_preset})")
                 results.append({"node_id": dest, "ok": True, "mode": mode, "preset": active_preset, "notes": notes})
             except (Exception, SystemExit) as exc:
                 self.log_op("error", "mode_switch", f"Failed switching {dest}: {exc}")
-                results.append({"node_id": dest, "ok": False, "error": str(exc)})
+                results.append({"node_id": dest, "ok": False, "mode": mode, "error": str(exc)})
+        return self._finish_mode_switch(target, mode, results)
+
+    def _finish_mode_switch(self, target: str, mode: OperatingMode, results: List[Dict[str, Any]]) -> Dict[str, Any]:
         ok_cnt = sum(1 for r in results if r["ok"])
-        status = "success" if ok_cnt == len(results) else ("warn" if ok_cnt > 0 else "error")
-        self._step_done("apply", "done" if status == "success" else status, f"{ok_cnt}/{len(results)} succeeded")
-        self._finish_op(status, f"Mode switch complete ({ok_cnt}/{len(results)})")
-        return {"ok": ok_cnt > 0, "target": target, "mode": mode, "results": results}
+        all_ok = bool(results) and ok_cnt == len(results)
+        status = "success" if all_ok else ("warn" if ok_cnt > 0 else "error")
+        self._step_done("apply", "done" if all_ok else status, f"{ok_cnt}/{len(results)} succeeded")
+        self._finish_op(status, f"Mode switch to {mode} complete ({ok_cnt}/{len(results)})")
+        return {
+            "ok": all_ok,
+            "partial": 0 < ok_cnt < len(results),
+            "succeeded": ok_cnt,
+            "failed": len(results) - ok_cnt,
+            "target": target,
+            "mode": mode,
+            "results": results,
+        }
 
     def factory_reset(self, wipe_keys: bool = False) -> Dict[str, Any]:
         self._begin_op(

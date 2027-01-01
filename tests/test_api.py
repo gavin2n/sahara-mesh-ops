@@ -322,6 +322,7 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
         rm.iface = mock_iface
         rm.transport = "serial"
         monkeypatch.setattr(rm, "_apply_config_to_node", lambda node, _patch, _notes: order.append("^local") if node is mock_iface.localNode else None)
+        monkeypatch.setattr(rm, "_switch_remote_node_mode", lambda node, _patch: None)
         res = rm.mode_switch(target="ota_fleet", mode="offgrid_secure", preset="MEDIUM_FAST")
         assert res["ok"] is True
         assert [r["node_id"] for r in res["results"]] == ["!bbbb0002", "^local"]
