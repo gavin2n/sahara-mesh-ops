@@ -426,6 +426,11 @@
                     <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-fixed-pos" /> Fixed Position (Stationary)</label>
                     <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-led-off" /> Disable LED Heartbeat</label>
                   </div>
+                  <div id="prov-fixed-coords" class="inline-row" style="display:none;flex-wrap:wrap;">
+                    <label class="small">Latitude <input type="number" id="prov-fixed-lat" step="any" min="-90" max="90" /></label>
+                    <label class="small">Longitude <input type="number" id="prov-fixed-lon" step="any" min="-180" max="180" /></label>
+                    <label class="small">Altitude (m) <input type="number" id="prov-fixed-alt" step="1" min="-500" max="10000" /></label>
+                  </div>
                   <div class="inline-row" style="justify-content:flex-end;">
                     <button id="btn-save-device-tuning" type="button" class="btn btn-sm">Save Device Profile</button>
                   </div>
@@ -434,7 +439,7 @@
 
               <div class="inline-row mb-2" style="flex-wrap:wrap;">
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-auto-backup" checked /> Auto-backup before writing</label>
-                <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-admin-key" checked /> Write Admin Key</label>
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-admin-key" checked /> Write Admin Key (lets that key's owner change this radio remotely; existing keys are kept)</label>
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-v4-pins" /> Apply Heltec V4 L76K pins (39/38/34)</label>
               </div>
 
@@ -783,7 +788,7 @@
     <div class="modal">
       <h3 id="secrets-modal-title">Import Group Invite / 1Password JSON</h3>
       <p class="small text-muted">
-        <strong>Joining a group?</strong> Choose <code>convoy_guest_invite.json</code> — imports <strong>only</strong> the shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and a clean <code>My Radio</code> slot (zero backups or other nodes).<br />
+        <strong>Joining a group?</strong> Choose <code>convoy_guest_invite.json</code> — imports the shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and a clean <code>My Radio</code> slot (zero backups or other nodes). It may also carry the lead's remote-admin public key; untick <strong>Write Admin Key</strong> when provisioning to refuse remote admin.<br />
         <strong>Restoring your own vault?</strong> Choose <code>convoy_secrets_bundle.json</code> from 1Password (legacy <code>sahara_*.json</code> and raw <code>fleet_blueprint.json</code> also work).
       </p>
       <div class="form-row">

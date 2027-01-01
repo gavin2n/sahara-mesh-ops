@@ -2,7 +2,9 @@
 
 Follow this guide if you were sent this repository (**public**) plus the group's sanitized **`convoy_guest_invite.json`** file (shared separately via 1Password or encrypted transfer — **never commit it to Git**).
 
-> **`convoy_guest_invite.json` is safe for guests:** It includes **only** the shared group RF settings, region/slot, encrypted `Ch 0` PSK, custom Fixed BLE PIN, and a single clean **`My Radio`** slot (`my_device`) that you configure for your own hardware. It strips out all owner callsigns, bound Node IDs, per-profile and global Wi-Fi credentials, and YAML private-key backups so you can't accidentally overwrite someone else's name or identity.
+> **What `convoy_guest_invite.json` contains:** the shared group RF settings, region/slot, the `Ch 0` PSK, custom Fixed BLE PIN, a single clean **`My Radio`** slot (`my_device`) that you configure for your own hardware and, if the convoy lead set one, the lead's **remote-admin public key**. It strips out all owner callsigns, bound Node IDs, per-profile and global Wi-Fi credentials, and YAML private-key backups so you can't accidentally overwrite someone else's name or identity.
+>
+> **Remote admin is your choice:** if you provision with **Write Admin Key** ticked (the default), whoever holds the matching private key can change your radio's settings over the air. Untick it to refuse.
 
 By the end, your radio will be running matching **Meshtastic `2.8.4` firmware**, **private encrypted `Ch 0` (`Convoy`)**, **safe public `Ch 1` (`LongFast`, `precision=0`)**, and optimized settings for your **Device × Use Case × Region**.
 

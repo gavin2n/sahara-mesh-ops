@@ -151,7 +151,7 @@ When pairing a Device × Use Case, **Convoy Mesh Ops** surfaces live warnings in
 | **ESP32 / ESP32-S3** + `solar` / `battery_saving` / `standalone_tracker` | Draws ~8–10× more idle current than nRF52840. `is_power_saving=true` + light sleep (`wait_bt=60s`, `ls=300s`, `min_wake=10s`) are enabled automatically — size solar/battery accordingly, or pick an nRF52840 board (`Wio L1 Pro`, `T114`, `RAK4631`, `Seeed Solar Node`). |
 | **External-PA board** + `battery_saving` / `standalone_tracker` | High-power PA draws heavy TX peak current — TX is capped at `min(pa_cap, 20) dBm` automatically. **Never power on without a matching antenna.** |
 | **`solar` + `ROUTER_LATE` / `ROUTER`** | Stationary high-elevation camp/ridge relay ONLY — never leave inside a moving vehicle. |
-| **No-GPS board** + `solar` | Enter **Fixed Position** coordinates once mounted on site. |
+| **No-GPS board** + `solar` | Enter **Fixed Position** coordinates once mounted on site: tick **Fixed Position** in the **RF, GPS & Power Tuning** drawer, fill latitude, longitude and altitude, then provision. |
 
 ---
 

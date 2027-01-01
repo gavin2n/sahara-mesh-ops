@@ -1,10 +1,163 @@
 """End-to-end API tests running against Convoy 5-radio Demo Simulator."""
+import asyncio
+import json
+import sqlite3
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
-from helpers import AuthedTestClient as TestClient
+from fastapi.testclient import TestClient
 
-from app.main import create_app
+from app.main import _TempDirFileResponse, create_app
+
+
+def _isolated_tempdir(tmp_path: Path, monkeypatch) -> Path:
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+    return temp_root
+
+
+def test_sqlite_export_snapshot_and_newest_positions(tmp_path: Path, monkeypatch):
+    temp_root = _isolated_tempdir(tmp_path, monkeypatch)
+    app = create_app(start_demo=False, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        db = app.state.db
+        db.log_packet({"portnum": "TEXT_MESSAGE_APP", "summary": "export me"})
+        for i in range(5):
+            db.log_position({"node_id": "!aaaa", "lat": 31.0 + i, "lon": -4.0})
+
+        res = client.get("/api/exports/sqlite")
+        assert res.status_code == 200
+        assert 'filename="sahara_mesh_ops.db"' in res.headers["content-disposition"]
+        out = tmp_path / "download.db"
+        out.write_bytes(res.content)
+        stats = db.get_stats()
+        conn = sqlite3.connect(str(out))
+        try:
+            for table, count in stats.items():
+                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == count
+        finally:
+            conn.close()
+        assert not list(temp_root.glob("sahara_export_*"))
+
+        positions = client.get("/api/positions?limit=2").json()["positions"]
+        assert [p["lat"] for p in positions] == [34.0, 35.0]
+
+
+def test_sqlite_export_cleans_up_on_failure_and_disconnect(tmp_path: Path, monkeypatch):
+    temp_root = _isolated_tempdir(tmp_path, monkeypatch)
+    app = create_app(start_demo=False, data_dir=tmp_path / "data")
+
+    def failing_export(dest: Path) -> None:
+        dest.write_bytes(b"partial")
+        raise sqlite3.OperationalError("disk full")
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.db, "export_sqlite", failing_export)
+        res = client.get("/api/exports/sqlite")
+        assert res.status_code == 500
+        assert not list(temp_root.glob("sahara_export_*"))
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="sahara_export_"))
+    snapshot = temp_dir / "sahara_mesh_ops.db"
+    snapshot.write_bytes(b"data")
+    response = _TempDirFileResponse(temp_dir, path=str(snapshot))
+    scope = {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        raise OSError("client went away")
+
+    with pytest.raises(OSError):
+        asyncio.run(response(scope, receive, send))
+    assert not temp_dir.exists()
+
+
+def test_invalid_region_or_psk_is_not_saved(tmp_path: Path):
+    app = create_app(data_dir=tmp_path)
+    target = tmp_path / "fleet_blueprint.json"
+    with TestClient(app) as client:
+        good = client.get("/api/blueprint").json()["blueprint"]
+        before = target.read_bytes()
+        for change in ({"region": "MARS_1"}, {"convoy_psk": "%%%"}, {"public_psk": "AAAAAAA="}):
+            bad = {**good, **change}
+            assert client.put("/api/blueprint", json=bad).status_code == 422
+            assert client.post("/api/secrets/import", json=bad).status_code == 400
+            assert target.read_bytes() == before
+            assert client.get("/api/blueprint").status_code == 200
+
+    target.write_text(json.dumps({**good, "region": "MARS_1"}), encoding="utf-8")
+    with TestClient(create_app(data_dir=tmp_path)) as client:
+        assert client.get("/api/blueprint").status_code == 200
+        assert list(tmp_path.glob("fleet_blueprint.corrupt-*.json"))
+
+
+def test_demo_and_real_data_stay_apart(tmp_path: Path):
+    app = create_app(start_demo=True, data_dir=tmp_path)
+    with TestClient(app) as client:
+        app.state.db.log_packet({"portnum": "TEXT_MESSAGE_APP", "summary": "REAL-ONLY"})
+        demo = client.get("/api/exports/packets-csv")
+        assert 'filename="demo_sahara_packets.csv"' in demo.headers["content-disposition"]
+        assert "VEH2 clear" in demo.text and "REAL-ONLY" not in demo.text
+
+        client.post("/api/disconnect")
+        real = client.get("/api/exports/packets-csv")
+        assert 'filename="sahara_packets.csv"' in real.headers["content-disposition"]
+        assert "REAL-ONLY" in real.text and "VEH2 clear" not in real.text
+        assert client.get("/api/nodes").json()["nodes"] == []
+
+
+def _ble_radio():
+    from unittest.mock import MagicMock
+
+    from meshtastic.protobuf import channel_pb2, localonly_pb2
+
+    iface = MagicMock()
+    node = iface.localNode
+    node.iface = iface
+    node.localConfig = localonly_pb2.LocalConfig()
+    node.moduleConfig = localonly_pb2.LocalModuleConfig()
+    node.channels = [channel_pb2.Channel(index=i) for i in range(8)]
+    iface.myInfo.my_node_num = 0xAAAA0001
+    iface.nodesByNum = {0xAAAA0001: {"user": {"id": "!aaaa0001", "publicKey": "cHVi"}}}
+    iface.metadata = None
+    iface.isConnected.is_set.return_value = True
+    return iface
+
+
+def test_bluetooth_provision_is_reported_unverified(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("app.mesh_service.time.sleep", lambda _s: None)
+    app = create_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        radio = app.state.radio
+        radio.iface = _ble_radio()
+        radio.transport = "ble"
+        body = {"profile_key": "mobile_gps", "auto_backup": False}
+
+        res = client.post("/api/provision", json=body)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["verified"] is False
+        assert data["audit"]["ready"] is False and data["audit"]["passed"] == 0
+        profile = data["blueprint"]["profiles"]["mobile_gps"]
+        assert profile["bound_node_id"] == "!aaaa0001" and profile["last_verified_at"] == ""
+
+        again = client.post("/api/audit", json={"profile_key": "mobile_gps"}).json()
+        assert again["verified"] is False and again["passed"] == 0
+
+        node = radio.iface.localNode
+        node.writeConfig.side_effect = RuntimeError("link lost")
+        assert client.post("/api/provision", json=body).status_code == 400
+
+        node.writeConfig.side_effect = lambda *_a: radio._nak_events.append(
+            {"ts": time.time() + 1, "error": "NOT_AUTHORIZED"}
+        )
+        refused = client.post("/api/provision", json=body)
+        assert refused.status_code == 400 and "NOT_AUTHORIZED" in refused.json()["detail"]
 
 
 def test_api_end_to_end_demo(tmp_path: Path):
@@ -64,38 +217,6 @@ def test_api_end_to_end_demo(tmp_path: Path):
         idx = client.get("/")
         assert idx.status_code == 200
         assert "Convoy Mesh Ops" in idx.text
-
-
-def test_sqlite_export_includes_uncheckpointed_wal_rows(tmp_path: Path):
-    import sqlite3
-
-    app = create_app(start_demo=False, data_dir=tmp_path)
-    db = app.state.db
-    for i in range(25):
-        db.log_position({
-            "node_id": "!wal00001",
-            "lat": 31.0 + i * 0.001,
-            "lon": -4.0,
-            "ts": f"2026-01-01T00:00:{i:02d}+00:00",
-        })
-
-    # Writes must still be pending in the -wal file (not checkpointed into the main .db)
-    wal_path = Path(str(db.db_path) + "-wal")
-    assert wal_path.exists() and wal_path.stat().st_size > 0
-
-    with TestClient(app) as client:
-        r = client.get("/api/exports/sqlite")
-    assert r.status_code == 200
-
-    exported = tmp_path / "exported.db"
-    exported.write_bytes(r.content)
-    conn = sqlite3.connect(str(exported))
-    try:
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        (count,) = conn.execute("SELECT COUNT(*) FROM positions").fetchone()
-    finally:
-        conn.close()
-    assert count == 25
 
 
 def test_v4_wifi_provision_and_tcp_lockout_guard(tmp_path: Path):
@@ -349,16 +470,16 @@ def test_convoy_roster_nodeinfo_atak_summary_and_exercise(tmp_path: Path, monkey
         mock_iface = MagicMock()
         mock_iface.myInfo.my_node_num = int("aaaa0001", 16)
         mock_iface.nodesByNum = {int("aaaa0001", 16): {"user": {"id": "!aaaa0001"}}}
-        mock_iface.localNode = object()
-        mock_iface.getNode.side_effect = lambda d: (order.append(d) or object())
         rm.iface = mock_iface
         rm.transport = "serial"
-        monkeypatch.setattr(rm, "_apply_config_to_node", lambda node, _patch, _notes: order.append("^local") if node is mock_iface.localNode else None)
-        monkeypatch.setattr(rm, "_switch_remote_node_mode", lambda node, _patch: None)
+        confirmed = {"ok": True, "verified": True}
+        monkeypatch.setattr(rm, "_switch_remote_mode", lambda _iface, dest, _bp, _mode: order.append(dest) or dict(confirmed))
+        monkeypatch.setattr(rm, "_switch_local_mode", lambda _bp, _mode: order.append("^local") or dict(confirmed))
         res = rm.mode_switch(target="ota_fleet", mode="offgrid_secure", preset="MEDIUM_FAST")
         assert res["ok"] is True
         assert [r["node_id"] for r in res["results"]] == ["!bbbb0002", "^local"]
         assert "!deadbeef" not in [r["node_id"] for r in res["results"]]
+        assert order == ["!bbbb0002", "^local"]
     finally:
         db.close()
 
@@ -413,6 +534,60 @@ def test_secrets_bundle_export_and_import(tmp_path: Path):
         assert raw_imp.status_code == 200
         assert raw_imp.json()["backups_imported"] == 0
         assert raw_imp.json()["blueprint"]["convoy_psk"] == bp1["convoy_psk"]
+
+
+def test_import_keeps_previous_blueprint_and_yaml(tmp_path: Path, monkeypatch):
+    app = create_app(data_dir=tmp_path)
+    live = tmp_path / "fleet_blueprint.json"
+
+    def copies():
+        return list(tmp_path.glob("fleet_blueprint.before-*.json"))
+
+    with TestClient(app) as client:
+        old = client.get("/api/blueprint").json()["blueprint"]
+        same = client.post("/api/secrets/import", json=old)
+        assert same.status_code == 200 and same.json()["previous_blueprint_file"] == "" and not copies()
+
+        yaml_dir = tmp_path / "backups"
+        yaml_dir.mkdir(exist_ok=True)
+        (yaml_dir / "mine.yaml").write_text("x: 1\n", encoding="utf-8")
+        new_psk = client.post("/api/blueprint/generate-psk").json()["convoy_psk"]
+        for path in copies():
+            path.unlink()
+
+        res = client.post("/api/secrets/import", json={"blueprint": old, "backups": {"mine.yaml": "x: 2\n"}})
+        assert res.status_code == 200
+        kept = tmp_path / res.json()["previous_blueprint_file"]
+        assert copies() == [kept]
+        assert json.loads(kept.read_text(encoding="utf-8"))["convoy_psk"] == new_psk
+        assert (yaml_dir / "mine.yaml").read_text(encoding="utf-8") == "x: 1\n"
+        assert len(list(yaml_dir.glob("mine_import-*.yaml"))) == 1
+        assert client.get("/api/status").json()["blueprint_warning"] == ""
+
+        again = client.post("/api/secrets/import", json=json.loads(kept.read_text(encoding="utf-8")))
+        assert again.json()["blueprint"]["convoy_psk"] == new_psk
+
+        def failing_backup(*_a, **_k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("app.main.backup_blueprint", failing_backup)
+        before = live.read_bytes()
+        failed = client.post("/api/secrets/import", json={"blueprint": old, "backups": {"new.yaml": "y: 1\n"}})
+        assert failed.status_code == 500
+        assert live.read_bytes() == before
+        assert client.get("/api/blueprint").json()["blueprint"]["convoy_psk"] == new_psk
+        assert not (yaml_dir / "new.yaml").exists() and (yaml_dir / "mine.yaml").exists()
+
+
+@pytest.mark.parametrize("admin_key", ["", "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="])
+def test_guest_invite_note_matches_its_content(tmp_path: Path, admin_key):
+    app = create_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        app.state.blueprint_holder["bp"].admin_public_key = admin_key
+        guest = client.get("/api/secrets/export-guest").json()
+        assert guest["admin_key_included"] is bool(admin_key)
+        assert ("remote-admin PUBLIC key" in guest["note"]) is bool(admin_key)
+        assert ("No admin key is included" in guest["note"]) is not bool(admin_key)
 
 
 def test_guest_invite_export_strips_personal_nodes_and_imports(tmp_path: Path):

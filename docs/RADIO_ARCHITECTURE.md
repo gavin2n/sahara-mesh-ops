@@ -93,7 +93,7 @@ When `Ch 0` uses a custom name (`Convoy`), Meshtastic normally hashes that name 
 | **Ch 1 (`LongFast`)** | `SECONDARY` (precision `0`, `is_muted = true`) | **`DISABLED`** (zero public surface) |
 | **`device.rebroadcast_mode`** | `ALL` *(except `battery_saving` & `standalone_tracker`: `NONE`)* | **`LOCAL_ONLY`** *(except `NONE` trackers)* |
 | **`lora.modem_preset`** | `LONG_FAST` | `LONG_FAST` / `MEDIUM_FAST` / `LONG_MODERATE` |
-| **Ch 0 `use_aead` *(2.8.1+)* ** | `false` *(or `true` if all nodes match)* | `true` *(AES-CCM 12B auth tag — see caveat below)* |
+| **Ch 0 `use_aead` *(2.8.1+)* ** | `false` *(or `true` if all nodes match)* | Follows the blueprint `use_aead` toggle, where the installed bindings support it *(see caveat below)* |
 
 > **AEAD Caveat:** `use_aead` adds authenticated encryption (AES-CCM 12-byte integrity tag) on firmware `2.8.1+`. **All nodes must match** — a `true` node cannot read a `false` node. Current PyPI `meshtastic-2.7.11` Python bindings don't yet expose `use_aead`; toggle it in the Meshtastic Android/Web `2.8` app if desired and bench-test all radios together first.
 
@@ -125,5 +125,6 @@ Watch the **Duty TX** bars in the **Monitor** tab:
 
 - **Fixed BLE PIN:** Screenless and unattended devices ship with `123456`. Convoy Mesh Ops generates a random 6-digit `FIXED_PIN` and enforces `FAIL` on `solar`, `standalone_tracker`, and screenless nodes if left default.
 - **Remote Admin Public Key:** In **Fleet Setup**, grab your primary admin radio's `public_key` and write it into `security.admin_key` on the remaining nodes over USB to enable **OTA Fleet Mode Switching**.
+- **Existing admin keys are kept:** provisioning and restore add to the radio's admin keys (maximum 3) and never replace them. With **Write Admin Key** unticked, or no key in the blueprint, security settings are not touched. To remove a key, use the Meshtastic app.
 - **No Forward Secrecy:** Meshtastic channel PSKs lack forward secrecy — keep `data/backups/*.yaml`, `data/fleet_blueprint.json`, `convoy_secrets_bundle.json`, and `convoy_guest_invite.json` out of public Git repos.
 - **Direct Messages:** 1-to-1 DMs use X25519 + AES-CCM public-key crypto automatically, independent of channel PSKs.

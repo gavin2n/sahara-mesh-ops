@@ -4,8 +4,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import math
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -51,25 +53,113 @@ def _json_default(obj: Any) -> str:
     return str(obj)
 
 
+def _redact_admin_payload(payload: Any) -> Dict[str, Any]:
+    """Admin messages carry channel PSKs and private keys, so only their type is ever stored."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    admin = payload.get("admin")
+    kind = ""
+    if isinstance(admin, dict):
+        raw = admin.get("raw")
+        if hasattr(raw, "WhichOneof"):
+            kind = raw.WhichOneof("payload_variant") or ""
+        if not kind and admin.get("redacted"):
+            kind = str(admin.get("type") or "")
+        if not kind:
+            skip = ("raw", "sessionPasskey", "session_passkey", "redacted", "type")
+            kind = next((str(k) for k in admin if k not in skip), "")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", kind):
+        kind = "unknown"
+    out: Dict[str, Any] = {"portnum": "ADMIN_APP", "admin": {"type": kind, "redacted": True}}
+    if isinstance(payload.get("requestId"), int):
+        out["requestId"] = payload["requestId"]
+    return out
+
+
+def _admin_summary(redacted: Dict[str, Any]) -> str:
+    return f"Admin {redacted['admin']['type']} (redacted)"
+
+
 class MeshDatabase:
     """WAL-backed SQLite store with append-only daily JSONL logging."""
 
-    def __init__(
-        self, db_path: Optional[Path] = None, logs_dir: Optional[Path] = None, is_demo: bool = False
-    ) -> None:
+    def __init__(self, db_path: Optional[Path] = None, logs_dir: Optional[Path] = None, is_demo: bool = False) -> None:
         self.is_demo = is_demo
         self.db_path = Path(db_path) if db_path else DEFAULT_DATA_DIR / "sahara_mesh_ops.db"
         self.logs_dir = Path(logs_dir) if logs_dir else DEFAULT_DATA_DIR / "logs"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.jsonl_errors = 0
+        self._conn =sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._init_schema()
+            self._redact_legacy_admin()
+
+    def _redact_legacy_admin(self) -> None:
+        """One-time removal of admin secrets logged by earlier versions (rows and JSONL mirror)."""
+        try:
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            self._conn.execute("PRAGMA secure_delete=ON")
+            rows = self._conn.execute("SELECT id, payload_json FROM packets WHERE portnum = 'ADMIN_APP'").fetchall()
+            for row in rows:
+                redacted = _redact_admin_payload(row["payload_json"])
+                self._conn.execute(
+                    "UPDATE packets SET payload_json = ?, summary = ? WHERE id = ?",
+                    (json.dumps(redacted), _admin_summary(redacted), row["id"]),
+                )
+            self._conn.commit()
+            # Rewrite the file and empty the WAL so old key bytes do not survive in a raw SQLite export
+            self._conn.execute("VACUUM")
+            checkpoint = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if checkpoint and checkpoint[0]:
+                raise sqlite3.OperationalError("WAL checkpoint busy")
+            for path in sorted(self.logs_dir.glob("packets_*.jsonl")):
+                self._redact_jsonl(path)
+            self._conn.execute("PRAGMA user_version = 1")
+            self._conn.commit()
+        except (sqlite3.Error, OSError) as exc:
+            self._conn.rollback()
+            logging.getLogger(__name__).warning(
+                "Could not redact old admin packets (%s); will retry at next start.", type(exc).__name__
+            )
+
+    def _redact_jsonl(self, path: Path) -> None:
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+        changed = False
+        try:
+            with os.fdopen(fd, "wb") as out, path.open("rb") as src:
+                for line in src:
+                    if b"ADMIN_APP" in line:
+                        try:
+                            record = json.loads(line)
+                        except ValueError:
+                            changed = True
+                            continue
+                        if isinstance(record, dict) and record.get("portnum") == "ADMIN_APP":
+                            redacted = _redact_admin_payload(record.get("payload_json"))
+                            record["payload_json"] = json.dumps(redacted)
+                            record["summary"] = _admin_summary(redacted)
+                            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+                            changed = True
+                    out.write(line)
+                out.flush()
+                os.fsync(out.fileno())
+            if changed:
+                os.replace(tmp_name, path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -203,10 +293,67 @@ class MeshDatabase:
         with self._lock:
             self._conn.close()
 
-    def clear_demo_data(self) -> bool:
-        """Empty every table of a demo database. A real-log database is never touched (returns False)."""
+    def move_demo_rows(self, demo_path: Path, demo_firmware: Dict[str, str]) -> int:
+        """Move simulator rows that earlier versions stored here into the demo database.
+
+        A node counts as demo only if its ID is a simulator ID AND its row carries the simulator's
+        firmware string (real ingestion never writes that column). Returns the number of nodes moved.
+        """
+        with self._lock:
+            try:
+                ids = [
+                    nid
+                    for nid, firmware in demo_firmware.items()
+                    if self._conn.execute(
+                        "SELECT 1 FROM nodes WHERE node_id = ? AND firmware = ?", (nid, firmware)
+                    ).fetchone()
+                ]
+                if not ids:
+                    return 0
+                # Make sure the destination exists with its schema
+                MeshDatabase(db_path=demo_path, logs_dir=self.logs_dir / "demo", is_demo=True).close()
+                self._conn.commit()  # ATTACH fails inside an open transaction
+                self._conn.execute("ATTACH DATABASE ? AS demo", (str(demo_path),))
+                try:
+                    marks = ", ".join("?" for _ in ids)
+                    for table, match_columns in (
+                        ("packets", ("from_id", "to_id")),
+                        ("positions", ("node_id",)),
+                        ("telemetry", ("node_id",)),
+                        ("neighbors", ("node_id",)),
+                        ("traceroutes", ("from_id", "to_id")),
+                        ("range_points", ("sender_id",)),
+                        ("nodes", ("node_id",)),
+                    ):
+                        columns = ", ".join(
+                            r[1] for r in self._conn.execute(f"PRAGMA main.table_info({table})") if r[1] != "id"
+                        )
+                        where = " OR ".join(f"{c} IN ({marks})" for c in match_columns)
+                        params = tuple(ids) * len(match_columns)
+                        verb, order = ("INSERT OR IGNORE", "") if table == "nodes" else ("INSERT", " ORDER BY id")
+                        self._conn.execute(
+                            f"{verb} INTO demo.{table} ({columns}) "
+                            f"SELECT {columns} FROM main.{table} WHERE {where}{order}",
+                            params,
+                        )
+                        self._conn.execute(f"DELETE FROM main.{table} WHERE {where}", params)
+                    self._conn.commit()
+                except sqlite3.Error:
+                    self._conn.rollback()
+                    raise
+                finally:
+                    self._conn.execute("DETACH DATABASE demo")
+                return len(ids)
+            except (sqlite3.Error, OSError) as exc:
+                self._conn.rollback()
+                logging.getLogger(__name__).warning(
+                    "Could not move old demo rows (%s); will retry at next start.", type(exc).__name__
+                )
+                return 0
+
+    def clear_demo_data(self) -> None:
         if not self.is_demo:
-            return False
+            raise RuntimeError("Refusing to clear a database that is not the demo database.")
         with self._lock:
             for tbl in (
                 "nodes",
@@ -219,7 +366,6 @@ class MeshDatabase:
             ):
                 self._conn.execute(f"DELETE FROM {tbl}")
             self._conn.commit()
-        return True
 
     def _append_jsonl(self, record: Dict[str, Any]) -> None:
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -298,6 +444,11 @@ class MeshDatabase:
     def log_packet(self, pkt: Dict[str, Any]) -> Dict[str, Any]:
         ts = pkt.get("ts") or utc_now_iso()
         payload = pkt.get("payload") or pkt.get("payload_json") or {}
+        summary = str(pkt.get("summary") or "")
+        if str(pkt.get("portnum")) == "ADMIN_APP":
+            # Builds a new dict; the SDK packet is left untouched
+            payload = _redact_admin_payload(payload)
+            summary = _admin_summary(payload)
         payload_str = (
             payload if isinstance(payload, str) else json.dumps(payload, default=_json_default)
         )
@@ -315,7 +466,7 @@ class MeshDatabase:
             "hop_limit": pkt.get("hop_limit"),
             "hops_away": pkt.get("hops_away"),
             "distance_m": pkt.get("distance_m"),
-            "summary": str(pkt.get("summary") or ""),
+            "summary": summary,
             "payload_json": payload_str,
         }
         with self._lock:
@@ -337,8 +488,10 @@ class MeshDatabase:
             record["id"] = cur.lastrowid
         try:
             self._append_jsonl(record)
-        except OSError:
-            pass
+        except OSError as exc:
+            with self._lock:
+                self.jsonl_errors += 1
+            logging.getLogger(__name__).warning("Could not write the JSONL packet mirror (%s).", type(exc).__name__)
         return record
 
     def get_packets(
@@ -396,18 +549,20 @@ class MeshDatabase:
             )
             self._conn.commit()
 
-    def get_positions(self, node_id: Optional[str] = None, limit: int = 2000) -> List[Dict[str, Any]]:
+    def get_positions(self, node_id: Optional[str] = None, limit: Optional[int] = 2000) -> List[Dict[str, Any]]:
+        """Return the newest ``limit`` rows in chronological order; None means all."""
+        sql_limit = -1 if limit is None else limit  # SQLite treats a negative LIMIT as unlimited
         with self._lock:
             if node_id:
                 rows = self._conn.execute(
-                    "SELECT * FROM (SELECT * FROM positions WHERE node_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-                    (node_id, limit),
+                    "SELECT * FROM positions WHERE node_id = ? ORDER BY id DESC LIMIT ?",
+                    (node_id, sql_limit),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM (SELECT * FROM positions ORDER BY id DESC LIMIT ?) ORDER BY id ASC", (limit,)
+                    "SELECT * FROM positions ORDER BY id DESC LIMIT ?", (sql_limit,)
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [dict(r) for r in reversed(rows)]
 
     def log_telemetry(self, item: Dict[str, Any]) -> None:
         node_id = item.get("node_id")
@@ -560,6 +715,21 @@ class MeshDatabase:
 
     # ---------------- Exporters ----------------
 
+    def export_sqlite(self, dest: Path) -> None:
+        """Write a consistent, standalone snapshot of the database (including WAL data) to ``dest``."""
+        # A separate reader connection, without self._lock, so packet logging continues during the copy
+        src = sqlite3.connect(str(self.db_path), timeout=5.0)
+        try:
+            dst = sqlite3.connect(str(dest))
+            try:
+                src.backup(dst)
+                # The backup inherits WAL mode; switch so the single file is self-contained
+                dst.execute("PRAGMA journal_mode=DELETE").fetchone()
+            finally:
+                dst.close()
+        finally:
+            src.close()
+
     def export_packets_csv(self) -> str:
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -616,28 +786,7 @@ class MeshDatabase:
                 ])
         return buf.getvalue()
 
-    def export_sqlite_snapshot(self) -> Path:
-        """Write a consistent single-file copy of the DB (includes uncheckpointed WAL frames).
-
-        Returns the temp file path; the caller is responsible for deleting it.
-        """
-        fd, tmp_name = tempfile.mkstemp(prefix="sahara_export_", suffix=".db", dir=str(self.db_path.parent))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            with self._lock:
-                dest = sqlite3.connect(str(tmp_path))
-                try:
-                    self._conn.backup(dest)
-                    dest.execute("PRAGMA journal_mode=DELETE;")
-                finally:
-                    dest.close()
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-        return tmp_path
-
-    def export_gpx(self, limit: int = 10000) -> str:
+    def export_gpx(self) -> str:
         gpx = ET.Element(
             "gpx",
             {
@@ -662,7 +811,7 @@ class MeshDatabase:
                     f"SNR={n.get('snr')}dB HW={n.get('hw_model')}"
                 )
 
-        positions = self.get_positions(limit=limit)
+        positions = self.get_positions(limit=None)
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for p in positions:
             grouped.setdefault(p["node_id"], []).append(p)
@@ -680,7 +829,7 @@ class MeshDatabase:
 
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(gpx, encoding="unicode")
 
-    def export_kml(self, limit: int = 10000) -> str:
+    def export_kml(self) -> str:
         """ATAK and Google Earth ready KML with color-coded convoy tracks."""
         colors = [
             "ff20a8e0",  # amber-blue AABBGGRR
@@ -701,7 +850,7 @@ class MeshDatabase:
             ET.SubElement(ls, "color").text = colors[idx % len(colors)]
             ET.SubElement(ls, "width").text = "3"
 
-        positions = self.get_positions(limit=limit)
+        positions = self.get_positions(limit=None)
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for p in positions:
             grouped.setdefault(p["node_id"], []).append(p)

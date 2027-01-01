@@ -1,50 +1,139 @@
-"""Local access control: Host and Origin checks for HTTP and WebSocket."""
+"""Host allowlist and cross-origin checks in front of every HTTP route and WebSocket."""
 from __future__ import annotations
 
-import re
-from typing import Iterable
+import ipaddress
+import json
+import socket
+from typing import Any, Iterable, Optional, Tuple
+from urllib.parse import urlsplit
 
-from starlette.requests import HTTPConnection
-from starlette.responses import JSONResponse
-from starlette.websockets import WebSocketClose
+from starlette.datastructures import MutableHeaders
 
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
-_HOST_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::[0-9]{1,5})?")
+
+def is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def is_loopback_address(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
+
+
+def _parse_authority(value: str) -> Optional[Tuple[str, Optional[int]]]:
+    """Strictly split 'host[:port]'; None when malformed."""
+    if not value or any(c in value for c in "/\\?#@ \t"):
+        return None
+    try:
+        parts = urlsplit("//" + value)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if not host or parts.netloc != value:
+        return None
+    return host.rstrip("."), port
 
 
 class LocalAccessMiddleware:
-    """Pure ASGI middleware (covers HTTP and WebSockets): Host, then Origin checks."""
+    """Pure ASGI, so that it covers WebSocket as well as HTTP scopes."""
 
-    def __init__(self, app, allowed_hosts: Iterable[str] = ()) -> None:
+    def __init__(self, app: Any, allowed_hosts: Iterable[str] = ()) -> None:
         self.app = app
-        self.allowed_hosts = {h.strip().lower().strip("[]") for h in (*_LOOPBACK_HOSTS, *allowed_hosts) if h.strip()}
+        name = socket.gethostname().lower()
+        self._allowed = {"localhost", name, f"{name}.local"}
+        self._allowed.update(h.strip().lower().rstrip(".") for h in allowed_hosts if h.strip())
 
-    async def __call__(self, scope, receive, send) -> None:
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         kind = scope["type"]
         if kind not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
 
-        conn = HTTPConnection(scope)
-        is_ws = kind == "websocket"
+        if kind == "http":
+            send = self._with_security_headers(send)
 
-        async def reject(status: int, detail: str) -> None:
-            if is_ws:
-                await WebSocketClose(code=1008)(scope, receive, send)
-            else:
-                await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+        headers: dict = {}
+        for raw_name, raw_value in scope.get("headers") or []:
+            headers.setdefault(raw_name.decode("latin-1").lower(), []).append(raw_value.decode("latin-1"))
+        client = scope.get("client")
+        path = scope.get("path") or "/"
 
-        hosts = conn.headers.getlist("host")
-        match = _HOST_RE.fullmatch(hosts[0]) if len(hosts) == 1 else None
-        if not match or match.group(1).lower().strip("[]") not in self.allowed_hosts:
-            await reject(400, "Invalid Host header.")
+        host_values = headers.get("host") or []
+        authority = _parse_authority(host_values[0]) if len(host_values) == 1 else None
+        if authority is None or not self._host_allowed(authority[0], client):
+            await self._reject(kind, send, 400, "Host not allowed. Restart with --allowed-host <name> to permit it.")
             return
 
-        origins = conn.headers.getlist("origin")
-        if origins and (is_ws or scope["method"] not in ("GET", "HEAD", "OPTIONS")):
-            host = hosts[0].lower()
-            if len(origins) != 1 or origins[0].lower() not in (f"http://{host}", f"https://{host}"):
-                await reject(403, "Cross-origin request rejected.")
-                return
+        default_port = 443 if scope.get("scheme") in ("https", "wss") else 80
+        if not self._same_origin(headers, path, authority, default_port):
+            await self._reject(kind, send, 403, "Cross-origin request refused.")
+            return
 
         await self.app(scope, receive, send)
+
+    # ---------- Checks ----------
+
+    def _host_allowed(self, host: str, client: Any) -> bool:
+        # IP literals are safe against DNS rebinding, which needs a domain name
+        if host in self._allowed or is_ip_literal(host):
+            return True
+        # The in-process test client; a real socket can never report this peer name
+        return host == "testserver" and bool(client) and client[0] == "testclient"
+
+    def _same_origin(self, headers: dict, path: str, authority: Tuple[str, Optional[int]], default_port: int) -> bool:
+        if path == "/ws" or path == "/api" or path.startswith("/api/"):
+            if any(v.lower() in ("cross-site", "same-site") for v in headers.get("sec-fetch-site", [])):
+                return False
+        host, port = authority
+        for origin in headers.get("origin", []):
+            try:
+                parts = urlsplit(origin)
+            except ValueError:
+                return False
+            if parts.scheme not in ("http", "https") or parts.path or parts.query or parts.fragment:
+                return False
+            parsed = _parse_authority(parts.netloc)
+            if parsed is None or parsed[0] != host:
+                return False
+            if (parsed[1] or (443 if parts.scheme == "https" else 80)) != (port or default_port):
+                return False
+        return True
+
+    # ---------- Responses ----------
+
+    async def _respond(self, send: Any, status: int, text: str, content_type: str, extra: Any = ()) -> None:
+        body = text.encode("utf-8")
+        headers = [
+            (b"content-type", content_type.encode("ascii")),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"no-store"),
+            *extra,
+        ]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    async def _reject(self, kind: str, send: Any, status: int, detail: str) -> None:
+        if kind == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await self._respond(send, status, json.dumps({"detail": detail}), "application/json")
+
+    @staticmethod
+    def _with_security_headers(send: Any) -> Any:
+        async def wrapped(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                headers["X-Frame-Options"] = "DENY"
+                headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+                headers["Cross-Origin-Resource-Policy"] = "same-origin"
+            await send(message)
+
+        return wrapped

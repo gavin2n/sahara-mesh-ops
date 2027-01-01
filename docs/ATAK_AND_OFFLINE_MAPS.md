@@ -53,7 +53,7 @@ All 5 canonical GPX files from [`gavin2n/morocco-2027`](https://github.com/gavin
 
 > **Critical MO4 F6 Safety Note (`KM218`):** Southbound from Assa on **F6 (`Assa – Labouriat – Smara`)**, at **`KM218` (`27.4837, -10.6481`, F7 Crossroads)** always stay **South** toward `KM249` pinch point and Chott Mezwat. Turning **SE** leads into restricted military ground. The bundled `Hybrid_v3` and `Master_Expedition` GPXs reflect this corrected South routing.
 
-To drop your own trip routes onto the map, drag-and-drop `.gpx` or `.kml` files onto the **Offline Map** sidebar (stored in `data/tracks/`). To refresh the bundled Morocco GPXs from GitHub later, run:
+To drop your own trip routes onto the map, drag-and-drop `.gpx` or `.kml` files onto the **Offline Map** sidebar (stored in `data/tracks/`, or `<data-dir>/tracks/` with `--data-dir`; 20 MB per file, and a same-named file with different content is saved as `name_2.gpx`). With `--data-dir`, **Sync** writes to `<data-dir>/routes/` and leaves the bundled files alone. To refresh the bundled Morocco GPXs from GitHub later, run:
 ```powershell
 .venv\Scripts\python.exe scripts\import_morocco_routes.py
 ```

@@ -1,6 +1,7 @@
 """Per-node YAML backup vault with Key-Guard identity mismatch protection and diffs."""
 from __future__ import annotations
 
+import copy
 import difflib
 import hashlib
 import re
@@ -9,8 +10,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from google.protobuf import message_factory
+from google.protobuf.json_format import MessageToDict
+from meshtastic.protobuf import localonly_pb2
 
-from .paths import DATA_DIR
+from .paths import DATA_DIR, atomic_write_text
 
 DEFAULT_BACKUPS_DIR = DATA_DIR / "backups"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -81,7 +85,7 @@ def save_backup(
         "",
     ]
     body = yaml.safe_dump(config_data, sort_keys=False, allow_unicode=True)
-    path.write_text("\n".join(header) + body, encoding="utf-8")
+    atomic_write_text(path, "\n".join(header) + body)
 
     return {
         "filename": filename,
@@ -155,6 +159,33 @@ def diff_backups(
     }
 
 
+def _fill_module_defaults(modules: Dict[str, Any]) -> Dict[str, Any]:
+    """Older backups omit false/zero module values; expand them so a restore can switch things off."""
+    known = localonly_pb2.LocalModuleConfig.DESCRIPTOR.fields_by_name
+
+    def overlay(descriptor: Any, values: Dict[str, Any]) -> Dict[str, Any]:
+        msg = message_factory.GetMessageClass(descriptor)()
+        out = MessageToDict(msg, preserving_proto_field_name=True, always_print_fields_with_no_presence=True)
+        for key, value in values.items():
+            fd = descriptor.fields_by_name.get(key)
+            if fd is not None and fd.message_type is not None and isinstance(value, dict):
+                out[key] = overlay(fd.message_type, value)
+            else:
+                out[key] = value
+        return out
+
+    filled: Dict[str, Any] = {}
+    for name, values in modules.items():
+        if name == "tak" and not values:
+            continue  # the SDK never reads TAK back, so an empty entry means "never read"
+        fd = known.get(name)
+        if fd is None or fd.message_type is None or not isinstance(values, dict):
+            filled[name] = values
+        else:
+            filled[name] = overlay(fd.message_type, values)
+    return filled
+
+
 def prepare_restore(
     filename: str,
     target_node_info: Dict[str, Any],
@@ -168,7 +199,11 @@ def prepare_restore(
     """
     bk = read_backup(filename, backups_dir)
     meta = bk["meta"]
-    cfg: Dict[str, Any] = dict(bk["config"])
+    if not isinstance(bk["config"], dict):
+        raise ValueError("Backup is not a YAML mapping of radio settings.")
+    cfg: Dict[str, Any] = copy.deepcopy(bk["config"])
+    if isinstance(cfg.get("modules"), dict):
+        cfg["modules"] = _fill_module_defaults(cfg["modules"])
 
     backup_pub_hash = meta.get("public_key_sha256") or sha256_short(
         str(((cfg.get("security") or {}).get("public_key")) or "")
@@ -214,6 +249,11 @@ def prepare_restore(
                 None,
                 guard,
             )
+        if isinstance(cfg.get("security"), dict):
+            # Empty values must not blank the radio's identity
+            cfg["security"] = {
+                k: v for k, v in cfg["security"].items() if v or k not in ("private_key", "public_key")
+            }
         return (
             True,
             "Full identity recovery authorized (keys + owner + settings).",
