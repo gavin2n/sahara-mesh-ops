@@ -2,21 +2,20 @@
 from __future__ import annotations
 
 import base64
-import glob
+import copy
 import hashlib
 import json
 import os
 import secrets
-import tempfile
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from meshtastic.protobuf import apponly_pb2, channel_pb2, config_pb2
+from pydantic import ValidationError
 
 from .models import FleetBlueprint, NodeProfile, OperatingMode
-from .paths import DATA_DIR
+from .paths import DATA_DIR, atomic_write_text
 
 DEFAULT_DATA_DIR = DATA_DIR
 BLUEPRINT_PATH = DATA_DIR / "fleet_blueprint.json"
@@ -172,90 +171,150 @@ def create_default_blueprint(pack: str = "generic", region: str = "EU_868") -> F
     )
 
 
-class BlueprintRecoveryError(RuntimeError):
-    """The saved blueprint cannot be used and needs manual recovery (keys are never regenerated)."""
-
-
-_SAVE_LOCK = threading.Lock()
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Replace ``target`` so that it always holds either the old or the new complete content."""
-    with _SAVE_LOCK:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, target)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            raise
-
-
-def _preserve_corrupt_blueprint(target: Path, raw: bytes) -> BlueprintRecoveryError:
-    """Copy a damaged blueprint aside (the original stays put) and describe how to recover."""
-    copy: Optional[Path] = None
-    failure = ""
-    try:
-        for existing in sorted(target.parent.glob(f"{glob.escape(target.name)}.corrupt.*")):
-            if existing.is_file() and existing.read_bytes() == raw:
-                copy = existing
-                break
-        if copy is None:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            candidate = target.with_name(f"{target.name}.corrupt.{stamp}")
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(candidate, flags, 0o600), "wb") as fh:
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-            copy = candidate
-    except OSError as exc:
-        failure = str(exc)
-    preserved = f"A copy was preserved at {copy}." if copy else f"A backup copy could NOT be written ({failure})."
-    return BlueprintRecoveryError(
-        f"Blueprint file {target} is damaged and was not loaded. {preserved} No keys were changed. "
-        "Restore a good fleet_blueprint.json or secrets bundle, or deliberately move the damaged file "
-        "away to start with new keys."
-    )
-
-
 def load_blueprint(path: Optional[Path] = None) -> FleetBlueprint:
     target = Path(path) if path else BLUEPRINT_PATH
+    if not target.exists():
+        return save_blueprint(create_default_blueprint(), target)
     try:
         raw = target.read_bytes()
-    except FileNotFoundError:
-        bp = create_default_blueprint()
-        save_blueprint(bp, target)
-        return bp
     except OSError as exc:
-        raise BlueprintRecoveryError(
-            f"Blueprint file {target} could not be read ({exc.strerror or type(exc).__name__}). "
-            "No keys were changed."
-        ) from exc
+        # A file that merely could not be read must never be replaced
+        raise OSError(exc.errno, f"Cannot read fleet blueprint (left untouched): {exc.strerror}", str(target)) from exc
+
+    data: Any = None
     try:
-        bp = FleetBlueprint.model_validate(json.loads(raw.decode("utf-8")))
-        if not bp.convoy_psk.strip():
-            raise ValueError("convoy_psk is missing")
-    except Exception as exc:
-        raise _preserve_corrupt_blueprint(target, raw) from exc
-    if not bp.profiles:
-        bp.profiles = default_profiles(bp.region)
-    return bp
+        data = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(data, dict):
+            bp = FleetBlueprint.model_validate(data)
+            if not bp.convoy_psk or not bp.profiles:
+                save_blueprint(_fill_blanks(bp), target)
+            return bp
+    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError):
+        pass
+
+    # Damaged: the original bytes must be safely on disk before the live file is replaced
+    _keep_damaged_copy(target, raw)
+    bp = _salvage_blueprint(data) if isinstance(data, dict) else create_default_blueprint()
+    return save_blueprint(bp, target)
 
 
 def save_blueprint(bp: FleetBlueprint, path: Optional[Path] = None) -> FleetBlueprint:
     target = Path(path) if path else BLUEPRINT_PATH
     if not bp.convoy_psk:
         bp.convoy_psk = generate_psk_b64()
-    _atomic_write_bytes(target, bp.model_dump_json(indent=2).encode("utf-8"))
+    atomic_write_text(target, bp.model_dump_json(indent=2))
     return bp
+
+
+def _fill_blanks(bp: FleetBlueprint) -> FleetBlueprint:
+    if not bp.convoy_psk:
+        bp.convoy_psk = generate_psk_b64()
+    if not bp.profiles:
+        bp.profiles = default_profiles(bp.region)
+    return bp
+
+
+def _keep_damaged_copy(target: Path, raw: bytes) -> None:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    copy_path = target.with_name(f"{target.stem}.corrupt-{stamp}-{secrets.token_hex(3)}.json")
+    _write_new_file(copy_path, raw)
+
+
+def _write_new_file(path: Path, data: bytes) -> None:
+    """Create a file that must not exist yet, durably, leaving nothing behind on failure."""
+    fh = path.open("xb")
+    try:
+        with fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def backup_blueprint(bp: FleetBlueprint, path: Optional[Path] = None) -> Path:
+    """Keep a copy of ``bp`` beside the live file before it is replaced."""
+    target = Path(path) if path else BLUEPRINT_PATH
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    copy_path = target.with_name(f"{target.stem}.before-{stamp}-{secrets.token_hex(3)}.json")
+    _write_new_file(copy_path, bp.model_dump_json(indent=2).encode("utf-8"))
+    return copy_path
+
+
+def _salvage_blueprint(data: Dict[str, Any]) -> FleetBlueprint:
+    """Repair only the invalid parts, so valid keys, PIN, Wi-Fi creds and bindings survive."""
+    d = copy.deepcopy(data)
+    for _ in range(20):
+        try:
+            return _fill_blanks(FleetBlueprint.model_validate(d))
+        except ValidationError as exc:
+            for err in exc.errors():
+                loc = err["loc"]
+                if not loc:
+                    return create_default_blueprint()
+                if loc[0] != "profiles" or len(loc) == 1:
+                    d.pop(loc[0], None)
+                    continue
+                key = loc[1]
+                prof = d["profiles"].get(key)
+                if prof is None:
+                    d["profiles"].pop(key, None)
+                    continue
+                if len(loc) == 2 or not isinstance(prof, dict):
+                    del d["profiles"][key]
+                    continue
+                name = loc[2]
+                limits = {"long_name": 24, "short_name": 4}
+                defaults = {
+                    "key": str(key),
+                    "label": str(key),
+                    "long_name": str(key)[:24],
+                    "short_name": str(key)[:4],
+                    "hw_summary": "",
+                    "vehicle_role": "",
+                }
+                if name in limits and err["type"] == "string_too_long" and isinstance(prof.get(name), str):
+                    prof[name] = prof[name][: limits[name]]
+                elif name in defaults:
+                    if prof.get(name) == defaults[name]:
+                        del d["profiles"][key]
+                    else:
+                        prof[name] = defaults[name]
+                else:
+                    prof.pop(name, None)
+    return create_default_blueprint()
+
+
+def blueprint_recovery_notice(path: Optional[Path] = None) -> str:
+    """Warning text while a damaged blueprint copy sits beside the live file ('' otherwise)."""
+    target = Path(path) if path else BLUEPRINT_PATH
+    copies = sorted(target.parent.glob(f"{target.stem}.corrupt-*.json"))
+    if not copies:
+        return ""
+    return (
+        f"The fleet blueprint was damaged. The original was kept as {copies[-1].name}. "
+        "Check or import the correct fleet key, and check the region and frequency slot, before provisioning, "
+        "then move or delete that copy to clear this notice."
+    )
+
+
+def profile_coordinates(p: NodeProfile) -> Optional[Dict[str, Any]]:
+    """The profile's surveyed fixed position, or None when it has none."""
+    lat, lon = p.fixed_latitude, p.fixed_longitude
+    if lat is None or lon is None or (lat == 0 and lon == 0):
+        return None
+    return {"latitude": lat, "longitude": lon, "altitude": p.fixed_altitude}
+
+
+def same_coordinates(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> bool:
+    if not a or not b:
+        return False
+    return (
+        abs(float(a["latitude"]) - float(b["latitude"])) <= 1e-6
+        and abs(float(a["longitude"]) - float(b["longitude"])) <= 1e-6
+        and abs(float(a.get("altitude") or 0) - float(b.get("altitude") or 0)) <= 1
+    )
 
 
 def apply_profile_tuning(
@@ -283,6 +342,7 @@ def apply_profile_tuning(
     screen_on_secs: Optional[int] = None,
     led_heartbeat_disabled: Optional[bool] = None,
     node_info_broadcast_secs: Optional[int] = None,
+    fixed_coordinates: Optional[tuple] = None,
 ) -> NodeProfile:
     """Return an updated copy of ``profile`` with tuning overrides applied, preserving bindings & Wi-Fi creds."""
     from .device_catalog import (
@@ -349,6 +409,11 @@ def apply_profile_tuning(
         rebuilt.wifi_enabled_default = p.wifi_enabled_default
         rebuilt.wifi_ssid = p.wifi_ssid
         rebuilt.wifi_psk = p.wifi_psk
+        rebuilt.fixed_latitude, rebuilt.fixed_longitude, rebuilt.fixed_altitude = (
+            fixed_coordinates
+            if fixed_coordinates is not None
+            else (p.fixed_latitude, p.fixed_longitude, p.fixed_altitude)
+        )
         return rebuilt
 
     if device_id and device_id in DEVICE_CATALOG:
@@ -426,6 +491,8 @@ def apply_profile_tuning(
         p.led_heartbeat_disabled = bool(led_heartbeat_disabled)
     if role:
         p.role = role
+    if fixed_coordinates is not None:
+        p.fixed_latitude, p.fixed_longitude, p.fixed_altitude = fixed_coordinates
 
     p.compatibility_warnings = evaluate_compatibility(
         get_device_spec(p),
@@ -545,10 +612,6 @@ def build_desired_config(
         "position_broadcast_secs": p.position_broadcast_secs,
         "position_flags": compute_position_flags_mask(),
     }
-    if p.fixed_latitude is not None and p.fixed_longitude is not None:
-        pos_cfg["fixed_latitude"] = float(p.fixed_latitude)
-        pos_cfg["fixed_longitude"] = float(p.fixed_longitude)
-        pos_cfg["fixed_altitude"] = float(p.fixed_altitude or 0)
     if apply_v4_gps_pins and p.gps_pins and device_supports_v4_pins(p):
         pos_cfg["rx_gpio"] = p.gps_pins.rx_gpio
         pos_cfg["tx_gpio"] = p.gps_pins.tx_gpio
@@ -618,10 +681,8 @@ def build_desired_config(
             "fixed_pin": int(blueprint.fixed_ble_pin),
         },
         "network": net_cfg,
-        "security": {
-            "admin_channel_enabled": False,
-            "admin_keys": [blueprint.admin_public_key] if blueprint.admin_public_key else [],
-        },
+        # No admin_keys unless a key is set: an empty list would wipe the radio's keys
+        "security": {"admin_channel_enabled": False},
         "channels": channels,
         "modules": {
             "telemetry": {
@@ -647,6 +708,11 @@ def build_desired_config(
             },
         },
     }
+    if blueprint.admin_public_key.strip():
+        cfg["security"]["admin_keys"] = [blueprint.admin_public_key]
+    coords = profile_coordinates(p) if p.fixed_position else None
+    if coords:
+        cfg["fixed_coordinates"] = coords
     return cfg
 
 
@@ -954,6 +1020,25 @@ def audit_node_config(
                 "Stationary solar relays should use Fixed Position to stop continuous GNSS polling.",
             )
         )
+        want_coords = profile_coordinates(p)
+        got_coords = actual.get("fixed_coordinates")
+        coords_ok = same_coordinates(want_coords, got_coords) if want_coords else bool(got_coords)
+
+        def coords_label(c: Optional[Dict[str, Any]]) -> str:
+            if not c:
+                return "not set"
+            return f"{c['latitude']:.6f}, {c['longitude']:.6f}, {int(c.get('altitude') or 0)} m"
+
+        checks.append(
+            _chk(
+                "fixed_coordinates",
+                "Fixed Position Coordinates",
+                coords_label(want_coords) if want_coords else "any location",
+                coords_label(got_coords),
+                "pass" if coords_ok else "warn",
+                "" if coords_ok else "Enter the mast coordinates in the profile, then provision again.",
+            )
+        )
 
     # 10. Power Saving Sleep check
     act_ps = bool(pwr.get("is_power_saving", False))
@@ -1165,6 +1250,9 @@ _DIFF_MODULE_FIELDS: Dict[str, Tuple[str, ...]] = {
     "neighbor_info": ("enabled", "transmit_over_lora", "update_interval"),
     "store_forward": ("enabled", "is_server"),
 }
+# Firmware replaces values below these minimums (including 0) with its own default,
+# so the exact value never reads back.
+_FIRMWARE_MODULE_MINIMUMS: Dict[Tuple[str, str], int] = {("neighbor_info", "update_interval"): 14400}
 
 
 def _same_value(want: Any, got: Any) -> bool:
@@ -1178,8 +1266,29 @@ def _same_value(want: Any, got: Any) -> bool:
     return want == got
 
 
-def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a patch containing only the parts the radio did not keep after a fresh read."""
+def _same_nested(want: Any, got: Any) -> bool:
+    """Full comparison of a value; dicts recurse and missing nested values count as defaults."""
+    if isinstance(want, dict):
+        got = got if isinstance(got, dict) else {}
+        return all(_same_nested(v, got.get(k)) for k, v in want.items())
+    return _same_value(want, got)
+
+
+def _same_module_field(module: str, field: str, want: Any, got: Any) -> bool:
+    """Like _same_nested, but allows for a firmware minimum replacing a lower desired value."""
+    minimum = _FIRMWARE_MODULE_MINIMUMS.get((module, field))
+    if minimum is not None:
+        below = want is None or (isinstance(want, (int, float)) and not isinstance(want, bool) and want < minimum)
+        if below and isinstance(got, (int, float)) and not isinstance(got, bool) and got >= minimum:
+            return True
+    return _same_nested(want, got)
+
+
+def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any], full: bool = False) -> Dict[str, Any]:
+    """Return a patch containing only the parts the radio did not keep after a fresh read.
+
+    ``full`` (restore) compares every desired value the read-back can report.
+    """
     patch: Dict[str, Any] = {}
 
     if desired.get("owner") and (actual.get("owner") != desired.get("owner") or actual.get("owner_short") != desired.get("owner_short")):
@@ -1196,23 +1305,44 @@ def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> 
             check_fields += [f for f in ("rx_gpio", "tx_gpio", "gps_en_gpio") if f in want_sec and want_sec.get(f)]
         if section == "network" and want_sec.get("wifi_ssid"):
             check_fields.append("wifi_ssid")
+        if full:
+            check_fields = [f for f in want_sec if f in got_sec]
         if any(f in want_sec and not _same_value(want_sec.get(f), got_sec.get(f)) for f in check_fields):
             patch[section] = want_sec
 
-    want_keys = (desired.get("security") or {}).get("admin_keys") or []
-    if want_keys:
-        got_keys = (actual.get("security") or {}).get("admin_keys") or []
-        if set(want_keys) - set(got_keys):
-            patch["security"] = desired["security"]
+    want_sec = desired.get("security") or {}
+    got_sec = actual.get("security") or {}
+    want_keys = want_sec.get("admin_keys") or []
+    if want_keys and set(want_keys) - set(got_sec.get("admin_keys") or []):
+        patch["security"] = desired["security"]
+    if full and any(
+        f in want_sec and not _same_value(want_sec.get(f), got_sec.get(f))
+        for f in ("admin_channel_enabled", "private_key")
+    ):
+        patch["security"] = desired["security"]
+
+    coords = desired.get("fixed_coordinates")
+    if coords and not same_coordinates(coords, actual.get("fixed_coordinates")):
+        patch["fixed_coordinates"] = coords
 
     mods_patch: Dict[str, Any] = {}
-    for m_name, fields in _DIFF_MODULE_FIELDS.items():
-        want_mod = (desired.get("modules") or {}).get(m_name)
-        if not isinstance(want_mod, dict):
-            continue
-        got_mod = (actual.get("modules") or {}).get(m_name) or {}
-        if any(f in want_mod and not _same_value(want_mod.get(f), got_mod.get(f)) for f in fields):
-            mods_patch[m_name] = want_mod
+    want_mods = desired.get("modules") or {}
+    got_mods = actual.get("modules") or {}
+    if full:
+        for m_name, want_mod in want_mods.items():
+            if not isinstance(want_mod, dict) or m_name not in got_mods:
+                continue
+            got_mod = got_mods[m_name] if isinstance(got_mods[m_name], dict) else {}
+            if any(not _same_module_field(m_name, f, v, got_mod.get(f)) for f, v in want_mod.items()):
+                mods_patch[m_name] = want_mod
+    else:
+        for m_name, fields in _DIFF_MODULE_FIELDS.items():
+            want_mod = want_mods.get(m_name)
+            if not isinstance(want_mod, dict):
+                continue
+            got_mod = got_mods.get(m_name) or {}
+            if any(f in want_mod and not _same_module_field(m_name, f, want_mod.get(f), got_mod.get(f)) for f in fields):
+                mods_patch[m_name] = want_mod
     if mods_patch:
         patch["modules"] = mods_patch
 
@@ -1231,6 +1361,10 @@ def diff_config_for_rewrite(desired: Dict[str, Any], actual: Dict[str, Any]) -> 
                 or (w.get("psk", "") or "") != (g.get("psk", "") or "")
                 or not _same_value(w_ms.get("position_precision", 0), g_ms.get("position_precision"))
                 or not _same_value(w_ms.get("is_muted", False), g_ms.get("is_muted"))
+            )
+        if full:
+            mismatch = mismatch or any(
+                f in w and not _same_value(w[f], g.get(f)) for f in ("uplink_enabled", "downlink_enabled")
             )
         if mismatch:
             ch_patch.append(want_ch)

@@ -112,7 +112,16 @@ async function api(url, opts = {}) {
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
   if (!resp.ok) {
-    throw new Error(data.detail || data.message || `HTTP ${resp.status}`);
+    let detail = data.detail;
+    if (Array.isArray(detail)) {
+      // FastAPI 422: show field and message only, never the submitted value
+      detail = detail
+        .map((d) => `${(d.loc || []).filter((p) => p !== 'body').join('.')}: ${d.msg}`)
+        .join('; ');
+    }
+    const err = new Error(detail || data.message || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -191,7 +200,17 @@ function renderStatus() {
   const st = state.status;
   if (!st) return;
   const chip = $('chip-conn');
-  if (st.connected) {
+  if (state.connecting || st.connecting) {
+    chip.className = 'status-chip';
+    chip.innerHTML = '<span class="dot"></span>Connecting…';
+    $('btn-connect').innerHTML = '<span class="spinner"></span>Cancel';
+    $('btn-connect').className = 'btn btn-sm';
+  } else if (st.reconnecting) {
+    chip.className = 'status-chip';
+    chip.innerHTML = '<span class="dot"></span>Reconnecting…';
+    $('btn-connect').textContent = 'Disconnect';
+    $('btn-connect').className = 'btn btn-sm';
+  } else if (st.connected) {
     chip.className = 'status-chip live';
     const label = st.transport === 'demo' ? 'DEMO SIM' : `${st.transport.toUpperCase()} (${st.target})`;
     chip.innerHTML = `<span class="dot"></span>${esc(label)}`;
@@ -201,7 +220,7 @@ function renderStatus() {
     updateTransportInputs();
   } else {
     chip.className = 'status-chip';
-    chip.innerHTML = '<span class="dot"></span>Disconnected';
+    chip.innerHTML = `<span class="dot"></span>${st.link_lost ? 'Connection lost' : 'Disconnected'}`;
     $('btn-connect').textContent = 'Connect';
     $('btn-connect').className = 'btn btn-primary btn-sm';
   }
@@ -215,14 +234,31 @@ function renderStatus() {
   $('vault-mode-badge').className = `badge ${mode === 'offgrid_secure' ? 'accent' : 'info'}`;
 
   const pkts = st.db_stats ? st.db_stats.packets : 0;
-  $('chip-db').textContent = `${pkts} pkts`;
+  const pe = st.packet_errors || {};
+  const notes = [];
+  if (pe.count) notes.push(`${pe.count} errors`);
+  if (pe.jsonl_failed) notes.push(`${pe.jsonl_failed} not in JSONL`);
+  $('chip-db').textContent = [`${pkts} pkts`, ...notes].join(' • ');
+  $('chip-db').title = pe.last ? `${pe.last.message}: ${pe.last.error}` : '';
   updateRegionUi();
   renderTargetStrip();
 }
 
 async function handleConnectToggle() {
   const btn = $('btn-connect');
-  if (state.status && state.status.connected) {
+  if (state.connecting || (state.status && state.status.connecting)) {
+    btn.disabled = true;
+    try {
+      state.status = await api('/api/disconnect', { method: 'POST' });
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      renderStatus();
+    }
+    return;
+  }
+  if (state.status && (state.status.connected || state.status.reconnecting)) {
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span>Disconnecting…';
     try {
@@ -230,6 +266,7 @@ async function handleConnectToggle() {
       renderStatus();
       syncV4WifiUi();
       toast('Disconnected from radio.', 'warn');
+      await refreshLiveData();
     } catch (err) {
       toast(err.message, 'err');
     } finally {
@@ -243,10 +280,11 @@ async function handleConnectToggle() {
   const body = { transport };
   if (transport === 'serial') body.port = $('conn-port').value || null;
   if (transport === 'tcp') body.host = $('conn-host').value.trim();
-  btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span>Connecting…`;
+  state.connecting = true;
+  renderStatus();
   try {
     state.status = await api('/api/connect', { method: 'POST', body: JSON.stringify(body) });
+    state.connecting = false;
     renderStatus();
     if (transport === 'tcp') {
       const chk = $('prov-v4-wifi-enabled');
@@ -259,8 +297,12 @@ async function handleConnectToggle() {
     }
     await refreshAllData();
   } catch (err) {
-    toast(`Connect failed: ${err.message}`, 'err');
+    if (err.status === 409) toast(err.message, 'info');
+    else toast(`Connect failed: ${err.message}`, 'err');
+    state.connecting = false;
+    try { state.status = await api('/api/status'); } catch {}
   } finally {
+    state.connecting = false;
     btn.disabled = false;
     renderStatus();
     refreshOpsStatus();
@@ -291,6 +333,7 @@ function connectWebSocket() {
       } else if (msg.type === 'connection' && msg.status) {
         state.status = msg.status;
         renderStatus();
+        scheduleRefresh(); // the data source may have changed (demo vs. real)
       } else if (msg.type === 'ops_progress' && msg.progress) {
         state.opsProgress = msg.progress;
         renderOpsProgress();
@@ -302,11 +345,7 @@ function connectWebSocket() {
     } catch {}
   };
   ws.onclose = () => {
-    setTimeout(async () => {
-      // Re-authenticate if needed; network errors are ignored and we simply retry.
-      try { await api('/api/status'); } catch {}
-      if (!loginCancelled) connectWebSocket();
-    }, 3000);
+    setTimeout(connectWebSocket, 3000);
   };
 }
 
@@ -342,6 +381,11 @@ async function refreshAllData() {
   }
   populateCatalogSelects();
   renderStatus();
+  $('chip-mode').title = st.blueprint_warning || '';
+  if (st.blueprint_warning && !state.blueprintWarned) {
+    state.blueprintWarned = true;
+    toast(st.blueprint_warning, 'warn');
+  }
   renderBlueprintForm();
   renderProfilePicker();
   renderProfileDetail();
@@ -1210,7 +1254,9 @@ function renderTargetStrip() {
     el.innerHTML = `
       <div class="target-strip-info">
         <span class="badge warn">DISCONNECTED</span>
-        <span class="target-strip-meta">Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.</span>
+        <span class="target-strip-meta">${esc(st && st.link_lost && st.last_error
+          ? st.last_error
+          : 'Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.')}</span>
       </div>
     `;
     return;
@@ -1292,10 +1338,26 @@ function renderTargetStrip() {
           <strong>${esc(ln.long_name || ln.node_id)}</strong>
           <span class="target-strip-meta">${esc(ln.node_id)} • ${esc(ln.hw_model || 'hw?')} (${esc(detLabel)}) • fw ${esc(ln.firmware || '?')}</span>
         </div>
-        <button id="btn-add-connected-radio" type="button" class="btn btn-sm">+ Add as New</button>
+        <div class="inline-row">
+          <button id="btn-bind-profile" type="button" class="btn btn-sm btn-primary">Bind to This Profile</button>
+          <button id="btn-add-connected-radio" type="button" class="btn btn-sm">+ Add as New</button>
+        </div>
       `;
       const addBtn = $('btn-add-connected-radio');
       if (addBtn) addBtn.addEventListener('click', openAddDeviceModal);
+      const bindBtn = $('btn-bind-profile');
+      if (bindBtn) bindBtn.addEventListener('click', async () => {
+        try {
+          const res = await api('/api/blueprint/bind-node', {
+            method: 'POST',
+            body: JSON.stringify({ profile_key: state.selectedProfile, node_id: ln.node_id }),
+          });
+          state.blueprint = res.blueprint;
+          renderProfilePicker();
+          renderProfileDetail();
+          toast(`Bound ${ln.node_id} to ${state.selectedProfile}.`, 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      });
       return;
     }
 
@@ -1671,6 +1733,27 @@ function renderUseCaseInfo(ucKey, devId, roleOverride, hasGpsOverride) {
   renderCompatBanner('compat-warning-banner', compat);
 }
 
+function syncFixedCoordsUi() {
+  $('prov-fixed-coords').style.display = $('prov-fixed-pos').checked ? 'flex' : 'none';
+}
+
+function readFixedCoords() {
+  const raw = (id) => $(id).value.trim();
+  // A number input reports '' for unparsable text, so check validity before treating it as blank
+  if (['prov-fixed-lat', 'prov-fixed-lon', 'prov-fixed-alt'].some((id) => $(id).validity.badInput)) {
+    throw new Error('Fixed position coordinates must be numbers.');
+  }
+  const lat = raw('prov-fixed-lat');
+  const lon = raw('prov-fixed-lon');
+  if (!lat && !lon) return { fixed_latitude: null, fixed_longitude: null };
+  if (!lat || !lon) throw new Error('Enter both latitude and longitude, or leave both blank.');
+  return {
+    fixed_latitude: Number(lat),
+    fixed_longitude: Number(lon),
+    fixed_altitude: Math.round(Number(raw('prov-fixed-alt') || 0)),
+  };
+}
+
 function applyDefaultsToTuningForm(devId, ucKey) {
   const d = computeDeviceUseCaseDefaults(devId, ucKey);
   if (!d) return;
@@ -1686,6 +1769,7 @@ function applyDefaultsToTuningForm(devId, ucKey) {
   $('prov-sf-server').checked = Boolean(d.store_forward_server);
   $('prov-power-saving').checked = Boolean(d.is_power_saving);
   $('prov-fixed-pos').checked = Boolean(d.fixed_position);
+  syncFixedCoordsUi();
   $('prov-led-off').checked = Boolean(d.led_heartbeat_disabled);
   $('selected-profile-role').textContent = `${d.role} • ${d.fixed_position ? 'FIXED POS' : (d.has_gps ? 'GPS ON' : 'NO GPS')}`;
 }
@@ -1731,6 +1815,10 @@ function renderProfileDetail() {
   if ($('prov-sf-server')) $('prov-sf-server').checked = Boolean(p.store_forward_server);
   if ($('prov-power-saving')) $('prov-power-saving').checked = Boolean(p.is_power_saving);
   if ($('prov-fixed-pos')) $('prov-fixed-pos').checked = Boolean(p.fixed_position);
+  $('prov-fixed-lat').value = p.fixed_latitude ?? '';
+  $('prov-fixed-lon').value = p.fixed_longitude ?? '';
+  $('prov-fixed-alt').value = p.fixed_latitude == null ? '' : (p.fixed_altitude ?? 0);
+  syncFixedCoordsUi();
   if ($('prov-led-off')) $('prov-led-off').checked = Boolean(p.led_heartbeat_disabled);
 
   renderUseCasePills('use-case-pill-bar', ucKey, applyUseCaseToTuning);
@@ -1753,10 +1841,6 @@ function renderAudit(audit) {
   const badge = $('audit-summary-badge');
   badge.textContent = `${audit.passed}/${audit.total} PASS` + (audit.warned ? ` • ${audit.warned} WARN` : '') + (audit.failed ? ` • ${audit.failed} FAIL` : '');
   badge.className = `badge ${audit.failed ? 'err' : (audit.warned ? 'warn' : 'ok')}`;
-  if (audit.skipped) {
-    badge.textContent = 'NOT VERIFIED';
-    badge.className = 'badge warn';
-  }
   $('audit-tbody').innerHTML = (audit.checks || []).map((c) => {
     const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'warn' : 'err');
     return `
@@ -2166,6 +2250,7 @@ function wireEvents() {
         renderUseCaseInfo(state.draftUseCase, devId, roleVal, hasGps);
         $('selected-profile-role').textContent = `${roleVal} • ${fixedPos ? 'FIXED POS' : (hasGps ? 'GPS ON' : 'NO GPS')}`;
       } else if (id === 'prov-fixed-pos') {
+        syncFixedCoordsUi();
         const roleVal = $('prov-role') ? $('prov-role').value : 'CLIENT';
         const hasGps = $('prov-gps-mode') ? ($('prov-gps-mode').value === 'ENABLED') : false;
         $('selected-profile-role').textContent = `${roleVal} • ${el.checked ? 'FIXED POS' : (hasGps ? 'GPS ON' : 'NO GPS')}`;
@@ -2198,6 +2283,7 @@ function wireEvents() {
       led_heartbeat_disabled: $('prov-led-off') ? $('prov-led-off').checked : false,
     };
     try {
+      Object.assign(payload, readFixedCoords());
       const res = await api(`/api/blueprint/profiles/${encodeURIComponent(state.selectedProfile)}`, {
         method: 'PUT',
         body: JSON.stringify(payload),
@@ -2318,6 +2404,7 @@ function wireEvents() {
         payload.v4_wifi_ssid = $('prov-v4-wifi-ssid').value.trim();
         payload.v4_wifi_psk = $('prov-v4-wifi-psk').value;
       }
+      Object.assign(payload, readFixedCoords());
       const res = await api('/api/provision', {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -2329,9 +2416,7 @@ function wireEvents() {
       }
       renderAudit(res.audit);
       if (res.verified === false) {
-        toast(res.audit.skipped
-          ? `Provisioned ${state.selectedProfile}: written, not verified`
-          : `Provisioned ${state.selectedProfile}: verification did not pass (${res.audit.passed}/${res.audit.total} PASS, ${res.audit.failed} FAIL)`, 'warn');
+        toast(`Sent ${state.selectedProfile} but NOT verified — reconnect and run Verify.`, 'warn');
       } else {
         toast(`Provisioned ${state.selectedProfile} (${res.audit.passed}/${res.audit.total} checks PASS)`, res.audit.failed ? 'warn' : 'ok');
       }
@@ -2352,7 +2437,14 @@ function wireEvents() {
     try {
       const audit = await api('/api/audit', { method: 'POST', body: JSON.stringify({ profile_key: state.selectedProfile }) });
       renderAudit(audit);
-      toast(`Audit complete: ${audit.passed}/${audit.total} PASS`, audit.failed ? 'warn' : 'ok');
+      if (audit.verified === false) {
+        toast('Audit NOT verified — reconnect and run Verify again.', 'warn');
+      } else {
+        toast(`Audit complete: ${audit.passed}/${audit.total} PASS`, audit.failed ? 'warn' : 'ok');
+      }
+      if (audit.binding === 'mismatch') {
+        toast('This radio and profile are not bound to each other. Bindings were not changed.', 'warn');
+      }
     } catch (e) {
       toast(e.message, 'err');
     } finally {
@@ -2419,27 +2511,44 @@ function wireEvents() {
     btn.addEventListener('click', async () => {
       const mode = btn.dataset.modeSwitch;
       const target = btn.dataset.target;
-      try {
-        const res = await api('/api/mode-switch', {
-          method: 'POST',
-          body: JSON.stringify({ target, mode }),
-        });
-        const resEl = $('mode-switch-result');
-        resEl.textContent = JSON.stringify(res.results, null, 2);
-        resEl.style.display = 'block';
-        if (res.ok) {
-          toast(`Switched ${target} → ${mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy'}`, 'ok');
-        } else {
-          const results = res.results || [];
-          const failed = results.filter((r) => !r.ok);
-          const reasons = failed.map((r) => `${r.node_id}: ${r.error}`).join('; ');
-          toast(
-            `Mode switch ${res.partial ? 'partially failed' : 'failed'}: ${results.length - failed.length}/${results.length} succeeded; fleet mode not saved. ${reasons}`,
-            res.partial ? 'warn' : 'err',
-          );
+      const label = mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy';
+      const buttons = document.querySelectorAll('[data-mode-switch]');
+      let nodeIds = null;
+      let retry = true;
+      while (retry) {
+        retry = false;
+        buttons.forEach((b) => { b.disabled = true; });
+        try {
+          const res = await api('/api/mode-switch', {
+            method: 'POST',
+            body: JSON.stringify(nodeIds ? { target, mode, node_ids: nodeIds } : { target, mode }),
+          });
+          const resEl = $('mode-switch-result');
+          resEl.textContent = JSON.stringify(res.results, null, 2);
+          resEl.style.display = 'block';
+          const total = res.results.length;
+          const confirmed = res.results.filter((r) => r.ok).length;
+          const warned = res.aead_applied === false || res.results.some((r) => r.verified === false);
+          if (res.ok && !warned) {
+            toast(`Switched ${target} → ${label} (${confirmed}/${total} confirmed)`, 'ok');
+          } else if (res.ok) {
+            toast(`Switched ${target} → ${label} with warnings (AEAD not applied or write unverified) — see results`, 'warn');
+          } else {
+            toast(`${label}: only ${confirmed}/${total} confirmed — fleet mode not changed`, res.partial ? 'warn' : 'err');
+          }
+          await refreshAllData();
+          if (!res.ok && target === 'ota_fleet'
+              && confirm(`${confirmed}/${total} node(s) confirmed. Retry the ${res.failed_node_ids.length} pending node(s)?`)) {
+            nodeIds = res.failed_node_ids;
+            retry = true;
+          }
+        } catch (e) {
+          toast(e.message, 'err');
+          await refreshAllData();
+        } finally {
+          buttons.forEach((b) => { b.disabled = false; });
         }
-        await refreshAllData();
-      } catch (e) { toast(e.message, 'err'); }
+      }
     });
   });
 
@@ -2484,7 +2593,11 @@ function wireEvents() {
       await refreshBackups();
       renderMonitor();
       $('modal-import-secrets').classList.remove('open');
-      toast(`Imported blueprint + ${res.backups_imported} YAML backup(s).`, 'ok');
+      const kept = res.previous_blueprint_file ? ` Previous blueprint kept as ${res.previous_blueprint_file}.` : '';
+      toast(`Imported blueprint + ${res.backups_imported} YAML backup(s).${kept}`, 'ok');
+      if (parsed.bundle_type === 'guest_invite' && parsed.blueprint && parsed.blueprint.admin_public_key) {
+        toast("This invite has a remote-admin key: provisioning with 'Write Admin Key' ticked lets its owner change your radio remotely.", 'warn');
+      }
     } catch (e) { toast(`Import failed: ${e.message}`, 'err'); }
   });
 
@@ -2510,7 +2623,8 @@ function wireEvents() {
         return;
       }
       $('modal-restore').classList.remove('open');
-      toast(res.message, 'ok');
+      toast(res.message, res.verified === false ? 'warn' : 'ok');
+      (res.notes || []).forEach((n) => toast(n, 'warn'));
       await refreshLiveData();
     } catch (e) { toast(e.message, 'err'); }
   });
@@ -2561,7 +2675,8 @@ function wireEvents() {
   $('btn-pull-v4').addEventListener('click', async () => {
     try {
       const res = await api('/api/tools/pull-v4-csv', { method: 'POST', body: JSON.stringify({ host: $('v4-host').value.trim() }) });
-      toast(`Imported ${res.imported} range points (${res.saved_file})`, 'ok');
+      const skipped = res.skipped ? `, skipped ${res.skipped} unreadable row(s)` : '';
+      toast(`Imported ${res.imported} range points${skipped} (${res.saved_file})`, res.skipped ? 'warn' : 'ok');
       await refreshLiveData();
     } catch (e) { toast(e.message, 'err'); }
   });
@@ -2604,6 +2719,11 @@ async function sendChat() {
 }
 
 async function uploadTrack(file) {
+  const tooLarge = 'Track file is too large (20 MB limit).';
+  if (file.size > 20 * 1024 * 1024) {
+    toast(tooLarge, 'err');
+    return;
+  }
   const fd = new FormData();
   fd.append('file', file);
   try {
@@ -2619,7 +2739,7 @@ async function uploadTrack(file) {
     renderMap();
     if (res.bbox) convoyMap.fitBbox(res.bbox);
     toast(`Loaded route overlay: ${res.filename}`, 'ok');
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { toast(e.status === 413 ? tooLarge : e.message, 'err'); }
 }
 
 /* ---------- Boot ---------- */

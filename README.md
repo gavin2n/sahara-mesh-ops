@@ -20,12 +20,6 @@ Supported boards include **Heltec V4 / V3 / Wireless Tracker / T114 / MeshPocket
 
 Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies** and automatic **SQLite WAL + daily JSONL** logging.
 
-### Local security & recovery
-
-- Only loopback `Host` names (and an explicit `--host` value) are accepted, and cross-origin state-changing HTTP/WebSocket requests are rejected. For LAN access or `0.0.0.0` / `::` binds, list the names/IPs in `SAHARA_ALLOWED_HOSTS` (comma-separated).
-- A damaged `fleet_blueprint.json` stops startup; a `.corrupt.<timestamp>` copy is kept and no keys are regenerated. Restore a good blueprint or secrets bundle, or deliberately move the damaged file away to start with new keys.
-- Packet database/JSONL files and debug logs written by earlier versions may still contain keys. Rotate keys if any were shared.
-
 > **Joining a closed convoy?** Start with **[`docs/JOINING_THE_CONVOY.md`](docs/JOINING_THE_CONVOY.md)** — step-by-step instructions to **(A)** clean-flash Meshtastic **`2.8.4`**, **(B)** import the universal **`convoy_guest_invite.json`** in **Fleet Setup → Import Group Invite…** *(use `convoy_secrets_bundle.json` in Backups & Mode for your own 1Password backup)*, **(C)** click **Auto-Configure** (or pick your Device + Use Case) & verify `PASS`, and **(D)** pair ATAK-CIV `2.8`.
 
 ---
@@ -37,7 +31,8 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
    - **Silicon Labs CP210x** or **WCH CH340 / CH9102**
    - nRF52840 boards (*T114, Wio Tracker L1 Pro/E-Ink, MeshPocket, WisMesh Pocket/Tag, RAK4631, T-Echo, T1000-E, Solar Node*) use native Windows USB CDC drivers.
 3. Download/clone this repo, then double-click **`setup.bat`**.
-   - `requirements.txt` pins exact tested versions (including `protobuf==6.33.6`) to avoid the known `meshtastic/python#919` CLI reset bug.
+   - Use Python **3.11 to 3.14**; the setup scripts refuse other versions.
+   - `requirements.txt` pins exact, tested versions (including `protobuf` 6.x, which avoids the known `meshtastic/python#919` CLI reset bug). To upgrade: change the pins, run the tests, then bench-test a radio.
 4. Test offline immediately with **`start_demo.bat`** — runs the built-in 5-radio convoy simulator along the bundled Morocco corridor.
 5. For real radios, double-click **`start.bat`**.
 
@@ -47,6 +42,7 @@ Everything runs locally at `http://127.0.0.1:8765` with **zero CDN dependencies*
 2. Copy the entire **`dist\SaharaMeshOps\`** folder to the target Windows machine.
 3. Run **`SaharaMeshOps.exe`** — it auto-opens `http://127.0.0.1:8765` and stores writable runtime data (`data\backups\`, `data\logs\`, `data\tiles\`, `data\fleet_blueprint.json`, SQLite DB) right next to the EXE.
    - Pass `--demo` to launch the simulator, `--data-dir <path>` for an isolated/multi-fleet data directory, or `--no-browser` for headless runs.
+   - `--data-dir` holds everything the app writes, including uploaded tracks (`tracks/`) and synced routes (`routes/`, which take precedence over the bundled ones). Tracks uploaded by earlier versions while using `--data-dir` are still in the default `data/tracks/`; move them by hand if wanted.
 
 ---
 
@@ -72,6 +68,10 @@ Out of the box, the **Offline Map** tab bundles:
 - **Offline Graticule** fallback canvas underneath any gaps outside cached packs.
 - **All 5 GPX routes** from [`gavin2n/morocco-2027`](https://github.com/gavin2n/morocco-2027) in `routes/` (plus drag-and-drop support for your own `.gpx`/`.kml` overlays and custom `.mbtiles` packs).
 
+Uploads are limited to **20 MB** per file. A file never replaces a different one of the same name; it is renamed (`name_2.gpx`).
+
+**Pull CSV** accepts only a radio on a private network (`10.x`, `172.16–31.x`, `192.168.x`, or `fc00::/7`), given as an IP address or host name without a port.
+
 Extend zoom levels (`z11`/`z12`) or write-through cache **any** region in the world via the **Offline OpenTopoMap Pack** sidebar panel or `scripts/download_opentopo.py`.
 
 ---
@@ -92,12 +92,13 @@ Extend zoom levels (`z11`/`z12`) or write-through cache **any** region in the wo
    - Review any live **compatibility warnings** (e.g. ESP32 battery/solar draw, no-GPS standalone tracker, stationary `ROUTER_LATE`) and optionally fine-tune any field in the collapsible **RF, GPS & Power Tuning** drawer.
    - On your **base relay (`CLIENT_BASE`)** first: click **Grab Connected** next to *Remote Admin Public Key* and **Save Blueprint** for OTA Fleet Mode Switching.
    - Click **1. Backup Current** → **3. Provision Profile** → verify **0 FAIL** in the **2.8 Configuration Audit** table.
+   - An audit never binds a radio to a profile; provisioning or **Bind to This Profile** does. Backup restores are re-read and verified over USB and TCP (not Bluetooth).
    - *(Heltec V4 only: tick `Apply Heltec V4 L76K pins (39/38/34)` if a wipe reports `No GPS present`.)*
    - *(Any Wi-Fi-capable ESP32 board: tick **Enable / Keep Wi-Fi ON** for camp TCP `4403` / `rangetest.csv`; provisioning refuses to disable Wi-Fi while connected over TCP.)*
 4. **Secrets & Guest Invites (Never Commit to Git)**:
    - Backups live in `data/backups/` (gitignored). **Key-Guard** defaults to **Settings Only** and blocks cross-node private-key cloning.
    - **Export 1Password JSON** (`convoy_secrets_bundle.json`): full owner backup (all profiles, bindings, per-profile Wi-Fi creds, and YAML private-key backups).
-   - **Export Group Invite** (`convoy_guest_invite.json`, directly in **Fleet Setup**): one universal sanitized file containing **only** shared RF settings, `Ch 0` PSK, Fixed BLE PIN, and a single neutral `My Radio` slot — zero owner names, IDs, Wi-Fi creds, or private keys. Guests plug in any radio and click **Auto-Configure** (or pick Device × Use Case).
+   - **Export Group Invite** (`convoy_guest_invite.json`, directly in **Fleet Setup**): one universal sanitized file containing shared RF settings, `Ch 0` PSK, Fixed BLE PIN, a single neutral `My Radio` slot and, if the blueprint has one, the lead's **remote-admin public key** — zero owner names, IDs, Wi-Fi creds, or private keys. Provisioning with **Write Admin Key** ticked lets the holder of the matching private key change that radio remotely; guests untick it to refuse. Guests plug in any radio and click **Auto-Configure** (or pick Device × Use Case).
 5. **Phone QR Pairing**: Click **Public+Convoy QR** or **Secure QR** for 100% offline SVG QR scanning.
 
 ---
@@ -117,12 +118,28 @@ In **Backups & Mode**:
 - **Mode A (Public + Convoy)**: `Ch 0 Convoy` (32-bit exact GPS) + `Ch 1 LongFast` (muted, `position_precision = 0`), Rebroadcast `ALL` *(except `NONE` trackers/battery-saving)*.
 - **Mode B (Off-Grid Secure)**: Disables `Ch 1 LongFast`, switches Rebroadcast to `LOCAL_ONLY` *(except `NONE`)*, optionally switches to `MEDIUM_FAST` or `LONG_MODERATE`.
 - Switch via **Local USB** or **OTA Fleet** (requires Admin Key provisioned).
+- The saved fleet mode changes only when **every target confirms**. Failed nodes can be retried on their own. A node reported as *uncertain* may already have switched, so check it over USB.
+- If any remote node fails, the **connected radio is held back** so it can still reach the failed nodes.
+- AEAD follows the blueprint toggle, but must currently be set in the Meshtastic app: the installed Python bindings do not expose `use_aead`.
+
+---
+
+## Security & Recovery
+
+- **Damaged blueprint:** if `fleet_blueprint.json` cannot be parsed or validated, the original is kept beside it as `fleet_blueprint.corrupt-<time>-<id>.json` and whatever is still valid is salvaged. The app shows a warning until you move or delete that copy. **The copy contains your keys** — treat it like the blueprint. Check the fleet key before provisioning.
+- **Blueprint copies:** before an import or a fleet key change, the previous blueprint is kept beside the live file as `fleet_blueprint.before-<time>-<id>.json`. To restore one, load it through **Import Secrets JSON**. **These copies contain live keys** and are never removed automatically, so protect or delete them.
+- **One radio operation at a time:** provision, restore, backup, audit, mode switch, reset, RF exercise, range test setup, connect and secrets import are refused while another is running. **Disconnect** cancels the running operation. Settings already sent but not committed may stay in the radio's memory until it reboots.
+- **Access control:** no login token is required; `Host` allowlist and cross-origin checks still protect every HTTP route and `/ws`.
+- **LAN access:** starting with `--host 0.0.0.0` exposes plain HTTP on the LAN (not encrypted), so use only on a network you trust.
+- **Host names:** IP addresses, `localhost`, this computer's name and `<name>.local` are accepted. Add others with `--allowed-host <name>` (repeatable).
+- **Logs shared earlier:** debug logs and packet exports shared before this fix may contain keys. Rotate those keys (channel PSK and radio private keys).
 
 ---
 
 ## 7. Camp Logging, Exports & Tests
 
 - Live logging to `data/sahara_mesh_ops.db` (SQLite WAL) + `data/logs/packets_YYYY-MM-DD.jsonl`.
+- The demo simulator writes to its own `data/sahara_mesh_ops_demo.db` and `data/logs/demo/`. While the demo runs, the UI and exports show demo data only (export files are prefixed `demo_`). Demo rows that earlier versions stored in the real database are moved to the demo database at startup; old JSONL files in `data/logs/` are left untouched and may still contain demo lines.
 - One-click exports: **Packets CSV/JSONL**, **Telemetry CSV**, **RangeTest CSV**, **Convoy GPX**, **ATAK KML**, and full **SQLite DB**.
 - Run automated tests:
   ```bash

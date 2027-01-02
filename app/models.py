@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import base64
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from meshtastic.protobuf import config_pb2
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 OperatingMode = Literal["public_convoy", "offgrid_secure"]
@@ -48,9 +48,10 @@ class NodeProfile(BaseModel):
     has_gps: bool = True
     gps_mode: str = "ENABLED"
     fixed_position: bool = False
-    fixed_latitude: Optional[float] = None
-    fixed_longitude: Optional[float] = None
-    fixed_altitude: Optional[float] = None
+    # Surveyed mast location; no model-level validator so that salvage never drops the whole profile
+    fixed_latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    fixed_longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    fixed_altitude: int = Field(default=0, ge=-500, le=10000)
     gps_update_interval: int = 30
     gps_attempt_time: int = 120
     smart_min_dist: int = 100
@@ -88,8 +89,31 @@ class NodeProfile(BaseModel):
     compatibility_warnings: List[str] = Field(default_factory=list)
 
 
+def _normalise_psk(value: str) -> str:
+    """Canonical form of a channel PSK. Error messages never contain the key."""
+    s = "".join(value.split())
+    if s.lower().startswith("base64:"):
+        s = s[7:]
+    if not s:
+        return ""
+    if s.lower() == "default":
+        return "AQ=="
+    if s.lower() == "none":
+        return "none"
+    body = s.rstrip("=")
+    std = body.replace("-", "+").replace("_", "/")
+    try:
+        if len(s) - len(body) > 2:
+            raise ValueError("bad padding")
+        raw = base64.b64decode(std + "=" * (-len(std) % 4), validate=True)
+    except ValueError:
+        raise ValueError("PSK is not valid base64.") from None
+    if len(raw) not in (1, 16, 32):
+        raise ValueError(f"PSK must decode to 1, 16 or 32 bytes (got {len(raw)}).")
+    return base64.b64encode(raw).decode("ascii")
+
+
 class FleetBlueprint(BaseModel):
-    # Keeps rejected keys out of validation error strings.
     model_config = ConfigDict(hide_input_in_errors=True)
 
     region: str = "EU_868"
@@ -116,27 +140,15 @@ class FleetBlueprint(BaseModel):
     @field_validator("region")
     @classmethod
     def _check_region(cls, value: str) -> str:
-        known = config_pb2.Config.LoRaConfig.RegionCode.DESCRIPTOR.values_by_name
-        if value == "UNSET" or value not in known:
-            raise ValueError(f"Unknown or unset LoRa region: {value!r}")
-        return value
+        name = value.strip().upper()
+        if name not in config_pb2.Config.LoRaConfig.RegionCode.keys():
+            raise ValueError("Unknown LoRa region code.")
+        return name
 
     @field_validator("convoy_psk", "public_psk")
     @classmethod
-    def _check_psk(cls, value: str, info: Any) -> str:
-        # Never include the key itself in an error message.
-        value = value.strip()
-        if not value:
-            return ""
-        try:
-            raw = base64.b64decode(value, validate=True)
-        except ValueError:
-            raise ValueError(f"{info.field_name} must be valid base64") from None
-        allowed = (16, 32) if info.field_name == "convoy_psk" else (1, 16, 32)
-        if len(raw) not in allowed:
-            sizes = ", ".join(str(n) for n in allowed)
-            raise ValueError(f"{info.field_name} must decode to {sizes} bytes, got {len(raw)}")
-        return base64.b64encode(raw).decode("ascii")
+    def _check_psk(cls, value: str) -> str:
+        return _normalise_psk(value)
 
 
 class ConnectionRequest(BaseModel):
@@ -147,7 +159,29 @@ class ConnectionRequest(BaseModel):
     ble_address: Optional[str] = None
 
 
-class ProvisionRequest(BaseModel):
+class FixedCoordinatesRequest(BaseModel):
+    fixed_latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    fixed_longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    fixed_altitude: Optional[int] = Field(default=None, ge=-500, le=10000)
+
+    @model_validator(mode="after")
+    def _check_coordinates(self) -> "FixedCoordinatesRequest":
+        if (self.fixed_latitude is None) != (self.fixed_longitude is None):
+            raise ValueError("Enter both latitude and longitude, or neither.")
+        if self.fixed_latitude == 0 and self.fixed_longitude == 0:
+            raise ValueError("0,0 is not a valid fixed position.")
+        return self
+
+    def coordinate_update(self) -> Optional[Tuple[Optional[float], Optional[float], int]]:
+        """None keeps the stored coordinates; (None, None, 0) clears them."""
+        if not {"fixed_latitude", "fixed_longitude"} & self.model_fields_set:
+            return None
+        if self.fixed_latitude is None:
+            return (None, None, 0)
+        return (self.fixed_latitude, self.fixed_longitude, self.fixed_altitude or 0)
+
+
+class ProvisionRequest(FixedCoordinatesRequest):
     profile_key: str
     mode: Optional[OperatingMode] = None
     override_long_name: Optional[str] = None
@@ -179,7 +213,7 @@ class ProvisionRequest(BaseModel):
     node_info_broadcast_secs: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
-class ProfileCreateRequest(BaseModel):
+class ProfileCreateRequest(FixedCoordinatesRequest):
     key: Optional[str] = None
     label: Optional[str] = None
     device_id: Optional[str] = None
@@ -204,7 +238,7 @@ class ProfileCreateRequest(BaseModel):
     node_info_broadcast_secs: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
-class ProfileUpdateRequest(BaseModel):
+class ProfileUpdateRequest(FixedCoordinatesRequest):
     label: Optional[str] = None
     device_id: Optional[str] = None
     use_case: Optional[str] = None
@@ -301,7 +335,7 @@ class RangeTestControlRequest(BaseModel):
 
 
 class V4PullRequest(BaseModel):
-    host: str = "meshtastic.local"
+    host: str = Field(default="meshtastic.local", max_length=253)
     scheme: Literal["http", "https"] = "http"
     timeout_secs: float = Field(default=8.0, ge=1.0, le=30.0)
 

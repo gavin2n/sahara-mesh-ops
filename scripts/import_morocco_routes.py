@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import math
-import os
+import shutil
+import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,9 +15,16 @@ from typing import Any, Dict, List
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app.paths import replace_file  # noqa: E402
+
 ROUTES_DIR = REPO_ROOT / "routes"
 MANIFEST_PATH = ROUTES_DIR / "manifest.json"
 RAW_BASE = "https://raw.githubusercontent.com/gavin2n/morocco-2027/main"
+MAX_ROUTE_BYTES = 50 * 1024 * 1024
+_SYNC_LOCK = threading.Lock()
 
 MOROCCO_ROUTE_SPECS: List[Dict[str, Any]] = [
     {
@@ -138,55 +147,99 @@ def compute_gpx_stats(gpx_path: Path) -> Dict[str, Any]:
     }
 
 
-def _validate_route_payload(data: bytes, staged: Path) -> Dict[str, Any]:
-    """Validate a downloaded GPX payload by writing it to a staging path; raise ValueError if unusable."""
-    if not data.strip():
-        raise ValueError(f"{staged.name}: empty payload")
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise ValueError(f"{staged.name}: malformed XML ({exc})") from exc
+def _download(client: httpx.Client, url: str, dest: Path) -> None:
+    size = 0
+    with client.stream("GET", url) as resp:
+        resp.raise_for_status()
+        with dest.open("wb") as fh:
+            for chunk in resp.iter_bytes():
+                size += len(chunk)
+                if size > MAX_ROUTE_BYTES:
+                    raise ValueError(f"{dest.name} is larger than {MAX_ROUTE_BYTES} bytes.")
+                fh.write(chunk)
+
+
+def _validated_stats(path: Path) -> Dict[str, Any]:
+    root = ET.fromstring(path.read_text(encoding="utf-8", errors="replace"))
     if _strip_ns(root.tag) != "gpx":
-        raise ValueError(f"{staged.name}: root element is not <gpx>")
-    staged.write_bytes(data)
-    try:
-        stats = compute_gpx_stats(staged)
-    except (KeyError, ValueError) as exc:
-        raise ValueError(f"{staged.name}: invalid GPX coordinates ({exc})") from exc
-    if stats["points"] + stats["waypoints"] == 0:
-        raise ValueError(f"{staged.name}: no track, route or waypoint points")
+        raise ValueError(f"{path.name} is not a GPX file.")
+    for elem in root.iter():
+        if _strip_ns(elem.tag) in ("wpt", "trkpt", "rtept"):
+            lat, lon = float(elem.attrib["lat"]), float(elem.attrib["lon"])
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise ValueError(f"{path.name} has invalid coordinates.")
+    stats = compute_gpx_stats(path)
+    if stats["points"] <= 0 or stats["tracks"] <= 0:
+        raise ValueError(f"{path.name} has no track points.")
     return stats
 
 
+def _commit(staging: Path, routes_dir: Path, names: List[str]) -> None:
+    """Move the staged files into place, restoring the previous ones if any step fails."""
+    backup = staging / "backup"
+    backup.mkdir()
+    existed = set()
+    for name in names:
+        if (routes_dir / name).exists():
+            shutil.copy2(routes_dir / name, backup / name)
+            existed.add(name)
+    touched: List[str] = []
+    try:
+        for name in names:
+            replace_file(staging / name, routes_dir / name)
+            touched.append(name)
+    except BaseException as exc:
+        failed: List[str] = []
+        for name in touched:
+            try:
+                if name in existed:
+                    replace_file(backup / name, routes_dir / name)
+                else:
+                    (routes_dir / name).unlink(missing_ok=True)
+            except OSError:
+                failed.append(name)
+        if failed:
+            raise RuntimeError(
+                f"Route sync failed and could not restore {', '.join(failed)}; the originals are in {backup}."
+            ) from exc
+        raise
+
+
 def sync_morocco_routes(routes_dir: Path = ROUTES_DIR, timeout: float = 30.0) -> Dict[str, Any]:
+    routes_dir = Path(routes_dir)
     routes_dir.mkdir(parents=True, exist_ok=True)
-    entries: List[Dict[str, Any]] = []
-    # Stage inside routes_dir so the final os.replace stays on one filesystem.
-    with tempfile.TemporaryDirectory(prefix=".sync-", dir=routes_dir) as staging_name:
-        staging = Path(staging_name)
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "SaharaMeshOps/1.0"}) as client:
-            for spec in MOROCCO_ROUTE_SPECS:
-                url = f"{RAW_BASE}/{spec['id']}"
-                resp = client.get(url)
-                resp.raise_for_status()
-                stats = _validate_route_payload(resp.content, staging / spec["id"])
-                entries.append({**spec, "source_repo": "gavin2n/morocco-2027", "source_url": url, **stats})
+    with _SYNC_LOCK:
+        staging = Path(tempfile.mkdtemp(prefix=".sync-", dir=str(routes_dir)))
+        keep_staging = False
+        try:
+            entries: List[Dict[str, Any]] = []
+            with httpx.Client(
+                timeout=timeout, follow_redirects=True, headers={"User-Agent": "SaharaMeshOps/1.0"}
+            ) as client:
+                for spec in MOROCCO_ROUTE_SPECS:
+                    url = f"{RAW_BASE}/{spec['id']}"
+                    staged = staging / spec["id"]
+                    _download(client, url, staged)
+                    stats = _validated_stats(staged)
+                    entries.append({**spec, "source_repo": "gavin2n/morocco-2027", "source_url": url, **stats})
 
-        manifest = {
-            "source_repo": "gavin2n/morocco-2027",
-            "source_pages": "https://gavin2n.github.io/morocco-2027/",
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "routes": entries,
-        }
-        staged_manifest = staging / "manifest.json"
-        staged_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        json.loads(staged_manifest.read_text(encoding="utf-8"))  # well-formed JSON before any swap
-
-        # Every payload validated: only now replace the bundled files.
-        for spec in MOROCCO_ROUTE_SPECS:
-            os.replace(staging / spec["id"], routes_dir / spec["id"])
-        os.replace(staged_manifest, routes_dir / "manifest.json")
-    return manifest
+            manifest = {
+                "source_repo": "gavin2n/morocco-2027",
+                "source_pages": "https://gavin2n.github.io/morocco-2027/",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "routes": entries,
+            }
+            (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            try:
+                # The manifest goes last, so it never describes files that are not in place yet
+                _commit(staging, routes_dir, [e["id"] for e in entries] + ["manifest.json"])
+            except RuntimeError:
+                keep_staging = True  # it holds the only copy of the originals
+                raise
+            return manifest
+        finally:
+            if not keep_staging:
+                shutil.rmtree(staging, ignore_errors=True)
 
 
 if __name__ == "__main__":

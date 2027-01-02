@@ -1,6 +1,12 @@
 """Tests for Convoy Mesh Ops 3-axis Device x Use Case x Region profiles, 2.8 config builder, QR ChannelSet URL, and auditor."""
 import base64
+import json
+from pathlib import Path
 
+import pytest
+
+from app.models import FleetBlueprint
+from app.profiles import blueprint_recovery_notice, load_blueprint, save_blueprint
 from app.device_catalog import (
     DEVICE_CATALOG,
     HARDWARE_PRESETS,
@@ -21,6 +27,120 @@ from app.profiles import (
     encode_channel_url,
     psk_fingerprint,
 )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("region", "MARS_1"), ("convoy_psk", "not base64!"), ("public_psk", base64.b64encode(b"x" * 5).decode())],
+)
+def test_invalid_region_or_psk_is_rejected_and_salvaged(tmp_path: Path, field, value):
+    data = create_default_blueprint().model_dump()
+    data[field] = value
+    with pytest.raises(ValueError) as exc:
+        FleetBlueprint.model_validate(data)
+    assert value not in str(exc.value)
+
+    target = tmp_path / "fleet_blueprint.json"
+    target.write_text(json.dumps(data), encoding="utf-8")
+    loaded = load_blueprint(target)
+    assert getattr(loaded, field) != value
+    assert loaded.fixed_ble_pin == data["fixed_ble_pin"]
+    assert "region" in blueprint_recovery_notice(target)
+
+
+def test_region_and_psk_are_normalised(tmp_path: Path):
+    key = bytes(range(224, 256))
+    std = base64.b64encode(key).decode()
+    data = create_default_blueprint().model_dump()
+    for variant in (f"base64:{std}", std.rstrip("="), base64.urlsafe_b64encode(key).decode()):
+        data.update(region=" eu_868 ", convoy_psk=variant, public_psk="default")
+        target = tmp_path / "fleet_blueprint.json"
+        target.write_text(json.dumps(data), encoding="utf-8")
+        bp = load_blueprint(target)
+        assert (bp.region, bp.convoy_psk, bp.public_psk) == ("EU_868", std, "AQ==")
+        assert blueprint_recovery_notice(target) == ""
+
+
+def test_save_is_atomic(tmp_path: Path, monkeypatch):
+    target = tmp_path / "fleet_blueprint.json"
+    bp = create_default_blueprint()
+    save_blueprint(bp, target)
+    assert load_blueprint(target) == bp
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+    before = target.read_bytes()
+
+    def fail(*_args):
+        raise OSError("power cut")
+
+    monkeypatch.setattr("app.paths.os.replace", fail)
+    with pytest.raises(OSError):
+        save_blueprint(create_default_blueprint(), target)
+    assert target.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+def test_truncated_blueprint_is_kept(tmp_path: Path):
+    target = tmp_path / "fleet_blueprint.json"
+    save_blueprint(create_default_blueprint(), target)
+    damaged = target.read_bytes()[:200]
+    target.write_bytes(damaged)
+    assert blueprint_recovery_notice(target) == ""
+
+    load_blueprint(target)
+    copies = list(tmp_path.glob("fleet_blueprint.corrupt-*.json"))
+    assert len(copies) == 1 and copies[0].read_bytes() == damaged
+    assert copies[0].name in blueprint_recovery_notice(target)
+
+
+def test_unreadable_blueprint_is_not_overwritten(tmp_path: Path, monkeypatch):
+    target = tmp_path / "fleet_blueprint.json"
+    target.write_text("{}", encoding="utf-8")
+
+    def deny(_self):
+        raise PermissionError(13, "denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", deny)
+        with pytest.raises(OSError):
+            load_blueprint(target)
+    assert target.read_text(encoding="utf-8") == "{}"
+
+
+def test_bom_blueprint_loads_with_same_psk(tmp_path: Path):
+    target = tmp_path / "fleet_blueprint.json"
+    bp = create_default_blueprint()
+    target.write_text(bp.model_dump_json(), encoding="utf-8-sig")
+    assert load_blueprint(target).convoy_psk == bp.convoy_psk
+    assert blueprint_recovery_notice(target) == ""
+
+
+def test_invalid_field_preserves_keys_and_bindings(tmp_path: Path):
+    target = tmp_path / "fleet_blueprint.json"
+    bp = create_default_blueprint()
+    bp.profiles["lead_base"].bound_node_id = "!11223344"
+    data = bp.model_dump()
+    data["secure_preset"] = "NOT_A_PRESET"
+    data["profiles"]["lead_base"]["long_name"] = "x" * 40
+    data["profiles"]["lead_base"]["tx_power"] = "loud"
+    del data["profiles"]["lead_base"]["label"]
+    target.write_text(json.dumps(data), encoding="utf-8")
+
+    loaded = load_blueprint(target)
+    assert loaded.convoy_psk == bp.convoy_psk
+    assert loaded.fixed_ble_pin == bp.fixed_ble_pin
+    assert loaded.profiles["lead_base"].bound_node_id == "!11223344"
+    assert loaded.profiles["lead_base"].long_name == "x" * 24
+    assert blueprint_recovery_notice(target)
+
+
+def test_blank_psk_stays_stable(tmp_path: Path):
+    target = tmp_path / "fleet_blueprint.json"
+    data = create_default_blueprint().model_dump()
+    data["convoy_psk"] = ""
+    target.write_text(json.dumps(data), encoding="utf-8")
+    first = load_blueprint(target).convoy_psk
+    assert first and load_blueprint(target).convoy_psk == first
 
 
 def test_all_default_profiles_pass_audit_in_both_modes():
@@ -258,6 +378,56 @@ def test_psk_fingerprints_and_diff_config_for_rewrite():
     actual_new_fields["position"]["gps_attempt_time"] = 30
     patch_new = diff_config_for_rewrite(desired, actual_new_fields)
     assert set(patch_new.keys()) == {"power", "device", "position"}
+
+
+def test_fixed_coordinates_admin_keys_and_full_diff():
+    bp = create_default_blueprint()
+    plain = build_desired_config(bp, "camp_solar")
+    assert "fixed_coordinates" not in plain and "admin_keys" not in plain["security"]
+    audit = audit_node_config(plain, bp, "camp_solar")
+    assert next(c for c in audit["checks"] if c["key"] == "fixed_coordinates")["status"] == "warn"
+    assert audit["ready"] is True
+
+    tuned = apply_profile_tuning(bp.profiles["camp_solar"], fixed_coordinates=(31.5, -4.25, 700))
+    bp.profiles["camp_solar"] = apply_profile_tuning(tuned, use_case="car_powered")
+    assert bp.profiles["camp_solar"].fixed_latitude == 31.5  # survives a rebuild
+    bp.profiles["camp_solar"] = tuned
+    desired = build_desired_config(bp, "camp_solar")
+    assert desired["fixed_coordinates"] == {"latitude": 31.5, "longitude": -4.25, "altitude": 700}
+    audit = audit_node_config(desired, bp, "camp_solar")
+    assert next(c for c in audit["checks"] if c["key"] == "fixed_coordinates")["status"] == "pass"
+    assert diff_config_for_rewrite(desired, plain)["fixed_coordinates"] == desired["fixed_coordinates"]
+
+    actual = build_desired_config(bp, "camp_solar")
+    actual["modules"]["neighbor_info"]["enabled"] = True
+    want = build_desired_config(bp, "camp_solar")
+    want["modules"] = {"neighbor_info": {"enabled": False}, "range_test": {"enabled": False}}
+    actual["modules"]["range_test"] = {"enabled": True}
+    assert set(diff_config_for_rewrite(want, actual, full=True)["modules"]) == {"neighbor_info", "range_test"}
+    assert diff_config_for_rewrite(desired, desired, full=True) == {}
+
+
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize(
+    "want,got,rewrite",
+    [
+        (0, 21600, False),
+        (3600, 14400, False),
+        (0, 0, False),
+        (14400, 14400, False),
+        (14400, 21600, True),
+        (43200, 21600, True),
+        (3600, 0, True),
+    ],
+)
+def test_neighbor_interval_firmware_minimum(full, want, got, rewrite):
+    def cfg(interval, enabled=False):
+        return {"modules": {"neighbor_info": {"enabled": enabled, "update_interval": interval}}}
+
+    patch = diff_config_for_rewrite(cfg(want), cfg(got), full=full)
+    assert patch == (cfg(want) if rewrite else {})
+    # the interval rule must not hide a module that stayed enabled
+    assert diff_config_for_rewrite(cfg(0), cfg(21600, enabled=True), full=full) == cfg(0)
 
 
 def test_device_catalog_detection_and_all_combinations_audit():

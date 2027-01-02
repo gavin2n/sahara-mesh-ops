@@ -6,11 +6,12 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .paths import BUNDLE_ROOT, DATA_DIR
+from .paths import BUNDLE_ROOT, DATA_DIR, atomic_write_bytes
 
 REPO_ROOT = BUNDLE_ROOT
 DEFAULT_TILES_DIR = DATA_DIR / "tiles"
@@ -20,8 +21,10 @@ DEFAULT_STARTER_MBTILES = BUNDLE_ROOT / "assets" / "morocco_opentopo_starter.mbt
 DEFAULT_ACTIVE_OPENTOPO = DEFAULT_TILES_DIR / "morocco_opentopo.mbtiles"
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
-MAX_TRACK_UPLOAD_BYTES = 20 * 1024 * 1024
 _GEOJSON_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+MAX_TRACK_BYTES = 20 * 1024 * 1024
+_MAX_STEM_CHARS = 100
+_UPLOAD_LOCK = threading.Lock()
 
 
 def ensure_starter_mbtiles(
@@ -325,16 +328,23 @@ def _load_route_manifest(routes_dir: Path) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+def _route_dirs(routes_dir: Optional[Path], synced_routes_dir: Optional[Path]) -> List[Path]:
+    """Route folders in lookup order: routes synced into the data dir shadow the bundled ones."""
+    rdir = Path(routes_dir) if routes_dir else DEFAULT_ROUTES_DIR
+    return [Path(synced_routes_dir), rdir] if synced_routes_dir else [rdir]
+
+
 def resolve_track_path(
     track_id: str,
     routes_dir: Optional[Path] = None,
     tracks_dir: Optional[Path] = None,
+    *,
+    synced_routes_dir: Optional[Path] = None,
 ) -> Optional[Path]:
     if "/" in track_id or "\\" in track_id or ".." in track_id:
         return None
-    rdir = Path(routes_dir) if routes_dir else DEFAULT_ROUTES_DIR
     tdir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
-    for base in (rdir, tdir):
+    for base in (*_route_dirs(routes_dir, synced_routes_dir), tdir):
         if base.exists():
             cand = (base / track_id).resolve()
             if cand.parent == base.resolve() and cand.exists():
@@ -345,18 +355,22 @@ def resolve_track_path(
 def list_track_catalog(
     routes_dir: Optional[Path] = None,
     tracks_dir: Optional[Path] = None,
+    *,
+    synced_routes_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Return lightweight metadata for bundled Morocco 2027 routes and user-uploaded tracks."""
-    rdir = Path(routes_dir) if routes_dir else DEFAULT_ROUTES_DIR
+    route_dirs = _route_dirs(routes_dir, synced_routes_dir)
     tdir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
-    manifest = _load_route_manifest(rdir)
     catalog: List[Dict[str, Any]] = []
     seen = set()
 
     # Ordered manifest entries first
-    for rid, meta in manifest.items():
+    manifest_entries = [
+        (rdir, rid, meta) for rdir in route_dirs for rid, meta in _load_route_manifest(rdir).items()
+    ]
+    for rdir, rid, meta in manifest_entries:
         p = rdir / rid
-        if not p.exists():
+        if rid in seen or not p.exists():
             continue
         seen.add(rid)
         catalog.append(
@@ -379,9 +393,12 @@ def list_track_catalog(
         )
 
     # Any extra GPX/KML in routes/ not in manifest
-    if rdir.exists():
+    for rdir in route_dirs:
+        if not rdir.exists():
+            continue
         for p in sorted(rdir.iterdir()):
             if p.is_file() and p.suffix.lower() in (".gpx", ".kml") and p.name not in seen:
+                seen.add(p.name)
                 geo = _load_parsed_file(p)
                 st = _geojson_stats(geo)
                 catalog.append(
@@ -431,37 +448,69 @@ def get_track_geojson(
     track_id: str,
     routes_dir: Optional[Path] = None,
     tracks_dir: Optional[Path] = None,
+    *,
+    synced_routes_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    path = resolve_track_path(track_id, routes_dir=routes_dir, tracks_dir=tracks_dir)
+    path = resolve_track_path(
+        track_id, routes_dir=routes_dir, tracks_dir=tracks_dir, synced_routes_dir=synced_routes_dir
+    )
     if not path:
         return None
     return _load_parsed_file(path)
+
+
+def _check_coordinates(geo: Dict[str, Any]) -> None:
+    """NaN or out-of-range values would break the map and the JSON responses."""
+    for feat in geo["features"]:
+        geom = feat["geometry"]
+        coords = geom["coordinates"]
+        for lon, lat in [coords] if geom["type"] == "Point" else coords:
+            # Comparisons with NaN are False, so this rejects it too
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise ValueError("Track has coordinates outside the valid latitude/longitude range.")
 
 
 def save_and_parse_track(
     filename: str,
     content_bytes: bytes,
     tracks_dir: Optional[Path] = None,
+    *,
+    synced_routes_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    """Validate an uploaded track, then store it without replacing a different file."""
+    if len(content_bytes) > MAX_TRACK_BYTES:
+        raise ValueError(f"Track file is larger than {MAX_TRACK_BYTES // (1024 * 1024)} MB.")
+    safe_name = _SAFE_RE.sub("_", Path(filename).name).strip("_") or "route.gpx"
+    safe_name = re.sub(r"\.{2,}", ".", safe_name)  # resolve_track_path rejects ".."
+    suffix = Path(safe_name).suffix
+    if suffix.lower() not in (".gpx", ".kml"):
+        raise ValueError("Only .gpx and .kml files are accepted.")
+    stem = Path(safe_name).stem[:_MAX_STEM_CHARS].rstrip(".")
+
+    text = content_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    parse = parse_kml_to_geojson if suffix.lower() == ".kml" else parse_gpx_to_geojson
+    geo = parse(text, name=safe_name)
+    if not geo["features"]:
+        raise ValueError("No waypoints, tracks or routes found in the file.")
+    _check_coordinates(geo)
+
     target_dir = Path(tracks_dir) if tracks_dir else DEFAULT_TRACKS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
-    # Strip dots/underscores at the ends so names like ".." or "../x" can never resolve outside target_dir.
-    safe_name = _SAFE_RE.sub("_", Path(filename).name).strip("._") or "route.gpx"
-    stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
-    # Never overwrite an existing track: take the first free "<stem>_<n><suffix>" name.
-    for n in range(1000):
-        candidate = safe_name if n == 0 else f"{stem}_{n}{suffix}"
-        out_path = target_dir / candidate
-        try:
-            with out_path.open("xb") as fh:
-                fh.write(content_bytes)
-            break
-        except FileExistsError:
-            continue
-    else:
-        raise FileExistsError(f"Too many tracks already saved as {safe_name!r}")
+    with _UPLOAD_LOCK:
+        number = 1
+        while True:
+            name = f"{stem}{suffix}" if number == 1 else f"{stem}_{number}{suffix}"
+            out_path = target_dir / name
+            # A route of the same name would be served instead of the upload
+            if not any((base / name).exists() for base in _route_dirs(None, synced_routes_dir)):
+                if not out_path.exists():
+                    atomic_write_bytes(out_path, content_bytes)
+                    break
+                if out_path.read_bytes() == content_bytes:
+                    break
+            number += 1
     geo = _load_parsed_file(out_path)
-    return {"id": out_path.name, "filename": out_path.name, "geojson": geo, **_geojson_stats(geo)}
+    return {"id": name, "filename": name, "geojson": geo, **_geojson_stats(geo)}
 
 
 def list_saved_tracks(tracks_dir: Optional[Path] = None) -> List[Dict[str, Any]]:

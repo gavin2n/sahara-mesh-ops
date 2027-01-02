@@ -4,6 +4,21 @@ from pathlib import Path
 from app.backups import diff_backups, list_backups, prepare_restore, read_backup, save_backup
 
 
+def test_legacy_module_defaults_are_expanded(tmp_path: Path):
+    cfg = {"modules": {"range_test": {}, "mqtt": {"address": "x"}, "tak": {}, "future": {"a": 1}}}
+    meta = save_backup(cfg, {"node_id": "!aaaa1111"}, backups_dir=tmp_path)
+    for mode in ("settings_only", "full_with_keys"):
+        _, _, out, _ = prepare_restore(
+            meta["filename"], {}, restore_mode=mode, confirm_key_overwrite=True, backups_dir=tmp_path
+        )
+        mods = out["modules"]
+        assert mods["range_test"]["enabled"] is False and mods["range_test"]["sender"] == 0
+        assert mods["mqtt"]["enabled"] is False and mods["mqtt"]["address"] == "x"
+        assert mods["future"] == {"a": 1}
+        assert "tak" not in mods and "neighbor_info" not in mods
+    assert read_backup(meta["filename"], tmp_path)["config"] == cfg
+
+
 def test_backup_vault_and_key_guard(tmp_path: Path):
     cfg_a = {
         "owner": "LEAD-V4",

@@ -10,9 +10,16 @@ if %errorlevel%==0 (
   set PY=python
 )
 
+%PY% -c "import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 15) else 1)"
+if errorlevel 1 (
+  echo ERROR: Python 3.11 to 3.14 is required. Install Python 3.12 from python.org and check "Add Python to PATH".
+  pause
+  exit /b 1
+)
+
 %PY% -m venv .venv
 if errorlevel 1 (
-  echo ERROR: Python 3.10+ not found. Install Python 3.12 from python.org and check "Add Python to PATH".
+  echo ERROR: Could not create the virtual environment. Install Python 3.12 from python.org and check "Add Python to PATH".
   pause
   exit /b 1
 )
