@@ -610,9 +610,16 @@ def create_app(
 
     # ---------------- Provision / Audit / Reset / Mode Switch ----------------
 
+    def _refuse_if_recovered() -> None:
+        """A salvaged blueprint may hold a new fleet key or default RF settings; keep it off real radios."""
+        notice = blueprint_recovery_notice(bp_path)
+        if notice and radio.transport != "demo":
+            raise HTTPException(status_code=409, detail=f"Nothing was written to any radio. {notice}")
+
     @app.post("/api/provision")
     @_holding("Provision")
     def api_provision(req: ProvisionRequest) -> Dict[str, Any]:
+        _refuse_if_recovered()
         try:
             bp_cur = blueprint_holder["bp"]
             if req.profile_key in bp_cur.profiles:
@@ -760,6 +767,7 @@ def create_app(
     @app.post("/api/mode-switch")
     @_holding("Mode switch")
     def api_mode_switch(req: ModeSwitchRequest) -> Dict[str, Any]:
+        _refuse_if_recovered()
         try:
             res = radio.mode_switch(
                 target=req.target,

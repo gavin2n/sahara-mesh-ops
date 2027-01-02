@@ -294,8 +294,8 @@ def blueprint_recovery_notice(path: Optional[Path] = None) -> str:
         return ""
     return (
         f"The fleet blueprint was damaged. The original was kept as {copies[-1].name}. "
-        "Check or import the correct fleet key, and check the region and frequency slot, before provisioning, "
-        "then move or delete that copy to clear this notice."
+        "Provisioning and mode switching are blocked. Check or import the correct fleet key, check the region and "
+        "frequency slot, then move that copy out of the data folder to unblock them."
     )
 
 

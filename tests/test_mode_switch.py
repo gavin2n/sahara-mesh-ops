@@ -57,7 +57,7 @@ class FakeRadio(MeshInterface):
         self.localNode.nodeNum = LOCAL
         self.isConnected.set()
         self.state = {REMOTE: _node_state()}
-        self.script = {}  # admin variant -> "nak" | "silent" | "implicit" | "implicit_then_real"
+        self.script = {}  # admin variant -> "nak" | "undelivered" | "lossy" | "silent" | "implicit" | "implicit_then_real"
         self.sent = []
 
     def _sendToRadioImpl(self, toRadio) -> None:
@@ -73,6 +73,9 @@ class FakeRadio(MeshInterface):
             return
         if behaviour == "nak":
             return self._routing(packet, packet.to, mesh_pb2.Routing.Error.NOT_AUTHORIZED)
+        # Our own radio reports that nobody answered; "lossy" does so for every first attempt only
+        if behaviour == "undelivered" or (behaviour == "lossy" and self.kinds().count(what) % 2):
+            return self._routing(packet, LOCAL, mesh_pb2.Routing.Error.MAX_RETRANSMIT)
         if behaviour in ("implicit", "implicit_then_real"):
             self._routing(packet, LOCAL)
             if behaviour == "implicit":
@@ -179,6 +182,39 @@ def test_write_nak_sends_no_commit(env):
     res = _switch(rm)
     assert res["ok"] is False and "not committed" in res["results"][0]["error"]
     assert "commit_edit_settings" not in radio.kinds()
+
+
+def test_lost_messages_are_retried(env):
+    rm, radio, _bp = env
+    for kind in ("get_config_request", "get_channel_request", "begin_edit_settings", "set_config", "set_channel"):
+        radio.script[kind] = "lossy"
+    assert _switch(rm)["ok"] is True
+    assert radio.state[REMOTE]["lora"].modem_preset == PRESET.Value("MEDIUM_FAST")
+    assert radio.kinds().count("begin_edit_settings") == 2
+    assert radio.kinds().count("commit_edit_settings") == 1
+
+
+def test_undelivered_retries_are_bounded(env):
+    rm, radio, _bp = env
+    radio.script["get_config_request"] = "undelivered"
+    res = _switch(rm)
+    assert res["ok"] is False and "MAX_RETRANSMIT" in res["results"][0]["error"]
+    assert radio.kinds() == ["get_config_request"] * mesh_service._OTA_ATTEMPTS
+
+
+def test_refusal_is_not_retried(env):
+    rm, radio, _bp = env
+    radio.script["begin_edit_settings"] = "nak"
+    assert _switch(rm)["ok"] is False
+    assert radio.kinds().count("begin_edit_settings") == 1
+
+
+def test_undelivered_commit_is_uncertain_and_not_resent(env):
+    rm, radio, _bp = env
+    radio.script["commit_edit_settings"] = "undelivered"
+    res = _switch(rm)
+    assert res["ok"] is False and res["results"][0]["uncertain"] is True
+    assert radio.kinds().count("commit_edit_settings") == 1
 
 
 def test_implicit_ack_alone_fails(env):
