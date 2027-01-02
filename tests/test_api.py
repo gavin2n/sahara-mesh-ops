@@ -96,6 +96,36 @@ def test_invalid_region_or_psk_is_not_saved(tmp_path: Path):
         assert list(tmp_path.glob("fleet_blueprint.corrupt-*.json"))
 
 
+def test_damaged_blueprint_blocks_writes_until_copy_is_removed(tmp_path: Path, monkeypatch):
+    target = tmp_path / "fleet_blueprint.json"
+    target.write_text('{"convoy_psk": "trunc', encoding="utf-8")
+    app = create_app(data_dir=tmp_path)
+    radio = app.state.radio
+    written = []
+    monkeypatch.setattr(radio, "provision", lambda **_k: written.append("provision") or {"ok": True, "audit": {}})
+    monkeypatch.setattr(radio, "mode_switch", lambda **_k: written.append("mode") or {"ok": False, "results": []})
+    provision = ("/api/provision", {"profile_key": "lead_base", "tx_power": 5})
+    switch = ("/api/mode-switch", {"target": "local", "mode": "offgrid_secure"})
+    with TestClient(app) as client:
+        radio.transport = "serial"
+        before = target.read_bytes()
+        for url, body in (provision, switch):
+            res = client.post(url, json=body)
+            assert res.status_code == 409 and "corrupt-" in res.json()["detail"]
+        assert written == [] and target.read_bytes() == before
+
+        radio.transport = "demo"  # the simulator stays usable
+        assert client.post(provision[0], json=provision[1]).status_code == 200
+
+        radio.transport = "serial"
+        for copy in tmp_path.glob("fleet_blueprint.corrupt-*.json"):
+            copy.unlink()
+        for url, body in (provision, switch):
+            assert client.post(url, json=body).status_code == 200
+        assert written == ["provision", "provision", "mode"]
+        radio.transport = "disconnected"
+
+
 def test_demo_and_real_data_stay_apart(tmp_path: Path):
     app = create_app(start_demo=True, data_dir=tmp_path)
     with TestClient(app) as client:

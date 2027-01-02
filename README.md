@@ -126,7 +126,7 @@ In **Backups & Mode**:
 
 ## Security & Recovery
 
-- **Damaged blueprint:** if `fleet_blueprint.json` cannot be parsed or validated, the original is kept beside it as `fleet_blueprint.corrupt-<time>-<id>.json` and whatever is still valid is salvaged. The app shows a warning until you move or delete that copy. **The copy contains your keys** — treat it like the blueprint. Check the fleet key before provisioning.
+- **Damaged blueprint:** if `fleet_blueprint.json` cannot be parsed or validated, the original is kept beside it as `fleet_blueprint.corrupt-<time>-<id>.json` and whatever is still valid is salvaged. The app shows a warning, and refuses to provision or mode-switch real radios, until you move or delete that copy. **The copy contains your keys** — treat it like the blueprint. Check the fleet key before removing it.
 - **Blueprint copies:** before an import or a fleet key change, the previous blueprint is kept beside the live file as `fleet_blueprint.before-<time>-<id>.json`. To restore one, load it through **Import Secrets JSON**. **These copies contain live keys** and are never removed automatically, so protect or delete them.
 - **One radio operation at a time:** provision, restore, backup, audit, mode switch, reset, RF exercise, range test setup, connect and secrets import are refused while another is running. **Disconnect** cancels the running operation. Settings already sent but not committed may stay in the radio's memory until it reboots.
 - **Access control:** no login token is required; `Host` allowlist and cross-origin checks still protect every HTTP route and `/ws`.

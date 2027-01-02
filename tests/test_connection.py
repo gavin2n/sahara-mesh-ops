@@ -125,6 +125,11 @@ def tcp_server():
     def drop() -> None:
         """Stop listening first, so that the SDK's reconnect attempt fails."""
         for server in servers:
+            # On Linux, close() alone lets a blocked accept() take one more connection
+            try:
+                server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # not supported on a listening socket on Windows, where close() is enough
             server.close()
         for conn in conns:
             try:

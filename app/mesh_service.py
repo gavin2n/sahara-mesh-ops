@@ -2664,7 +2664,7 @@ class RadioManager:
         """Send one admin message and wait for the destination node itself to answer.
 
         With ``expect`` set, returns the matching AdminMessage reply; otherwise requires a routing ACK from the
-        node. Retries on timeout only. Must not be called while holding ``self._lock``.
+        node. Retries when delivery was not confirmed (timeout or e.g. MAX_RETRANSMIT), never on a refusal. Must not be called while holding ``self._lock``.
         """
         from meshtastic.util import to_node_num
 
@@ -2678,7 +2678,7 @@ class RadioManager:
             if self.iface is not iface or not ev.is_set():
                 raise _AdminLinkDown(f"Radio link dropped during {what}")
 
-        for _ in range(attempts):
+        for attempt in range(1, attempts + 1):
             event = threading.Event()
             guard = threading.Lock()
             result: Dict[str, Any] = {}
@@ -2729,6 +2729,8 @@ class RadioManager:
                         iface.responseHandlers.pop(packet.id, None)
 
             if "nak" in result:
+                if result["nak"] in _UNCONFIRMED_NAKS and attempt < attempts:
+                    continue
                 raise _AdminNak(result["nak"])
             if "reply" in result:
                 return result["reply"]
