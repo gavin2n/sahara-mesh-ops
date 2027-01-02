@@ -2,6 +2,7 @@
 
 const NODE_COLORS = {
   CLIENT_BASE: '#d9913b',
+  ROUTER_LATE: '#b45309',
   TAK: '#3b82f6',
   TAK_TRACKER: '#d4a135',
   CLIENT_MUTE: '#46a36b',
@@ -35,18 +36,21 @@ export function snrColor(snr) {
 }
 
 export class ConvoyMap {
-  constructor(containerId) {
+  constructor(containerId, opts = {}) {
     this.containerId = containerId;
+    this.onCursorMove = opts.onCursorMove || null;
     this.map = null;
     this.baseLayer = null;
     this.offlineGridLayer = null;
     this.markersLayer = null;
+    this.markersByNodeId = new Map();
     this.tracksLayer = null;
     this.linksLayer = null;
     this.rangeLayer = null;
     this.overlayLayer = null;
     this.tileSources = [];
     this.hasFittedOnce = false;
+    this.plottedCount = 0;
   }
 
   init() {
@@ -66,6 +70,17 @@ export class ConvoyMap {
     this.rangeLayer = L.layerGroup().addTo(this.map);
     this.overlayLayer = L.layerGroup().addTo(this.map);
     this.markersLayer = L.layerGroup().addTo(this.map);
+
+    L.control.scale({ imperial: false, position: 'bottomright' }).addTo(this.map);
+
+    if (typeof this.onCursorMove === 'function') {
+      this.map.on('mousemove', (e) => {
+        this.onCursorMove(e.latlng.lat, e.latlng.lng, this.plottedCount);
+      });
+      this.map.on('mouseout', () => {
+        this.onCursorMove(null, null, this.plottedCount);
+      });
+    }
   }
 
   invalidate() {
@@ -118,13 +133,13 @@ export class ConvoyMap {
       interactive: false,
     }).addTo(grp);
 
-    // Offline Sahara landmark references
+    // Offline Sahara landmark references (themed for both Night & Daylight)
     for (const lm of SAHARA_LANDMARKS) {
       L.circleMarker([lm.lat, lm.lon], {
         radius: 3.5,
         color: '#8a7d65',
         fillColor: '#c2a878',
-        fillOpacity: 0.7,
+        fillOpacity: 0.78,
         weight: 1,
         interactive: false,
       }).addTo(grp);
@@ -132,7 +147,7 @@ export class ConvoyMap {
         interactive: false,
         icon: L.divIcon({
           className: '',
-          html: `<div style="font:600 10px monospace;color:#9c8f78;white-space:nowrap;transform:translate(8px,-6px);text-shadow:0 1px 2px rgba(0,0,0,0.65);">${lm.name}</div>`,
+          html: `<span class="map-landmark-lbl">${escapeHtml(lm.name)}</span>`,
         }),
       }).addTo(grp);
     }
@@ -209,10 +224,49 @@ export class ConvoyMap {
     if (this.map.hasLayer(this.offlineGridLayer)) this.map.removeLayer(this.offlineGridLayer);
   }
 
+  _buildNodeIcon(n) {
+    const color = NODE_COLORS[n.role] || '#4e90c2';
+    const lbl = escapeHtml(n.long_name || n.short_name || n.node_id);
+    const short = escapeHtml((n.short_name || 'N').slice(0, 4));
+    return L.divIcon({
+      className: '',
+      html: `
+        <div class="convoy-marker">
+          <div class="marker-dot" style="background:${color};" title="${lbl}">${short.slice(0, 2)}</div>
+          <div class="marker-lbl">${lbl}</div>
+        </div>
+      `,
+      iconSize: [0, 0],
+      popupAnchor: [0, -14],
+    });
+  }
+
+  _buildNodePopup(n) {
+    const lbl = escapeHtml(n.long_name || n.short_name || n.node_id);
+    const bat = n.battery_level !== null && n.battery_level !== undefined ? `${Math.round(n.battery_level)}%` : '—';
+    const volt = n.voltage !== null && n.voltage !== undefined ? `${Number(n.voltage).toFixed(2)}V` : '—';
+    const air = n.air_util_tx !== null && n.air_util_tx !== undefined ? `${Number(n.air_util_tx).toFixed(1)}%` : '—';
+    const snr = n.snr !== null && n.snr !== undefined ? `${Number(n.snr).toFixed(1)} dB` : 'Local';
+    const spd = n.speed !== null && n.speed !== undefined ? `${Number(n.speed).toFixed(0)} km/h` : '—';
+    const sats = n.sats !== null && n.sats !== undefined ? n.sats : '—';
+    const alt = n.alt !== null && n.alt !== undefined ? `${Math.round(n.alt)} m` : '—';
+    return `
+      <div style="font-family:monospace;font-size:11.5px;min-width:195px;line-height:1.5;">
+        <strong>${lbl}</strong> (${escapeHtml(n.node_id)})<br/>
+        HW: ${escapeHtml(n.hw_model || '—')} • ${escapeHtml(n.role || 'CLIENT')}<br/>
+        Bat: ${bat} (${volt}) • AirTX: ${air}<br/>
+        SNR: ${snr} • RSSI: ${n.rssi ?? '—'} dBm<br/>
+        Pos: ${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}<br/>
+        Alt: ${alt} • Spd: ${spd} • Sats: ${sats}
+      </div>
+    `;
+  }
+
   renderData({ nodes, positions, neighbors, rangePoints, showTracks, showLinks, showRange, autoFollow }) {
     if (!this.map) return;
     const nodeMap = new Map();
     const bounds = [];
+    const seenIds = new Set();
 
     // 1. Breadcrumb trails colored by SNR
     this.tracksLayer.clearLayers();
@@ -235,47 +289,35 @@ export class ConvoyMap {
       }
     }
 
-    // 2. Convoy markers
-    this.markersLayer.clearLayers();
+    // 2. Convoy markers — updated in place so open popups never slam shut on refresh
     for (const n of nodes || []) {
       nodeMap.set(n.node_id, n);
       if (n.lat === null || n.lat === undefined || n.lon === null || n.lon === undefined) continue;
       if (Math.abs(n.lat) < 1e-6 && Math.abs(n.lon) < 1e-6) continue;
+      seenIds.add(n.node_id);
       bounds.push([n.lat, n.lon]);
 
-      const color = NODE_COLORS[n.role] || '#4e90c2';
-      const lbl = escapeHtml(n.long_name || n.short_name || n.node_id);
-      const short = escapeHtml((n.short_name || 'N').slice(0, 4));
-      const hdg = n.heading ? `transform:rotate(${Math.round(n.heading)}deg);` : '';
-
-      const lblOffset = n.role === 'CLIENT_MUTE' ? 'transform:translateY(-44px);' : '';
-      const icon = L.divIcon({
-        className: '',
-        html: `
-          <div class="convoy-marker">
-            <div class="marker-dot" style="background:${color};" title="${lbl}">${short.slice(0, 2)}</div>
-            <div class="marker-lbl" style="${lblOffset}">${lbl}</div>
-          </div>
-        `,
-        iconSize: [0, 0],
-      });
-      const bat = n.battery_level !== null && n.battery_level !== undefined ? `${Math.round(n.battery_level)}%` : '—';
-      const snr = n.snr !== null && n.snr !== undefined ? `${Number(n.snr).toFixed(1)} dB` : 'Local';
-      const spd = n.speed !== null && n.speed !== undefined ? `${Number(n.speed).toFixed(0)} km/h` : '—';
-      const sats = n.sats !== null && n.sats !== undefined ? n.sats : '—';
-      const alt = n.alt !== null && n.alt !== undefined ? `${Math.round(n.alt)} m` : '—';
-      const popup = `
-        <div style="font-family:monospace;font-size:11.5px;min-width:190px;line-height:1.5;">
-          <strong>${lbl}</strong> (${escapeHtml(n.node_id)})<br/>
-          HW: ${escapeHtml(n.hw_model || '—')} • ${escapeHtml(n.role || 'CLIENT')}<br/>
-          Bat: ${bat} (${n.voltage ?? '—'}V) • AirTX: ${n.air_util_tx ?? '—'}%<br/>
-          SNR: ${snr} • RSSI: ${n.rssi ?? '—'} dBm<br/>
-          Pos: ${Number(n.lat).toFixed(5)}, ${Number(n.lon).toFixed(5)}<br/>
-          Alt: ${alt} • Spd: ${spd} • Sats: ${sats}
-        </div>
-      `;
-      L.marker([n.lat, n.lon], { icon }).bindPopup(popup).addTo(this.markersLayer);
+      const icon = this._buildNodeIcon(n);
+      const popupHtml = this._buildNodePopup(n);
+      const existing = this.markersByNodeId.get(n.node_id);
+      if (existing) {
+        existing.setLatLng([n.lat, n.lon]);
+        existing.setIcon(icon);
+        const pop = existing.getPopup();
+        if (pop) pop.setContent(popupHtml);
+        else existing.bindPopup(popupHtml);
+      } else {
+        const marker = L.marker([n.lat, n.lon], { icon }).bindPopup(popupHtml).addTo(this.markersLayer);
+        this.markersByNodeId.set(n.node_id, marker);
+      }
     }
+    for (const [id, marker] of Array.from(this.markersByNodeId.entries())) {
+      if (!seenIds.has(id)) {
+        this.markersLayer.removeLayer(marker);
+        this.markersByNodeId.delete(id);
+      }
+    }
+    this.plottedCount = seenIds.size;
 
     // 3. Neighbor SNR link lines
     this.linksLayer.clearLayers();
@@ -327,14 +369,24 @@ export class ConvoyMap {
     }
   }
 
+  focusNode(nodeId) {
+    if (!this.map) return false;
+    const marker = this.markersByNodeId.get(nodeId);
+    if (!marker) return false;
+    const latlng = marker.getLatLng();
+    this.map.setView(latlng, Math.max(this.map.getZoom(), 12), { animate: true });
+    marker.openPopup();
+    return true;
+  }
+
   fitBounds(coords) {
-    if (!this.map) return;
-    if (!coords || !coords.length) return;
+    if (!this.map || !coords || !coords.length) return false;
     if (coords.length === 1) {
       this.map.setView(coords[0], 12);
     } else {
       this.map.fitBounds(L.latLngBounds(coords).pad(0.28), { maxZoom: 14 });
     }
+    return true;
   }
 
   fitBbox(bbox) {

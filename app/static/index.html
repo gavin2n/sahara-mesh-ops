@@ -7,73 +7,95 @@
   <meta name="description" content="Offline-first off-grid convoy fleet provisioner, key backup vault, RF telemetry logger, and map console for Meshtastic 2.8 and ATAK." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23d9913b'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='800' font-size='14' text-anchor='middle' fill='%23111418'%3ECM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- TOP COMMAND BAR -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark">CM</div>
-        <div>
-          <h1 class="brand-title">Convoy Mesh Ops</h1>
-          <div id="brand-sub" class="brand-sub">EU_868 • Meshtastic 2.8 + ATAK V2 • Offline Ready</div>
+    <div class="app-header">
+      <!-- TOP COMMAND BAR -->
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">CM</div>
+          <div>
+            <h1 class="brand-title">Convoy Mesh Ops</h1>
+            <div id="brand-sub" class="brand-sub">EU_868 • Meshtastic 2.8 + ATAK V2 • Offline Ready</div>
+          </div>
         </div>
-      </div>
 
-      <div class="topbar-controls">
-        <select id="conn-transport" aria-label="Connection Transport" style="width:128px;">
-          <option value="serial">USB Serial</option>
-          <option value="tcp">Wi-Fi / TCP</option>
-          <option value="ble">Bluetooth LE</option>
-          <option value="demo">Demo Sim</option>
-        </select>
-        <select id="conn-port" aria-label="Serial Port" style="width:185px;"></select>
-        <input id="conn-host" type="text" placeholder="192.168.x.x" value="meshtastic.local" style="width:140px;display:none;" aria-label="TCP Host" />
-        <button id="btn-refresh-ports" class="btn btn-sm" title="Rescan USB Serial Ports">Scan</button>
-        <button id="btn-connect" class="btn btn-primary btn-sm">Connect</button>
-        <span id="chip-conn" class="status-chip"><span class="dot"></span>Disconnected</span>
-        <span id="chip-mode" class="status-chip">PUBLIC + CONVOY</span>
-        <span id="chip-op" class="status-chip mono" style="display:none;"></span>
-        <span id="chip-db" class="status-chip mono">0 pkts</span>
-        <button id="btn-theme" class="btn btn-sm" title="Switch Night / Daylight Theme">Day Mode</button>
-      </div>
-    </header>
+        <div class="topbar-controls">
+          <div class="topbar-conn-group" role="group" aria-label="Radio connection controls">
+            <select id="conn-transport" class="input-transport" aria-label="Connection Transport">
+              <option value="serial">USB Serial</option>
+              <option value="tcp">Wi-Fi / TCP</option>
+              <option value="ble">Bluetooth LE</option>
+              <option value="demo">Demo Sim</option>
+            </select>
+            <select id="conn-port" class="input-port" aria-label="Serial Port"></select>
+            <input id="conn-host" type="text" class="input-host mono" placeholder="192.168.x.x" value="meshtastic.local" style="display:none;" aria-label="TCP Host" />
+            <input id="conn-ble" type="text" class="input-ble mono" placeholder="BLE addr (blank = auto-scan)" style="display:none;" aria-label="Bluetooth LE Address" />
+            <button id="btn-refresh-ports" type="button" class="btn btn-sm" title="Rescan USB Serial Ports">Scan</button>
+            <button id="btn-connect" type="button" class="btn btn-primary btn-sm">Connect</button>
+          </div>
 
-    <!-- NAVIGATION TABS -->
-    <nav class="tabbar" aria-label="Primary workspaces">
-      <button class="tab-btn active" data-tab="monitor">Monitor</button>
-      <button class="tab-btn" data-tab="map">Offline Map</button>
-      <button class="tab-btn" data-tab="setup">Fleet Setup</button>
-      <button class="tab-btn" data-tab="vault">Backups &amp; Mode</button>
-      <button class="tab-btn" data-tab="tools">Packet Log &amp; Tools</button>
-      <button class="tab-btn" data-tab="docs">Field Docs</button>
-    </nav>
+          <div class="topbar-status-group">
+            <span id="chip-conn" class="status-chip"><span class="dot"></span>Disconnected</span>
+            <span id="chip-mode" class="status-chip">PUBLIC + CONVOY</span>
+            <span id="chip-op" class="status-chip mono" style="display:none;"></span>
+            <span id="chip-ws" class="status-chip" style="display:none;" title="Live event stream status"></span>
+            <span id="chip-db" class="status-chip mono">0 pkts</span>
+            <button id="btn-theme" type="button" class="btn btn-sm" title="Switch Night / Daylight Theme">Day Mode</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- NAVIGATION TABS -->
+      <nav class="tabbar" role="tablist" aria-label="Primary workspaces">
+        <button id="tab-btn-monitor" type="button" role="tab" aria-selected="true" aria-controls="tab-monitor" class="tab-btn active" data-tab="monitor">Monitor</button>
+        <button id="tab-btn-map" type="button" role="tab" aria-selected="false" aria-controls="tab-map" class="tab-btn" data-tab="map">Offline Map</button>
+        <button id="tab-btn-setup" type="button" role="tab" aria-selected="false" aria-controls="tab-setup" class="tab-btn" data-tab="setup">Fleet Setup</button>
+        <button id="tab-btn-vault" type="button" role="tab" aria-selected="false" aria-controls="tab-vault" class="tab-btn" data-tab="vault">Backups &amp; Mode</button>
+        <button id="tab-btn-tools" type="button" role="tab" aria-selected="false" aria-controls="tab-tools" class="tab-btn" data-tab="tools">Packet Log &amp; Tools</button>
+        <button id="tab-btn-docs" type="button" role="tab" aria-selected="false" aria-controls="tab-docs" class="tab-btn" data-tab="docs">Field Docs</button>
+      </nav>
+    </div>
+
+    <!-- GLOBAL ALERT BANNER -->
+    <div id="global-alert-banner" class="alert-banner" role="alert" style="display:none;"></div>
 
     <main class="main-content">
       <!-- ==================== TAB 1: MONITOR ==================== -->
-      <section id="tab-monitor" class="tab-panel active">
+      <section id="tab-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" class="tab-panel active">
         <div class="section-header">
-          <h2>Convoy Fleet Telemetry</h2>
-          <div class="inline-row">
-            <span id="monitor-meta" class="meta">EU_868 • Slot 1 (869.525 MHz) • 10% Hourly Duty Limit</span>
-            <button id="btn-convoy-filter" class="btn btn-sm">Convoy Only</button>
-            <button id="btn-run-exercise" class="btn btn-sm btn-primary">Convoy RF Check</button>
-            <button id="btn-poll-all" class="btn btn-sm">Poll Local Stats</button>
+          <div>
+            <h2>Convoy Fleet Telemetry</h2>
+            <div id="monitor-meta" class="meta">EU_868 • Slot 1 (869.525 MHz) • 10% Hourly Duty Limit</div>
+          </div>
+          <div class="inline-row" style="flex-wrap:wrap;">
+            <div class="seg-control" role="group" aria-label="Fleet node filter">
+              <button id="btn-filter-all" type="button" class="seg-btn active" aria-pressed="true">All Mesh (0)</button>
+              <button id="btn-filter-convoy" type="button" class="seg-btn" aria-pressed="false">Convoy Only (0)</button>
+            </div>
+            <button id="btn-run-exercise" type="button" class="btn btn-sm btn-primary">Convoy RF Check</button>
+            <button id="btn-poll-all" type="button" class="btn btn-sm">Poll Local Stats</button>
           </div>
         </div>
+
+        <div id="fleet-kpi-bar" class="kpi-strip" aria-label="Fleet health summary"></div>
 
         <div id="exercise-result" class="panel" style="display:none;margin-bottom:14px;"></div>
 
         <div id="fleet-cards" class="grid-cards">
-          <div class="panel text-muted">Connect a radio over USB/TCP/BLE or switch to <strong>Demo Sim</strong> in the top bar to stream live convoy telemetry.</div>
+          <div class="panel empty-state">
+            <div class="text-muted">Connect a radio over USB/TCP/BLE or start the built-in <strong>Demo Sim</strong> to stream live convoy telemetry.</div>
+            <button type="button" class="btn btn-primary btn-sm" data-start-demo>Start Demo Simulator</button>
+          </div>
         </div>
 
         <div class="grid-2">
           <div class="panel">
             <div class="panel-title">
               <span>Neighbor Info 0-Hop SNR Matrix</span>
-              <span class="badge info">Private Ch 0</span>
+              <span id="neighbor-matrix-badge" class="badge info">Private Ch 0</span>
             </div>
             <div class="table-wrap" id="neighbor-matrix-wrap">
               <div class="text-muted small" style="padding:10px;">Waiting for Neighbor Info packets…</div>
@@ -83,7 +105,7 @@
           <div class="panel">
             <div class="panel-title">
               <span id="trend-panel-title">Battery &amp; Airtime Trends</span>
-              <select id="trend-node-select" style="width:160px;padding:3px 6px;font-size:11.5px;"></select>
+              <select id="trend-node-select" aria-label="Select node for telemetry trends" style="width:170px;padding:3px 6px;font-size:11.5px;"></select>
             </div>
             <div id="trend-charts" style="display:flex;flex-direction:column;gap:12px;">
               <div class="text-muted small">Telemetry samples appear automatically as packets arrive.</div>
@@ -93,9 +115,12 @@
       </section>
 
       <!-- ==================== TAB 2: OFFLINE MAP ==================== -->
-      <section id="tab-map" class="tab-panel">
+      <section id="tab-map" role="tabpanel" aria-labelledby="tab-btn-map" class="tab-panel">
         <div class="map-layout">
-          <div id="convoy-map"></div>
+          <div class="map-canvas-wrap">
+            <div id="convoy-map"></div>
+            <div id="map-hud" class="map-hud mono" aria-live="off">Move cursor for coordinates</div>
+          </div>
 
           <aside class="map-sidebar">
             <div class="panel">
@@ -114,61 +139,68 @@
               <label class="check-row"><input type="checkbox" id="chk-links" checked /> Neighbor SNR Link Lines</label>
               <label class="check-row"><input type="checkbox" id="chk-range" checked /> SNR / rangetest.csv Dots</label>
               <label class="check-row"><input type="checkbox" id="chk-follow" /> Auto-Center on Fleet</label>
-              <button id="btn-fit-fleet" class="btn btn-sm mt-2" style="width:100%;justify-content:center;">Fit Convoy Bounds</button>
+              <button id="btn-fit-fleet" type="button" class="btn btn-sm mt-2" style="width:100%;justify-content:center;">Fit Convoy Bounds</button>
             </div>
 
             <div class="panel">
               <div class="panel-title">
                 <span>Morocco 2027 Routes</span>
-                <button id="btn-sync-morocco" class="btn btn-sm" style="padding:2px 7px;font-size:10.5px;">Sync</button>
+                <button id="btn-sync-morocco" type="button" class="btn btn-sm" style="padding:2px 7px;font-size:10.5px;">Sync</button>
               </div>
               <div id="routes-toggle-list" style="max-height:220px;overflow-y:auto;"></div>
-              <div id="track-dropzone" class="drop-zone mt-2" style="padding:8px;">
+              <div id="track-dropzone" class="drop-zone mt-2" role="button" tabindex="0" aria-label="Upload custom GPX or KML route file">
                 Drop custom <strong>.GPX</strong> / <strong>.KML</strong> or click
                 <input type="file" id="track-file-input" accept=".gpx,.kml" style="display:none;" />
               </div>
             </div>
 
-            <div class="panel">
-              <div class="panel-title">
-                <span>Offline OpenTopoMap Pack</span>
+            <details class="panel panel-collapsible">
+              <summary>
+                <span>Offline Map Pack</span>
                 <span id="otm-size-badge" class="badge info">—</span>
+              </summary>
+              <div class="panel-collapsible-body">
+                <div id="otm-pack-summary" class="small mono text-muted mb-2">Loading tile stats…</div>
+                <div class="form-row">
+                  <label for="otm-scope">Extend Corridor Routes</label>
+                  <select id="otm-scope">
+                    <option value="hybrid">Hybrid v3 (Recommended)</option>
+                    <option value="main4">Main 4 Expedition Routes</option>
+                    <option value="all5">All 5 Morocco Routes + Atlas</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="otm-maxzoom">Target Max Zoom</label>
+                  <select id="otm-maxzoom">
+                    <option value="10">z10 (~regional topo)</option>
+                    <option value="11" selected>z11 (detailed dunes/passes)</option>
+                    <option value="12">z12 (very sharp — larger pack)</option>
+                  </select>
+                </div>
+                <div id="otm-estimate" class="small mono text-muted mb-2"></div>
+                <div class="inline-row">
+                  <button id="btn-otm-download" type="button" class="btn btn-primary btn-sm" style="flex:1;justify-content:center;">Download / Extend</button>
+                  <button id="btn-otm-cancel" type="button" class="btn btn-danger btn-sm" style="display:none;">Stop</button>
+                </div>
+                <div id="otm-progress-wrap" class="mt-2" style="display:none;">
+                  <div class="bar-track"><div id="otm-progress-bar" class="bar-fill" style="width:0%"></div></div>
+                  <div id="otm-progress-text" class="small mono text-muted mt-2"></div>
+                </div>
               </div>
-              <div id="otm-pack-summary" class="small mono text-muted mb-2">Loading tile stats…</div>
-              <div class="form-row">
-                <label for="otm-scope">Extend Corridor Routes</label>
-                <select id="otm-scope">
-                  <option value="hybrid">Hybrid v3 (Recommended)</option>
-                  <option value="main4">Main 4 Expedition Routes</option>
-                  <option value="all5">All 5 Morocco Routes + Atlas</option>
-                </select>
-              </div>
-              <div class="form-row">
-                <label for="otm-maxzoom">Target Max Zoom</label>
-                <select id="otm-maxzoom">
-                  <option value="10">z10 (~regional topo)</option>
-                  <option value="11" selected>z11 (detailed dunes/passes)</option>
-                  <option value="12">z12 (very sharp — larger pack)</option>
-                </select>
-              </div>
-              <div id="otm-estimate" class="small mono text-muted mb-2"></div>
-              <div class="inline-row">
-                <button id="btn-otm-download" class="btn btn-primary btn-sm" style="flex:1;justify-content:center;">Download / Extend</button>
-                <button id="btn-otm-cancel" class="btn btn-danger btn-sm" style="display:none;">Stop</button>
-              </div>
-              <div id="otm-progress-wrap" class="mt-2" style="display:none;">
-                <div class="bar-track"><div id="otm-progress-bar" class="bar-fill" style="width:0%"></div></div>
-                <div id="otm-progress-text" class="small mono text-muted mt-2"></div>
-              </div>
-            </div>
+            </details>
 
-            <div class="panel">
-              <div class="panel-title">Export Tracks</div>
-              <div class="inline-row">
-                <a class="btn btn-sm" href="/api/exports/gpx" style="flex:1;justify-content:center;text-decoration:none;">GPX</a>
-                <a class="btn btn-sm" href="/api/exports/kml" style="flex:1;justify-content:center;text-decoration:none;">ATAK KML</a>
+            <details class="panel panel-collapsible">
+              <summary>
+                <span>Export Tracks</span>
+                <span class="badge">GPX / KML</span>
+              </summary>
+              <div class="panel-collapsible-body">
+                <div class="inline-row">
+                  <a class="btn btn-sm" href="/api/exports/gpx" style="flex:1;justify-content:center;">GPX</a>
+                  <a class="btn btn-sm" href="/api/exports/kml" style="flex:1;justify-content:center;">ATAK KML</a>
+                </div>
               </div>
-            </div>
+            </details>
 
             <div class="panel">
               <div class="panel-title">SNR Legend</div>
@@ -183,18 +215,18 @@
       </section>
 
       <!-- ==================== TAB 3: FLEET SETUP ==================== -->
-      <section id="tab-setup" class="tab-panel">
+      <section id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup" class="tab-panel">
         <div class="section-header">
           <h2>Off-Grid Device Setup &amp; 2.8 Provisioning Wizard</h2>
           <div class="inline-row" style="flex-wrap:wrap;">
-            <a id="btn-export-invite-setup" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Group Invite</a>
+            <a id="btn-export-invite-setup" class="btn btn-sm" href="/api/secrets/export-guest?download=true">Export Group Invite</a>
             <button id="btn-import-invite-setup" type="button" class="btn btn-sm">Import Group Invite…</button>
             <select id="starter-pack-select" aria-label="Starter Pack" style="width:195px;padding:4px 7px;font-size:11.5px;">
               <option value="generic">Generic 5-Use-Case Fleet</option>
               <option value="sahara">Sahara 5-Radio Expedition</option>
             </select>
             <button id="btn-load-starter" type="button" class="btn btn-sm">Load Pack</button>
-            <button id="btn-save-blueprint" class="btn btn-primary btn-sm">Save Blueprint</button>
+            <button id="btn-save-blueprint" type="button" class="btn btn-primary btn-sm">Save Blueprint</button>
           </div>
         </div>
 
@@ -206,6 +238,15 @@
                 <span>Shared Convoy Blueprint</span>
                 <span class="badge accent">Private Ch 0</span>
               </div>
+
+              <div id="bp-dirty-bar" class="dirty-bar" style="display:none;">
+                <span class="dirty-bar-label"><span class="dot"></span>Unsaved blueprint changes</span>
+                <div class="inline-row">
+                  <button id="btn-bp-revert" type="button" class="btn btn-sm">Revert</button>
+                  <button id="btn-save-blueprint-inline" type="button" class="btn btn-primary btn-sm">Save</button>
+                </div>
+              </div>
+
               <div class="form-grid">
                 <div class="form-row">
                   <label for="bp-region">LoRa Region</label>
@@ -218,11 +259,17 @@
                   <input id="bp-slot" type="number" min="0" max="104" class="mono" />
                 </div>
                 <div class="form-row">
-                  <label for="bp-ch0-name">Ch 0 Private Name (&lt;12B)</label>
+                  <div class="field-label-row">
+                    <label for="bp-ch0-name">Ch 0 Private Name (&lt;12B)</label>
+                    <span id="bp-ch0-count" class="field-counter">0/11B</span>
+                  </div>
                   <input id="bp-ch0-name" type="text" maxlength="11" />
                 </div>
                 <div class="form-row">
-                  <label for="bp-ch1-name">Ch 1 Public Name</label>
+                  <div class="field-label-row">
+                    <label for="bp-ch1-name">Ch 1 Public Name</label>
+                    <span id="bp-ch1-count" class="field-counter">0/11B</span>
+                  </div>
                   <input id="bp-ch1-name" type="text" maxlength="11" />
                 </div>
                 <div class="form-row">
@@ -247,7 +294,8 @@
                 <label for="bp-psk">Ch 0 AES-256 PSK (Base64)</label>
                 <div class="inline-row">
                   <input id="bp-psk" type="text" class="mono" />
-                  <button id="btn-gen-psk" class="btn btn-sm">New Key</button>
+                  <button id="btn-copy-psk" type="button" class="btn btn-sm" title="Copy Ch 0 PSK">Copy</button>
+                  <button id="btn-gen-psk" type="button" class="btn btn-sm">New Key</button>
                 </div>
               </div>
 
@@ -255,7 +303,7 @@
                 <label for="bp-pin">Fleet Fixed BLE PIN (replaces default 123456 on screenless/solar nodes)</label>
                 <div class="inline-row">
                   <input id="bp-pin" type="number" min="100000" max="999999" class="mono" />
-                  <button id="btn-gen-pin" class="btn btn-sm">Random</button>
+                  <button id="btn-gen-pin" type="button" class="btn btn-sm">Random</button>
                 </div>
               </div>
 
@@ -263,7 +311,7 @@
                 <label for="bp-admin-key">Remote Admin Public Key (for OTA Mode Switch)</label>
                 <div class="inline-row">
                   <input id="bp-admin-key" type="text" class="mono" placeholder="Auto-grab from Lead radio" />
-                  <button id="btn-grab-admin" class="btn btn-sm">Grab Connected</button>
+                  <button id="btn-grab-admin" type="button" class="btn btn-sm">Grab Connected</button>
                 </div>
               </div>
 
@@ -275,12 +323,15 @@
                   <span class="small mono" style="color:#16181c;">Scan on Phones</span>
                 </div>
                 <div style="flex:1;min-width:140px;">
-                  <div class="inline-row mb-2">
-                    <button id="btn-qr-public" class="btn btn-sm btn-primary">Public+Convoy QR</button>
-                    <button id="btn-qr-secure" class="btn btn-sm">Secure QR</button>
+                  <div class="inline-row mb-2" style="flex-wrap:wrap;">
+                    <button id="btn-qr-public" type="button" class="btn btn-sm btn-primary">Public+Convoy QR</button>
+                    <button id="btn-qr-secure" type="button" class="btn btn-sm">Secure QR</button>
                   </div>
                   <textarea id="channel-url-text" class="mono" rows="4" readonly aria-label="Meshtastic Channel URL"></textarea>
-                  <button id="btn-copy-url" class="btn btn-sm mt-2">Copy Channel URL</button>
+                  <div class="inline-row mt-2" style="flex-wrap:wrap;">
+                    <button id="btn-copy-url" type="button" class="btn btn-sm">Copy URL</button>
+                    <button id="btn-expand-qr" type="button" class="btn btn-sm">Large QR</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -288,7 +339,10 @@
             <div class="panel">
               <div class="panel-title">
                 <span>Group Devices</span>
-                <button id="btn-open-add-device" type="button" class="btn btn-primary btn-sm">+ Add Device</button>
+                <div class="inline-row">
+                  <span id="fleet-readiness-badge" class="badge">0/0 Bound</span>
+                  <button id="btn-open-add-device" type="button" class="btn btn-primary btn-sm">+ Add Device</button>
+                </div>
               </div>
               <div id="profile-picker" class="profile-list"></div>
             </div>
@@ -301,22 +355,32 @@
                 <span class="badge warn">DISCONNECTED</span>
                 <span class="target-strip-meta">Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.</span>
               </div>
+              <button type="button" class="btn btn-sm btn-primary" data-start-demo>Start Demo Sim</button>
             </div>
 
             <div class="panel">
               <div class="panel-title">
                 <span id="selected-profile-title">Selected Profile</span>
-                <span id="selected-profile-role" class="badge accent"></span>
+                <div class="inline-row">
+                  <span id="selected-profile-role" class="badge accent"></span>
+                  <button id="btn-unbind-profile" type="button" class="btn btn-sm" style="display:none;" title="Unbind this node ID from the profile">Unbind</button>
+                </div>
               </div>
               <div id="selected-profile-summary" class="small text-muted mb-2"></div>
 
               <div class="form-grid">
                 <div class="form-row">
-                  <label for="prov-long">Long Name / ATAK Callsign (≤24B)</label>
+                  <div class="field-label-row">
+                    <label for="prov-long">Long Name / ATAK Callsign (≤24B)</label>
+                    <span id="prov-long-count" class="field-counter">0/24B</span>
+                  </div>
                   <input id="prov-long" type="text" maxlength="24" />
                 </div>
                 <div class="form-row">
-                  <label for="prov-short">Short Name (≤4 chars)</label>
+                  <div class="field-label-row">
+                    <label for="prov-short">Short Name (≤4 chars)</label>
+                    <span id="prov-short-count" class="field-counter">0/4B</span>
+                  </div>
                   <input id="prov-short" type="text" maxlength="4" />
                 </div>
               </div>
@@ -426,10 +490,10 @@
                     <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-fixed-pos" /> Fixed Position (Stationary)</label>
                     <label class="check-row" style="margin:0;"><input type="checkbox" id="prov-led-off" /> Disable LED Heartbeat</label>
                   </div>
-                  <div id="prov-fixed-coords" class="inline-row" style="display:none;flex-wrap:wrap;">
-                    <label class="small">Latitude <input type="number" id="prov-fixed-lat" step="any" min="-90" max="90" /></label>
-                    <label class="small">Longitude <input type="number" id="prov-fixed-lon" step="any" min="-180" max="180" /></label>
-                    <label class="small">Altitude (m) <input type="number" id="prov-fixed-alt" step="1" min="-500" max="10000" /></label>
+                  <div id="prov-fixed-coords" class="inline-row" style="display:none;flex-wrap:wrap;margin-bottom:8px;">
+                    <label class="small" style="flex:1;min-width:110px;">Latitude <input type="number" id="prov-fixed-lat" step="any" min="-90" max="90" /></label>
+                    <label class="small" style="flex:1;min-width:110px;">Longitude <input type="number" id="prov-fixed-lon" step="any" min="-180" max="180" /></label>
+                    <label class="small" style="flex:1;min-width:100px;">Altitude (m) <input type="number" id="prov-fixed-alt" step="1" min="-500" max="10000" /></label>
                   </div>
                   <div class="inline-row" style="justify-content:flex-end;">
                     <button id="btn-save-device-tuning" type="button" class="btn btn-sm">Save Device Profile</button>
@@ -466,11 +530,19 @@
                 </div>
               </div>
 
+              <div id="profile-dirty-bar" class="dirty-bar" style="display:none;">
+                <span class="dirty-bar-label"><span class="dot"></span>Unsaved profile changes</span>
+                <div class="inline-row">
+                  <button id="btn-profile-revert" type="button" class="btn btn-sm">Revert</button>
+                  <button id="btn-save-profile-inline" type="button" class="btn btn-primary btn-sm">Save Profile</button>
+                </div>
+              </div>
+
               <div class="step-bar">
-                <button id="btn-step-backup" class="btn">1. Backup Current</button>
-                <button id="btn-step-reset" class="btn btn-danger">2. Reset Radio…</button>
-                <button id="btn-step-provision" class="btn btn-primary">3. Provision Profile</button>
-                <button id="btn-step-audit" class="btn btn-ok">4. Verify 2.8 Audit</button>
+                <button id="btn-step-backup" type="button" class="btn">1. Backup Current</button>
+                <button id="btn-step-reset" type="button" class="btn btn-danger">2. Reset Radio…</button>
+                <button id="btn-step-provision" type="button" class="btn btn-primary">3. Provision Profile</button>
+                <button id="btn-step-audit" type="button" class="btn btn-ok">4. Verify 2.8 Audit</button>
               </div>
 
               <ul id="profile-advisories" class="advisory-list"></ul>
@@ -503,7 +575,7 @@
                 </div>
                 <div class="ops-toolbar-group">
                   <button id="btn-ops-copy" type="button" class="btn btn-sm">Copy Log</button>
-                  <a class="btn btn-sm" href="/api/ops/log.txt" style="text-decoration:none;">Download .log</a>
+                  <a class="btn btn-sm" href="/api/ops/log.txt">Download .log</a>
                   <button id="btn-ops-clear" type="button" class="btn btn-sm">Clear</button>
                 </div>
               </div>
@@ -515,7 +587,10 @@
             <div class="panel">
               <div class="panel-title">
                 <span>Meshtastic 2.8 Configuration Audit</span>
-                <span id="audit-summary-badge" class="badge">Not run</span>
+                <div class="inline-row">
+                  <button id="btn-audit-issues-only" type="button" class="btn btn-xs" style="display:none;" aria-pressed="false">Issues Only</button>
+                  <span id="audit-summary-badge" class="badge">Not run</span>
+                </div>
               </div>
               <div class="table-wrap">
                 <table>
@@ -545,15 +620,15 @@
       </section>
 
       <!-- ==================== TAB 4: BACKUPS & MODE SWITCH ==================== -->
-      <section id="tab-vault" class="tab-panel">
+      <section id="tab-vault" role="tabpanel" aria-labelledby="tab-btn-vault" class="tab-panel">
         <div class="section-header">
           <h2>Backup Vault (Key-Guard) &amp; Fleet Mode Switch</h2>
           <div class="inline-row" style="flex-wrap:wrap;">
-            <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true" style="text-decoration:none;">Export 1Password JSON</a>
-            <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true" style="text-decoration:none;">Export Group Invite JSON</a>
-            <button id="btn-copy-secrets" class="btn btn-sm">Copy for 1Password</button>
-            <button id="btn-import-secrets" class="btn btn-sm">Import Invite / Secrets JSON…</button>
-            <button id="btn-refresh-backups" class="btn btn-sm">Refresh Vault</button>
+            <a id="btn-export-secrets" class="btn btn-sm btn-primary" href="/api/secrets/export?download=true">Export 1Password JSON</a>
+            <a id="btn-export-guest" class="btn btn-sm" href="/api/secrets/export-guest?download=true">Export Group Invite JSON</a>
+            <button id="btn-copy-secrets" type="button" class="btn btn-sm">Copy for 1Password</button>
+            <button id="btn-import-secrets" type="button" class="btn btn-sm">Import Invite / Secrets JSON…</button>
+            <button id="btn-refresh-backups" type="button" class="btn btn-sm">Refresh Vault</button>
           </div>
         </div>
 
@@ -568,8 +643,8 @@
               <span id="mode-a-desc" class="small text-muted">Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • Pinned regional slot</span>
             </div>
             <div class="inline-row">
-              <button class="btn btn-sm" data-mode-switch="public_convoy" data-target="local">Local USB → Mode A</button>
-              <button class="btn btn-sm btn-primary" data-mode-switch="public_convoy" data-target="ota_fleet">OTA Fleet → Mode A</button>
+              <button type="button" class="btn btn-sm" data-mode-switch="public_convoy" data-target="local">Local USB → Mode A</button>
+              <button type="button" class="btn btn-sm btn-primary" data-mode-switch="public_convoy" data-target="ota_fleet">OTA Fleet → Mode A</button>
             </div>
           </div>
           <div class="mode-banner" style="margin-bottom:0;">
@@ -578,11 +653,11 @@
               <span class="small text-muted">Ch 1 LongFast DISABLED • Rebroadcast LOCAL_ONLY • Optional AEAD / MEDIUM_FAST • Zero public surface</span>
             </div>
             <div class="inline-row">
-              <button class="btn btn-sm" data-mode-switch="offgrid_secure" data-target="local">Local USB → Mode B</button>
-              <button class="btn btn-sm btn-danger" data-mode-switch="offgrid_secure" data-target="ota_fleet">OTA Fleet → Mode B</button>
+              <button type="button" class="btn btn-sm" data-mode-switch="offgrid_secure" data-target="local">Local USB → Mode B</button>
+              <button type="button" class="btn btn-sm btn-danger" data-mode-switch="offgrid_secure" data-target="ota_fleet">OTA Fleet → Mode B</button>
             </div>
           </div>
-          <pre id="mode-switch-result" class="code-view mt-2" style="display:none;max-height:190px;"></pre>
+          <div id="mode-switch-result" class="mode-result-panel mt-2" style="display:none;"></div>
         </div>
 
         <div class="grid-2">
@@ -590,8 +665,8 @@
             <div class="panel-title">
               <span>Per-Node YAML Snapshots</span>
               <div class="inline-row">
-                <input id="backup-label-input" type="text" placeholder="label (e.g. pre-trip)" style="width:140px;padding:3px 6px;font-size:11.5px;" />
-                <button id="btn-create-backup" class="btn btn-primary btn-sm">Backup Connected</button>
+                <input id="backup-label-input" type="text" placeholder="label (e.g. pre-trip)" aria-label="Backup snapshot label" style="width:140px;padding:3px 6px;font-size:11.5px;" />
+                <button id="btn-create-backup" type="button" class="btn btn-primary btn-sm">Backup Connected</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -608,11 +683,12 @@
 
           <div class="panel">
             <div class="panel-title">
-              <span>YAML Inspector &amp; Side-by-Side Diff</span>
-              <div class="inline-row">
-                <select id="diff-a" style="width:130px;padding:3px 5px;font-size:11px;"></select>
-                <select id="diff-b" style="width:130px;padding:3px 5px;font-size:11px;"></select>
-                <button id="btn-run-diff" class="btn btn-sm">Diff</button>
+              <span id="backup-viewer-title">YAML Inspector &amp; Side-by-Side Diff</span>
+              <div class="inline-row" style="flex-wrap:wrap;">
+                <select id="diff-a" aria-label="Diff snapshot A" style="width:130px;padding:3px 5px;font-size:11px;"></select>
+                <select id="diff-b" aria-label="Diff snapshot B" style="width:130px;padding:3px 5px;font-size:11px;"></select>
+                <button id="btn-run-diff" type="button" class="btn btn-sm">Diff</button>
+                <button id="btn-copy-yaml" type="button" class="btn btn-sm" style="display:none;">Copy</button>
               </div>
             </div>
             <pre id="backup-viewer" class="code-view">Select a backup snapshot to inspect its YAML or compare two snapshots with Diff.</pre>
@@ -621,20 +697,23 @@
       </section>
 
       <!-- ==================== TAB 5: PACKET LOG & FIELD TOOLS ==================== -->
-      <section id="tab-tools" class="tab-panel">
+      <section id="tab-tools" role="tabpanel" aria-labelledby="tab-btn-tools" class="tab-panel">
         <div class="grid-tools">
           <!-- Left: Chat + Active Field Tools + Exports -->
           <div style="display:flex;flex-direction:column;gap:14px;">
             <div class="panel">
-              <div class="panel-title">Convoy Messaging</div>
-              <div id="chat-feed" class="chat-feed"></div>
-              <div class="inline-row mb-2">
-                <select id="chat-channel" style="max-width:130px;">
+              <div class="panel-title">
+                <span>Convoy Messaging</span>
+                <span id="chat-char-count" class="mono small text-muted">0/220</span>
+              </div>
+              <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
+              <div class="inline-row">
+                <select id="chat-channel" aria-label="Messaging channel" style="max-width:150px;">
                   <option value="0">Ch 0: Convoy</option>
                   <option value="1">Ch 1: LongFast</option>
                 </select>
-                <input id="chat-input" type="text" placeholder="Message convoy…" maxlength="220" />
-                <button id="btn-send-chat" class="btn btn-primary btn-sm">Send</button>
+                <input id="chat-input" type="text" placeholder="Message convoy…" aria-label="Message text" maxlength="220" />
+                <button id="btn-send-chat" type="button" class="btn btn-primary btn-sm">Send</button>
               </div>
             </div>
 
@@ -645,8 +724,8 @@
                 <label for="tr-dest">Traceroute Target Node</label>
                 <div class="inline-row">
                   <select id="tr-dest"></select>
-                  <button id="btn-req-nodeinfo" class="btn btn-sm">NodeInfo</button>
-                  <button id="btn-run-tr" class="btn btn-sm">Traceroute</button>
+                  <button id="btn-req-nodeinfo" type="button" class="btn btn-sm">NodeInfo</button>
+                  <button id="btn-run-tr" type="button" class="btn btn-sm">Traceroute</button>
                 </div>
               </div>
               <div id="tr-history" class="small"></div>
@@ -657,27 +736,27 @@
                 <label for="v4-host">Pull ESP32 Wi-Fi <code>rangetest.csv</code></label>
                 <div class="inline-row">
                   <input id="v4-host" type="text" class="mono" value="meshtastic.local" />
-                  <button id="btn-pull-v4" class="btn btn-sm">Pull CSV</button>
+                  <button id="btn-pull-v4" type="button" class="btn btn-sm">Pull CSV</button>
                 </div>
               </div>
 
               <div class="inline-row mt-2" style="flex-wrap:wrap;">
-                <button id="btn-rt-on" class="btn btn-sm">RangeTest RX+Save ON</button>
-                <button id="btn-rt-off" class="btn btn-sm">RangeTest OFF</button>
-                <button id="btn-sf-sync" class="btn btn-sm">S&amp;F Sync (4h)</button>
+                <button id="btn-rt-on" type="button" class="btn btn-sm">RangeTest RX+Save ON</button>
+                <button id="btn-rt-off" type="button" class="btn btn-sm">RangeTest OFF</button>
+                <button id="btn-sf-sync" type="button" class="btn btn-sm">S&amp;F Sync (4h)</button>
               </div>
             </div>
 
             <div class="panel">
               <div class="panel-title">Offline Export Center</div>
               <div class="export-grid">
-                <a class="btn btn-sm" href="/api/exports/packets-csv" style="text-decoration:none;justify-content:center;">Packets CSV</a>
-                <a class="btn btn-sm" href="/api/exports/packets-jsonl" style="text-decoration:none;justify-content:center;">Packets JSONL</a>
-                <a class="btn btn-sm" href="/api/exports/telemetry-csv" style="text-decoration:none;justify-content:center;">Telemetry CSV</a>
-                <a class="btn btn-sm" href="/api/exports/rangetest-csv" style="text-decoration:none;justify-content:center;">RangeTest CSV</a>
-                <a class="btn btn-sm" href="/api/exports/gpx" style="text-decoration:none;justify-content:center;">Convoy GPX</a>
-                <a class="btn btn-sm" href="/api/exports/kml" style="text-decoration:none;justify-content:center;">ATAK KML</a>
-                <a class="btn btn-sm" href="/api/exports/sqlite" style="text-decoration:none;justify-content:center;">Full SQLite DB</a>
+                <a class="btn btn-sm" href="/api/exports/packets-csv" style="justify-content:center;">Packets CSV</a>
+                <a class="btn btn-sm" href="/api/exports/packets-jsonl" style="justify-content:center;">Packets JSONL</a>
+                <a class="btn btn-sm" href="/api/exports/telemetry-csv" style="justify-content:center;">Telemetry CSV</a>
+                <a class="btn btn-sm" href="/api/exports/rangetest-csv" style="justify-content:center;">RangeTest CSV</a>
+                <a class="btn btn-sm" href="/api/exports/gpx" style="justify-content:center;">Convoy GPX</a>
+                <a class="btn btn-sm" href="/api/exports/kml" style="justify-content:center;">ATAK KML</a>
+                <a class="btn btn-sm" href="/api/exports/sqlite" style="justify-content:center;">Full SQLite DB</a>
               </div>
             </div>
           </div>
@@ -686,10 +765,13 @@
           <div class="panel" style="display:flex;flex-direction:column;gap:10px;">
             <div class="panel-title">
               <span>Live RF Packet Logger</span>
-              <span class="badge ok">SQLite WAL + Daily JSONL</span>
+              <div class="inline-row">
+                <span id="pkt-count-badge" class="badge">0 rows</span>
+                <span class="badge ok">SQLite WAL + JSONL</span>
+              </div>
             </div>
             <div class="inline-row" style="flex-wrap:wrap;">
-              <select id="pkt-filter-port" style="max-width:170px;">
+              <select id="pkt-filter-port" aria-label="Filter packets by portnum" style="max-width:175px;">
                 <option value="">All Portnums</option>
                 <option value="TEXT_MESSAGE_APP">TEXT_MESSAGE_APP</option>
                 <option value="POSITION_APP">POSITION_APP</option>
@@ -702,8 +784,10 @@
                 <option value="STORE_FORWARD_APP">STORE_FORWARD_APP</option>
                 <option value="RANGE_TEST_APP">RANGE_TEST_APP</option>
               </select>
-              <input id="pkt-filter-search" type="text" placeholder="Search node ID or summary…" />
-              <button id="btn-refresh-pkts" class="btn btn-sm">Refresh</button>
+              <input id="pkt-filter-search" type="search" aria-label="Search packets" placeholder="Search node ID or summary…" />
+              <button id="btn-pkt-clear" type="button" class="btn btn-sm" style="display:none;">Clear</button>
+              <button id="btn-pkt-pause" type="button" class="btn btn-sm" aria-pressed="false">Pause</button>
+              <button id="btn-refresh-pkts" type="button" class="btn btn-sm">Refresh</button>
             </div>
 
             <div class="table-wrap" style="max-height:380px;">
@@ -716,15 +800,18 @@
             </div>
 
             <div>
-              <div class="panel-title" style="margin-bottom:6px;">Decoded Packet Inspector</div>
-              <pre id="packet-inspector" class="code-view" style="max-height:170px;">Click any packet row above to inspect decoded JSON fields.</pre>
+              <div class="panel-title" style="margin-bottom:6px;">
+                <span>Decoded Packet Inspector</span>
+                <button id="btn-copy-packet" type="button" class="btn btn-xs" style="display:none;">Copy JSON</button>
+              </div>
+              <pre id="packet-inspector" class="code-view" style="max-height:175px;">Click any packet row above to inspect decoded JSON fields.</pre>
             </div>
           </div>
         </div>
       </section>
 
       <!-- ==================== TAB 6: FIELD DOCS ==================== -->
-      <section id="tab-docs" class="tab-panel">
+      <section id="tab-docs" role="tabpanel" aria-labelledby="tab-btn-docs" class="tab-panel">
         <div class="section-header">
           <h2>Offline Field Docs &amp; Preset Justifications</h2>
           <span class="meta">Bundled offline from docs/*.md</span>
@@ -732,9 +819,11 @@
         <div class="docs-layout">
           <div class="panel">
             <div class="panel-title">Documentation Pages</div>
+            <input id="docs-search" type="search" placeholder="Filter field docs…" aria-label="Filter field docs" class="mb-2" />
             <div id="docs-nav" class="doc-nav"></div>
           </div>
           <div class="panel">
+            <nav id="docs-toc" class="docs-toc" aria-label="On this page" style="display:none;"></nav>
             <article id="docs-content" class="md-body">
               <p class="text-muted">Select a documentation page on the left.</p>
             </article>
@@ -747,7 +836,10 @@
   <!-- ADD DEVICE MODAL -->
   <div id="modal-add-device" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-dev-modal-title">
     <div class="modal">
-      <h3 id="add-dev-modal-title">Add Meshtastic Device to Group</h3>
+      <div class="modal-header">
+        <h3 id="add-dev-modal-title">Add Meshtastic Device to Group</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
       <div id="add-dev-detect-banner" class="hw-detect-banner" style="display:none;"></div>
       <div class="form-row">
         <label for="add-dev-device">Device Model</label>
@@ -786,7 +878,10 @@
   <!-- IMPORT GROUP INVITE / SECRETS JSON MODAL -->
   <div id="modal-import-secrets" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="secrets-modal-title">
     <div class="modal">
-      <h3 id="secrets-modal-title">Import Group Invite / 1Password JSON</h3>
+      <div class="modal-header">
+        <h3 id="secrets-modal-title">Import Group Invite / 1Password JSON</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
       <p class="small text-muted">
         <strong>Joining a group?</strong> Choose <code>convoy_guest_invite.json</code> — imports the shared group RF settings, Ch 0 PSK, Fixed BLE PIN, and a clean <code>My Radio</code> slot (zero backups or other nodes). It may also carry the lead's remote-admin public key; untick <strong>Write Admin Key</strong> when provisioning to refuse remote admin.<br />
         <strong>Restoring your own vault?</strong> Choose <code>convoy_secrets_bundle.json</code> from 1Password (legacy <code>sahara_*.json</code> and raw <code>fleet_blueprint.json</code> also work).
@@ -800,8 +895,8 @@
         <textarea id="secrets-json-input" class="mono" rows="8" placeholder="Paste convoy_guest_invite.json, convoy_secrets_bundle.json, or fleet_blueprint.json…"></textarea>
       </div>
       <div class="inline-row" style="justify-content:flex-end;">
-        <button id="btn-secrets-cancel" class="btn btn-sm">Cancel</button>
-        <button id="btn-secrets-apply" class="btn btn-primary btn-sm">Import Settings &amp; Backups</button>
+        <button id="btn-secrets-cancel" type="button" class="btn btn-sm">Cancel</button>
+        <button id="btn-secrets-apply" type="button" class="btn btn-primary btn-sm">Import Settings &amp; Backups</button>
       </div>
     </div>
   </div>
@@ -809,7 +904,10 @@
   <!-- KEY-GUARD RESTORE MODAL -->
   <div id="modal-restore" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
     <div class="modal">
-      <h3 id="restore-modal-title">Key-Guard Backup Restore</h3>
+      <div class="modal-header">
+        <h3 id="restore-modal-title">Key-Guard Backup Restore</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
       <div id="restore-modal-info" class="small text-muted mb-2"></div>
       <div class="form-row">
         <label for="restore-mode-select">Restore Mode</label>
@@ -824,8 +922,8 @@
       </label>
       <div id="restore-modal-warning" class="small mb-2" style="color:var(--warn);"></div>
       <div class="inline-row" style="justify-content:flex-end;">
-        <button id="btn-restore-cancel" class="btn btn-sm">Cancel</button>
-        <button id="btn-restore-apply" class="btn btn-primary btn-sm">Restore Snapshot</button>
+        <button id="btn-restore-cancel" type="button" class="btn btn-sm">Cancel</button>
+        <button id="btn-restore-apply" type="button" class="btn btn-primary btn-sm">Restore Snapshot</button>
       </div>
     </div>
   </div>
@@ -833,18 +931,54 @@
   <!-- RESET CONFIRM MODAL -->
   <div id="modal-reset" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
     <div class="modal">
-      <h3 id="reset-modal-title">Factory Reset Connected Radio</h3>
+      <div class="modal-header">
+        <h3 id="reset-modal-title">Factory Reset Connected Radio</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
       <p class="small text-muted">
         Always take a backup first. For a clean flash-level wipe (especially nRF52 boards), use <strong>flasher.meshtastic.org</strong> Erase UF2 or Full Erase &amp; Install.
       </p>
       <label class="check-row"><input type="checkbox" id="reset-wipe-keys" /> Wipe private/public keys &amp; BLE bonds (generates brand-new 2.8 Node ID)</label>
       <div class="form-row mt-2">
         <label for="reset-phrase">Type <code>RESET</code> to confirm</label>
-        <input id="reset-phrase" type="text" class="mono" placeholder="RESET" />
+        <input id="reset-phrase" type="text" class="mono" placeholder="RESET" autocomplete="off" />
+        <div id="reset-phrase-hint" class="small text-muted"></div>
       </div>
       <div class="inline-row" style="justify-content:flex-end;">
-        <button id="btn-reset-cancel" class="btn btn-sm">Cancel</button>
-        <button id="btn-reset-confirm" class="btn btn-danger btn-sm">Execute Reset</button>
+        <button id="btn-reset-cancel" type="button" class="btn btn-sm">Cancel</button>
+        <button id="btn-reset-confirm" type="button" class="btn btn-danger btn-sm" disabled>Execute Reset</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GENERIC IN-APP CONFIRM MODAL -->
+  <div id="modal-confirm" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="confirm-modal-title">Confirm Action</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
+      <p id="confirm-modal-body" class="small" style="margin:0 0 10px 0;"></p>
+      <div id="confirm-modal-details" class="small text-muted mb-2" style="display:none;"></div>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-confirm-cancel" type="button" class="btn btn-sm">Cancel</button>
+        <button id="btn-confirm-ok" type="button" class="btn btn-primary btn-sm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LARGE QR MODAL -->
+  <div id="modal-qr" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="large-qr-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="large-qr-title">Scan Channel QR Code</h3>
+        <button type="button" class="modal-close" data-modal-close aria-label="Close dialog">&times;</button>
+      </div>
+      <div id="large-qr-svg" class="qr-large-box"></div>
+      <textarea id="large-qr-url" class="mono mb-2" rows="3" readonly aria-label="Full Meshtastic Channel URL"></textarea>
+      <div class="inline-row" style="justify-content:flex-end;">
+        <button id="btn-large-qr-copy" type="button" class="btn btn-sm">Copy URL</button>
+        <button type="button" class="btn btn-primary btn-sm" data-modal-close>Done</button>
       </div>
     </div>
   </div>
@@ -853,6 +987,6 @@
 
   <script src="/static/vendor/leaflet/leaflet.js"></script>
   <script src="/static/vendor/qrcode.js"></script>
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=4"></script>
 </body>
 </html>

@@ -8,6 +8,19 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function slugifyHeading(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/`[^`]*`/g, (m) => m.slice(1, -1))
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'section';
+}
+
+function isTableSeparator(line) {
+  return /^\s*\|?[\s:|-]+\|[\s:|-]+\|?\s*$/.test(line || '');
+}
+
 function renderInline(raw) {
   let out = escapeHtml(raw);
   // Inline code first via placeholder tokens so * and _ inside code aren't touched
@@ -29,8 +42,10 @@ function renderInline(raw) {
     }
     return `<span class="text-muted">${text}</span>`;
   });
-  // Bold + italic
-  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  // Bold+italic, bold, italic, strikethrough
+  out = out.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  out = out.replace(/\*\*((?:(?!\*\*).)+?\*?)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   // Restore code tokens
   out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codes[Number(idx)] || '');
@@ -41,11 +56,12 @@ export function renderMarkdown(mdText) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const html = [];
   let i = 0;
+  let headingIdx = 0;
 
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
+    // Fenced code block with Copy button wrapper
     if (line.trim().startsWith('```')) {
       const lang = line.trim().slice(3).trim();
       const buf = [];
@@ -55,7 +71,12 @@ export function renderMarkdown(mdText) {
         i++;
       }
       i++; // consume closing fence
-      html.push(`<pre class="md-pre"${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}><code>${buf.join('\n')}</code></pre>`);
+      html.push(
+        `<div class="md-pre-wrap">` +
+        `<button type="button" class="md-copy-btn">Copy</button>` +
+        `<pre class="md-pre"${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}><code>${buf.join('\n')}</code></pre>` +
+        `</div>`
+      );
       continue;
     }
 
@@ -66,11 +87,13 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
-    // Headings
-    const hm = /^(#{1,4})\s+(.+)$/.exec(line);
+    // Headings h1-h6 with deterministic IDs for TOC jump links
+    const hm = /^(#{1,6})\s+(.+)$/.exec(line);
     if (hm) {
       const lvl = hm[1].length;
-      html.push(`<h${lvl} class="md-h${lvl}">${renderInline(hm[2].trim())}</h${lvl}>`);
+      const text = hm[2].trim();
+      const hid = `doc-h-${slugifyHeading(text)}-${headingIdx++}`;
+      html.push(`<h${lvl} id="${hid}" class="md-h${lvl}">${renderInline(text)}</h${lvl}>`);
       i++;
       continue;
     }
@@ -87,7 +110,7 @@ export function renderMarkdown(mdText) {
     }
 
     // GFM Table
-    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]+\|?\s*$/.test(lines[i + 1])) {
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const splitRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
       const headers = splitRow(line);
       i += 2;
@@ -121,12 +144,13 @@ export function renderMarkdown(mdText) {
 
     // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
+      const startNum = Number((/^\s*(\d+)\.\s+/.exec(line) || [0, 1])[1]);
       const items = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
         items.push(`<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
         i++;
       }
-      html.push(`<ol class="md-list">${items.join('')}</ol>`);
+      html.push(`<ol class="md-list"${startNum > 1 ? ` start="${startNum}"` : ''}>${items.join('')}</ol>`);
       continue;
     }
 
@@ -136,7 +160,7 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
-    // Paragraph (join contiguous non-structural lines)
+    // Paragraph (join contiguous non-structural lines, stopping before tables)
     const pLines = [];
     while (
       i < lines.length &&
@@ -146,7 +170,8 @@ export function renderMarkdown(mdText) {
       !lines[i].trim().startsWith('>') &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !/^---+\s*$/.test(lines[i].trim())
+      !/^---+\s*$/.test(lines[i].trim()) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
     ) {
       pLines.push(renderInline(lines[i].trim()));
       i++;

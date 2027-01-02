@@ -2,6 +2,8 @@
 import { ConvoyMap, snrColor } from './map.js';
 import { renderMarkdown } from './markdown.js';
 
+const utf8Encoder = new TextEncoder();
+
 const state = {
   status: null,
   blueprint: null,
@@ -11,14 +13,25 @@ const state = {
   selectedProfile: 'lead_base',
   draftUseCase: null,
   addDevUseCase: 'phone_client',
+  blueprintDirty: false,
+  profileDirty: false,
+  blueprintWarned: false,
   nodes: [],
   positions: [],
   telemetry: [],
   neighbors: [],
   packets: [],
+  chatMessages: [],
+  packetsPaused: false,
+  selectedPacketKey: null,
+  selectedPacketText: '',
   traceroutes: [],
   rangePoints: [],
   backups: [],
+  selectedBackupFile: null,
+  selectedBackupText: '',
+  lastAudit: null,
+  auditIssuesOnly: false,
   tracks: [],
   routeGeojsonCache: {},
   routeVisible: {},
@@ -36,9 +49,19 @@ const state = {
   opsStartMs: 0,
   btnOrigHtml: {},
   convoyOnly: false,
+  connecting: false,
   ws: null,
+  wsState: 'connecting',
+  wsHadOpen: false,
+  wsRetryMs: 1500,
+  wsReconnectTimer: null,
   refreshTimer: null,
+  modalStack: [],
+  confirmResolver: null,
+  activeTab: 'monitor',
 };
+
+const VALID_TABS = ['monitor', 'map', 'setup', 'vault', 'tools', 'docs'];
 
 function getConvoyProfilesByNodeId() {
   const map = new Map();
@@ -82,9 +105,21 @@ const OTM_SCOPE_ROUTES = {
   ],
 };
 
-const convoyMap = new ConvoyMap('convoy-map');
+function updateMapHud(lat, lon, plotted) {
+  const hud = $('map-hud');
+  if (!hud) return;
+  const count = plotted != null ? plotted : (convoyMap ? convoyMap.plottedCount : 0);
+  if (lat != null && lon != null) {
+    hud.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)} • ${count} node${count === 1 ? '' : 's'} plotted`;
+  } else {
+    hud.textContent = `${count} node${count === 1 ? '' : 's'} plotted • Move cursor for coordinates`;
+  }
+}
+
+const convoyMap = new ConvoyMap('convoy-map', { onCursorMove: updateMapHud });
 
 function $(id) { return document.getElementById(id); }
+
 function esc(v) {
   return String(v ?? '')
     .replace(/&/g, '&amp;')
@@ -93,13 +128,99 @@ function esc(v) {
     .replace(/"/g, '&quot;');
 }
 
+function byteLen(str) {
+  return utf8Encoder.encode(String(str ?? '')).length;
+}
+
+function updateByteCounter(inputId, counterId, limit) {
+  const inp = $(inputId);
+  const cnt = $(counterId);
+  if (!inp || !cnt) return;
+  const n = byteLen(inp.value);
+  cnt.textContent = `${n}/${limit}B`;
+  cnt.classList.toggle('err', n > limit);
+  cnt.classList.toggle('warn', n > 0 && n <= limit && n >= Math.max(limit - 2, Math.ceil(limit * 0.85)));
+}
+
+function isConnected() {
+  return Boolean(state.status && state.status.connected);
+}
+
+/* ---------- Accessible Toasts ---------- */
 function toast(msg, kind = 'info') {
   const c = $('toast-container');
+  if (!c) return;
+  while (c.children.length >= 4) {
+    c.removeChild(c.firstChild);
+  }
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
-  el.textContent = msg;
+  el.setAttribute('role', kind === 'err' ? 'alert' : 'status');
+
+  const span = document.createElement('span');
+  span.className = 'toast-msg';
+  span.textContent = String(msg ?? '');
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', 'Dismiss notification');
+  closeBtn.innerHTML = '&times;';
+
+  el.appendChild(span);
+  el.appendChild(closeBtn);
   c.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
+
+  let remaining = (kind === 'err' || kind === 'warn') ? 7000 : 4000;
+  let startedAt = Date.now();
+  let timer = null;
+  let removed = false;
+
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    clearTimeout(timer);
+    el.remove();
+  };
+  const schedule = () => {
+    startedAt = Date.now();
+    timer = setTimeout(remove, Math.max(800, remaining));
+  };
+
+  closeBtn.addEventListener('click', remove);
+  el.addEventListener('mouseenter', () => {
+    clearTimeout(timer);
+    remaining -= (Date.now() - startedAt);
+  });
+  el.addEventListener('mouseleave', schedule);
+  schedule();
+}
+
+async function copyText(text, okMsg = 'Copied to clipboard.') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okMsg, 'ok');
+    return true;
+  } catch {
+    toast('Clipboard unavailable — select and copy manually.', 'warn');
+    return false;
+  }
+}
+
+async function withButtonBusy(btnOrId, busyLabel, fn) {
+  const btn = typeof btnOrId === 'string' ? $(btnOrId) : btnOrId;
+  if (!btn) return fn();
+  const prevHtml = btn.innerHTML;
+  const prevDisabled = btn.disabled;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span>${esc(busyLabel)}`;
+  try {
+    return await fn();
+  } finally {
+    btn.innerHTML = prevHtml;
+    btn.disabled = prevDisabled;
+    updateConnectedActionStates();
+  }
 }
 
 async function api(url, opts = {}) {
@@ -114,7 +235,6 @@ async function api(url, opts = {}) {
   if (!resp.ok) {
     let detail = data.detail;
     if (Array.isArray(detail)) {
-      // FastAPI 422: show field and message only, never the submitted value
       detail = detail
         .map((d) => `${(d.loc || []).filter((p) => p !== 'body').join('.')}: ${d.msg}`)
         .join('; ');
@@ -126,7 +246,156 @@ async function api(url, opts = {}) {
   return data;
 }
 
+/* ---------- Unified Accessible Modal & Confirm System ---------- */
+const FOCUSABLE_SEL = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function openModal(id, focusElOrId = null) {
+  const modal = $(id);
+  if (!modal) return;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.modalStack = state.modalStack.filter((m) => m.id !== id);
+  state.modalStack.push({ id, opener });
+  modal.classList.add('open');
+  const focusTarget = focusElOrId
+    ? (typeof focusElOrId === 'string' ? $(focusElOrId) : focusElOrId)
+    : modal.querySelector(FOCUSABLE_SEL);
+  if (focusTarget && typeof focusTarget.focus === 'function') {
+    setTimeout(() => focusTarget.focus(), 10);
+  }
+}
+
+function closeModal(id, { restoreFocus = true } = {}) {
+  const modal = $(id);
+  if (modal) modal.classList.remove('open');
+  const idx = state.modalStack.findIndex((m) => m.id === id);
+  let opener = null;
+  if (idx !== -1) {
+    opener = state.modalStack[idx].opener;
+    state.modalStack.splice(idx, 1);
+  }
+  if (id === 'modal-confirm' && state.confirmResolver) {
+    const resolve = state.confirmResolver;
+    state.confirmResolver = null;
+    resolve(false);
+  }
+  if (restoreFocus && opener && opener.isConnected && typeof opener.focus === 'function') {
+    setTimeout(() => opener.focus(), 10);
+  }
+}
+
+function closeTopModal() {
+  if (!state.modalStack.length) return;
+  closeModal(state.modalStack[state.modalStack.length - 1].id);
+}
+
+function confirmDialog({
+  title = 'Confirm Action',
+  body = '',
+  details = '',
+  confirmLabel = 'Confirm',
+  confirmKind = 'primary',
+} = {}) {
+  if (state.confirmResolver) {
+    state.confirmResolver(false);
+    state.confirmResolver = null;
+  }
+  $('confirm-modal-title').textContent = title;
+  $('confirm-modal-body').textContent = body;
+  const detEl = $('confirm-modal-details');
+  if (details) {
+    detEl.style.display = '';
+    detEl.textContent = details;
+  } else {
+    detEl.style.display = 'none';
+    detEl.textContent = '';
+  }
+  const okBtn = $('btn-confirm-ok');
+  okBtn.textContent = confirmLabel;
+  okBtn.className = `btn btn-sm ${confirmKind === 'danger' ? 'btn-danger' : 'btn-primary'}`;
+  return new Promise((resolve) => {
+    state.confirmResolver = resolve;
+    openModal('modal-confirm', 'btn-confirm-ok');
+  });
+}
+
+function initModals() {
+  document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) closeModal(backdrop.id);
+    });
+    backdrop.querySelectorAll('[data-modal-close]').forEach((btn) => {
+      btn.addEventListener('click', () => closeModal(backdrop.id));
+    });
+  });
+
+  $('btn-confirm-cancel').addEventListener('click', () => closeModal('modal-confirm'));
+  $('btn-confirm-ok').addEventListener('click', () => {
+    const resolve = state.confirmResolver;
+    state.confirmResolver = null;
+    closeModal('modal-confirm');
+    if (resolve) resolve(true);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!state.modalStack.length) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeTopModal();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const top = state.modalStack[state.modalStack.length - 1];
+      const modal = top && $(top.id);
+      if (!modal) return;
+      const items = Array.from(modal.querySelectorAll(FOCUSABLE_SEL))
+        .filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
+}
+
 /* ---------- Theme & Tabs ---------- */
+function activateTab(target, { updateHash = true } = {}) {
+  const tab = VALID_TABS.includes(target) ? target : 'monitor';
+  state.activeTab = tab;
+  try { sessionStorage.setItem('smo-active-tab', tab); } catch {}
+  if (updateHash && location.hash !== `#${tab}`) {
+    history.replaceState(null, '', `#${tab}`);
+  }
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+    b.tabIndex = active ? 0 : -1;
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => {
+    p.classList.toggle('active', p.id === `tab-${tab}`);
+  });
+  if (tab === 'map') {
+    convoyMap.init();
+    if (state.preferredBase && !state.mapBaseApplied) {
+      $('map-base-select').value = state.preferredBase;
+      convoyMap.setBaseLayer(state.preferredBase);
+      state.mapBaseApplied = true;
+    }
+    convoyMap.invalidate();
+    loadVisibleRouteGeojsons().then(() => renderMap());
+    renderMap();
+  } else if (tab === 'docs') {
+    if (!state.docs.length) loadDocsList();
+    else openDoc(state.activeDoc);
+  }
+}
+
 function initThemeAndTabs() {
   const saved = localStorage.getItem('smo-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', saved);
@@ -139,30 +408,164 @@ function initThemeAndTabs() {
     $('btn-theme').textContent = next === 'dark' ? 'Day Mode' : 'Night Mode';
   });
 
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
-      if (target === 'map') {
-        convoyMap.init();
-        if (state.preferredBase && !state.mapBaseApplied) {
-          $('map-base-select').value = state.preferredBase;
-          convoyMap.setBaseLayer(state.preferredBase);
-          state.mapBaseApplied = true;
-        }
-        convoyMap.invalidate();
-        loadVisibleRouteGeojsons().then(() => renderMap());
-        renderMap();
-      } else if (target === 'docs') {
-        if (!state.docs.length) {
-          loadDocsList();
-        } else {
-          openDoc(state.activeDoc);
-        }
+  const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
+  tabBtns.forEach((btn) => {
+    btn.addEventListener('click', () => activateTab(btn.dataset.tab));
+  });
+  const tabbar = document.querySelector('.tabbar');
+  if (tabbar) {
+    tabbar.addEventListener('keydown', (e) => {
+      const idx = tabBtns.indexOf(document.activeElement);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabBtns.length - 1;
+      if (nextIdx !== -1) {
+        e.preventDefault();
+        tabBtns[nextIdx].focus();
+        activateTab(tabBtns[nextIdx].dataset.tab);
       }
     });
+  }
+
+  const hashTab = (location.hash || '').replace(/^#/, '');
+  let initial = 'monitor';
+  if (VALID_TABS.includes(hashTab)) {
+    initial = hashTab;
+  } else {
+    try {
+      const stored = sessionStorage.getItem('smo-active-tab');
+      if (VALID_TABS.includes(stored)) initial = stored;
+    } catch {}
+  }
+  activateTab(initial, { updateHash: false });
+}
+
+/* ---------- Global Alert Banner & Action Guards ---------- */
+function renderGlobalAlert() {
+  const el = $('global-alert-banner');
+  if (!el) return;
+  const st = state.status || {};
+  if (st.blueprint_warning) {
+    el.style.display = 'flex';
+    el.className = 'alert-banner err';
+    el.innerHTML = `
+      <div class="alert-banner-msg">
+        <strong>Blueprint Recovery</strong>
+        <span>${esc(st.blueprint_warning)}</span>
+      </div>
+      <div class="alert-banner-actions">
+        <button type="button" class="btn btn-sm" id="btn-alert-open-vault">Open Backups &amp; Import</button>
+      </div>
+    `;
+    $('btn-alert-open-vault').addEventListener('click', () => {
+      activateTab('vault');
+      $('btn-import-secrets').focus();
+    });
+    return;
+  }
+  if (st.link_lost) {
+    el.style.display = 'flex';
+    el.className = 'alert-banner warn';
+    el.innerHTML = `
+      <div class="alert-banner-msg">
+        <strong>Connection Lost</strong>
+        <span>${esc(st.last_error || 'Radio link dropped unexpectedly.')}</span>
+      </div>
+      <div class="alert-banner-actions">
+        <button type="button" class="btn btn-sm btn-primary" id="btn-alert-reconnect">Reconnect</button>
+      </div>
+    `;
+    $('btn-alert-reconnect').addEventListener('click', () => handleConnectToggle());
+    return;
+  }
+  if (state.wsState === 'reconnecting') {
+    el.style.display = 'flex';
+    el.className = 'alert-banner warn';
+    el.innerHTML = `
+      <div class="alert-banner-msg">
+        <strong>Live Stream Offline</strong>
+        <span>Reconnecting to local event WebSocket… telemetry may be paused momentarily.</span>
+      </div>
+    `;
+    return;
+  }
+  el.style.display = 'none';
+  el.innerHTML = '';
+}
+
+function updateConnectedActionStates() {
+  const connected = isConnected();
+  const st = state.status || {};
+  const recoveryBlocked = Boolean(st.blueprint_warning) && st.transport !== 'demo';
+  const busy = Boolean(state.opsBusy);
+
+  const setBtn = (id, disabled, tip) => {
+    const b = $(id);
+    if (!b) return;
+    b.disabled = disabled;
+    if (tip) b.title = tip;
+    else if (b.dataset.origTitle) b.title = b.dataset.origTitle;
+    else b.removeAttribute('title');
+  };
+
+  const connTip = connected ? '' : 'Connect a radio or Demo Sim first.';
+  const recTip = recoveryBlocked ? 'Blocked while a damaged blueprint copy exists in the data folder.' : '';
+
+  setBtn('btn-step-backup', busy || !connected, busy ? 'Operation in progress.' : connTip);
+  setBtn('btn-step-reset', busy || !connected, busy ? 'Operation in progress.' : connTip);
+  setBtn('btn-step-provision', busy || !connected || recoveryBlocked, busy ? 'Operation in progress.' : (recTip || connTip));
+  setBtn('btn-step-audit', busy || !connected, busy ? 'Operation in progress.' : connTip);
+
+  setBtn('btn-grab-admin', !connected, connTip);
+  setBtn('btn-run-exercise', busy || !connected, busy ? 'Operation in progress.' : connTip);
+  setBtn('btn-poll-all', !connected, connTip);
+  setBtn('btn-create-backup', busy || !connected, busy ? 'Operation in progress.' : connTip);
+  setBtn('btn-send-chat', !connected, connTip);
+  setBtn('btn-req-nodeinfo', !connected || !state.nodes.length, connTip || 'No nodes heard yet.');
+  setBtn('btn-run-tr', !connected || !state.nodes.length, connTip || 'No nodes heard yet.');
+  setBtn('btn-rt-on', !connected, connTip);
+  setBtn('btn-rt-off', !connected, connTip);
+  setBtn('btn-sf-sync', !connected, connTip);
+
+  document.querySelectorAll('[data-mode-switch]').forEach((b) => {
+    b.disabled = busy || !connected || recoveryBlocked;
+    if (recoveryBlocked) b.title = recTip;
+    else if (!connected) b.title = connTip;
+    else b.removeAttribute('title');
   });
+
+  const diffBtn = $('btn-run-diff');
+  if (diffBtn) {
+    const a = $('diff-a') ? $('diff-a').value : '';
+    const b = $('diff-b') ? $('diff-b').value : '';
+    const sameOrFew = state.backups.length < 2 || !a || !b || a === b;
+    diffBtn.disabled = sameOrFew;
+    diffBtn.title = state.backups.length < 2
+      ? 'Need at least two backups to diff.'
+      : (a === b ? 'Choose two different snapshots to compare.' : 'Compare selected YAML snapshots.');
+  }
+
+  const restoreApply = $('btn-restore-apply');
+  if (restoreApply && $('modal-restore') && $('modal-restore').classList.contains('open')) {
+    restoreApply.disabled = !connected;
+    restoreApply.title = connTip;
+  }
+}
+
+/* ---------- Dirty State Helpers ---------- */
+function setBlueprintDirty(dirty) {
+  state.blueprintDirty = Boolean(dirty);
+  const bar = $('bp-dirty-bar');
+  if (bar) bar.style.display = state.blueprintDirty ? 'flex' : 'none';
+}
+
+function setProfileDirty(dirty) {
+  state.profileDirty = Boolean(dirty);
+  const bar = $('profile-dirty-bar');
+  if (bar) bar.style.display = state.profileDirty ? 'flex' : 'none';
 }
 
 /* ---------- Connection Controls ---------- */
@@ -171,6 +574,7 @@ function updateTransportInputs() {
   $('conn-port').style.display = t === 'serial' ? '' : 'none';
   $('btn-refresh-ports').style.display = t === 'serial' ? '' : 'none';
   $('conn-host').style.display = t === 'tcp' ? '' : 'none';
+  if ($('conn-ble')) $('conn-ble').style.display = t === 'ble' ? '' : 'none';
 }
 
 async function scanPorts() {
@@ -201,12 +605,12 @@ function renderStatus() {
   if (!st) return;
   const chip = $('chip-conn');
   if (state.connecting || st.connecting) {
-    chip.className = 'status-chip';
+    chip.className = 'status-chip busy';
     chip.innerHTML = '<span class="dot"></span>Connecting…';
     $('btn-connect').innerHTML = '<span class="spinner"></span>Cancel';
     $('btn-connect').className = 'btn btn-sm';
   } else if (st.reconnecting) {
-    chip.className = 'status-chip';
+    chip.className = 'status-chip warn';
     chip.innerHTML = '<span class="dot"></span>Reconnecting…';
     $('btn-connect').textContent = 'Disconnect';
     $('btn-connect').className = 'btn btn-sm';
@@ -219,7 +623,7 @@ function renderStatus() {
     $('conn-transport').value = st.transport;
     updateTransportInputs();
   } else {
-    chip.className = 'status-chip';
+    chip.className = st.link_lost ? 'status-chip warn' : 'status-chip';
     chip.innerHTML = `<span class="dot"></span>${st.link_lost ? 'Connection lost' : 'Disconnected'}`;
     $('btn-connect').textContent = 'Connect';
     $('btn-connect').className = 'btn btn-primary btn-sm';
@@ -236,12 +640,35 @@ function renderStatus() {
   const pkts = st.db_stats ? st.db_stats.packets : 0;
   const pe = st.packet_errors || {};
   const notes = [];
-  if (pe.count) notes.push(`${pe.count} errors`);
-  if (pe.jsonl_failed) notes.push(`${pe.jsonl_failed} not in JSONL`);
+  if (pe.count) notes.push(`${pe.count} err`);
+  if (pe.jsonl_failed) notes.push(`${pe.jsonl_failed} !JSONL`);
   $('chip-db').textContent = [`${pkts} pkts`, ...notes].join(' • ');
-  $('chip-db').title = pe.last ? `${pe.last.message}: ${pe.last.error}` : '';
+  $('chip-db').className = `status-chip mono ${(pe.count || pe.jsonl_failed) ? 'warn' : ''}`;
+  $('chip-db').title = pe.last ? `${pe.last.message}: ${pe.last.error}` : 'SQLite WAL + JSONL logger';
+
+  const wsChip = $('chip-ws');
+  if (wsChip) {
+    if (state.wsState === 'reconnecting') {
+      wsChip.style.display = '';
+      wsChip.className = 'status-chip warn';
+      wsChip.textContent = 'WS RETRYING';
+    } else {
+      wsChip.style.display = 'none';
+    }
+  }
+
   updateRegionUi();
+  updateChatChannelLabels();
+  renderGlobalAlert();
   renderTargetStrip();
+  renderFleetKpi();
+  updateConnectedActionStates();
+}
+
+async function startDemoQuick() {
+  $('conn-transport').value = 'demo';
+  updateTransportInputs();
+  if (!isConnected()) await handleConnectToggle();
 }
 
 async function handleConnectToggle() {
@@ -280,6 +707,10 @@ async function handleConnectToggle() {
   const body = { transport };
   if (transport === 'serial') body.port = $('conn-port').value || null;
   if (transport === 'tcp') body.host = $('conn-host').value.trim();
+  if (transport === 'ble') {
+    const addr = $('conn-ble') ? $('conn-ble').value.trim() : '';
+    if (addr) body.ble_address = addr;
+  }
   state.connecting = true;
   renderStatus();
   try {
@@ -309,11 +740,20 @@ async function handleConnectToggle() {
   }
 }
 
-/* ---------- WebSocket Live Stream ---------- */
+/* ---------- Resilient WebSocket Live Stream ---------- */
 function connectWebSocket() {
+  clearTimeout(state.wsReconnectTimer);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   state.ws = ws;
+  ws.onopen = () => {
+    const reconnected = state.wsHadOpen;
+    state.wsHadOpen = true;
+    state.wsState = 'open';
+    state.wsRetryMs = 1500;
+    renderStatus();
+    if (reconnected) refreshAllData().catch(() => {});
+  };
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
@@ -333,7 +773,7 @@ function connectWebSocket() {
       } else if (msg.type === 'connection' && msg.status) {
         state.status = msg.status;
         renderStatus();
-        scheduleRefresh(); // the data source may have changed (demo vs. real)
+        scheduleRefresh();
       } else if (msg.type === 'ops_progress' && msg.progress) {
         state.opsProgress = msg.progress;
         renderOpsProgress();
@@ -345,7 +785,11 @@ function connectWebSocket() {
     } catch {}
   };
   ws.onclose = () => {
-    setTimeout(connectWebSocket, 3000);
+    state.wsState = 'reconnecting';
+    renderStatus();
+    const wait = state.wsRetryMs;
+    state.wsRetryMs = Math.min(5000, Math.round(state.wsRetryMs * 1.5));
+    state.wsReconnectTimer = setTimeout(connectWebSocket, wait);
   };
 }
 
@@ -353,7 +797,11 @@ function scheduleRefresh() {
   if (state.refreshTimer) return;
   state.refreshTimer = setTimeout(async () => {
     state.refreshTimer = null;
-    await refreshLiveData();
+    try {
+      await refreshLiveData();
+    } catch (err) {
+      toast(`Live refresh error: ${err.message}`, 'warn');
+    }
   }, 550);
 }
 
@@ -405,7 +853,7 @@ async function refreshAllData() {
   }
   renderRoutesList();
   loadVisibleRouteGeojsons().then(() => {
-    if ($('tab-map').classList.contains('active')) renderMap();
+    if (state.activeTab === 'map') renderMap();
   });
   await refreshLiveData();
   await refreshBackups();
@@ -414,17 +862,20 @@ async function refreshAllData() {
   loadDocsList();
 }
 
-async function refreshLiveData() {
+async function refreshLiveData({ forcePackets = false } = {}) {
   const portFilter = $('pkt-filter-port').value;
   const search = $('pkt-filter-search').value.trim();
   const params = new URLSearchParams({ limit: '250' });
   if (portFilter) params.set('portnum', portFilter);
   if (search) params.set('search', search);
 
-  const [st, nRes, pRes, posRes, tRes, nbRes, trRes, rpRes] = await Promise.all([
+  const shouldFetchPackets = forcePackets || !state.packetsPaused;
+
+  const [st, nRes, pRes, chatRes, posRes, tRes, nbRes, trRes, rpRes] = await Promise.all([
     api('/api/status'),
     api('/api/nodes'),
-    api(`/api/packets?${params.toString()}`),
+    shouldFetchPackets ? api(`/api/packets?${params.toString()}`) : Promise.resolve(null),
+    api('/api/packets?portnum=TEXT_MESSAGE_APP&limit=60'),
     api('/api/positions?limit=2000'),
     api('/api/telemetry?limit=300'),
     api('/api/neighbors'),
@@ -433,7 +884,8 @@ async function refreshLiveData() {
   ]);
   state.status = st;
   state.nodes = nRes.nodes || [];
-  state.packets = pRes.packets || [];
+  if (pRes) state.packets = pRes.packets || [];
+  state.chatMessages = chatRes.packets || [];
   state.positions = posRes.positions || [];
   state.telemetry = tRes.telemetry || [];
   state.neighbors = nbRes.neighbors || [];
@@ -442,10 +894,11 @@ async function refreshLiveData() {
 
   renderStatus();
   renderMonitor();
-  renderPacketsAndChat();
+  renderPackets();
+  renderChat();
   renderTraceroutes();
   renderNodeSelectors();
-  if ($('tab-map').classList.contains('active')) {
+  if (state.activeTab === 'map') {
     renderMap();
   }
 }
@@ -459,130 +912,267 @@ function ageText(epochSecs) {
   return `${Math.floor(d / 3600)}h ago`;
 }
 
+function isStaleNode(epochSecs) {
+  if (!epochSecs) return false;
+  return (Date.now() / 1000 - epochSecs) > 1800;
+}
+
 function buildSparklineSVG(values, color, minVal, maxVal) {
   if (!values || values.length < 2) return '';
-  const w = 220, h = 28;
+  const w = 220, h = 32;
   const lo = minVal !== undefined ? minVal : Math.min(...values);
   const hi = maxVal !== undefined ? maxVal : Math.max(...values);
   const span = Math.max(0.01, hi - lo);
-  const pts = values.map((v, i) => {
+  const coords = values.map((v, i) => {
     const x = (i / (values.length - 1)) * w;
     const y = h - 3 - ((v - lo) / span) * (h - 6);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(' ');
-  return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts}"/></svg>`;
+  });
+  const pts = coords.join(' ');
+  const area = `0,${h} ${pts} ${w},${h}`;
+  return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><polygon fill="${color}" fill-opacity="0.14" points="${area}"/><polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts}"/></svg>`;
+}
+
+function renderFleetKpi() {
+  const bar = $('fleet-kpi-bar');
+  if (!bar) return;
+  const visible = getFilteredNodes(state.convoyOnly);
+  const regInfo = getActiveRegionInfo();
+  const dutyLimit = regInfo.duty_cycle_pct || null;
+  const withBat = visible.filter((n) => n.battery_level != null);
+  const minBat = withBat.length ? Math.min(...withBat.map((n) => Number(n.battery_level))) : null;
+  const lowBatNode = withBat.find((n) => Number(n.battery_level) === minBat);
+  const maxAir = visible.length ? Math.max(...visible.map((n) => Number(n.air_util_tx || 0))) : null;
+  const gpsCount = visible.filter((n) => n.lat != null && n.lon != null && !(Math.abs(n.lat) < 1e-6 && Math.abs(n.lon) < 1e-6)).length;
+  const st = state.status || {};
+  const pkts = st.db_stats ? st.db_stats.packets : 0;
+  const pe = st.packet_errors || {};
+  const errTotal = (pe.count || 0) + (pe.jsonl_failed || 0);
+  const mode = st.blueprint_mode || 'public_convoy';
+
+  const batCls = minBat == null ? '' : (minBat < 25 ? 'err' : (minBat < 45 ? 'warn' : 'ok'));
+  const airCls = maxAir == null ? '' : (dutyLimit ? (maxAir >= dutyLimit * 0.85 ? 'err' : (maxAir >= dutyLimit * 0.65 ? 'warn' : 'ok')) : (maxAir >= 15 ? 'warn' : 'ok'));
+
+  bar.innerHTML = `
+    <div class="kpi-tile">
+      <div class="kpi-lbl">Nodes Heard</div>
+      <div class="kpi-val">${visible.length}</div>
+      <div class="kpi-sub">${gpsCount} with GPS fix</div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-lbl">Lowest Battery</div>
+      <div class="kpi-val ${batCls}">${minBat != null ? `${Math.round(minBat)}%` : '—'}</div>
+      <div class="kpi-sub">${lowBatNode ? esc(lowBatNode.short_name || lowBatNode.node_id) : 'No samples yet'}</div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-lbl">Peak AirTX</div>
+      <div class="kpi-val ${airCls}">${maxAir != null ? `${maxAir.toFixed(1)}%` : '—'}</div>
+      <div class="kpi-sub">${dutyLimit ? `Limit ${dutyLimit}% hourly` : 'No duty cap'}</div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-lbl">Fleet Mode</div>
+      <div class="kpi-val ${mode === 'offgrid_secure' ? 'accent' : ''}" style="font-size:13.5px;padding-top:3px;">${mode === 'offgrid_secure' ? 'SECURE' : 'PUBLIC+CONVOY'}</div>
+      <div class="kpi-sub">${esc(getActiveRegionCode())}</div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-lbl">Packets Logged</div>
+      <div class="kpi-val ${errTotal ? 'warn' : ''}">${pkts}</div>
+      <div class="kpi-sub">${errTotal ? `${errTotal} logger warning(s)` : 'SQLite + JSONL OK'}</div>
+    </div>
+  `;
 }
 
 function renderMonitor() {
   const wrap = $('fleet-cards');
   const convoyIds = getConvoyIdSet();
-  const filterBtn = $('btn-convoy-filter');
-  if (filterBtn) {
-    const cCount = state.nodes.filter((n) => convoyIds.has(n.node_id)).length;
-    filterBtn.textContent = state.convoyOnly ? `Convoy Only (${cCount})` : `All Mesh (${state.nodes.length})`;
-    filterBtn.className = `btn btn-sm ${state.convoyOnly ? 'btn-primary' : ''}`;
+  const cCount = state.nodes.filter((n) => convoyIds.has(n.node_id)).length;
+  const btnAll = $('btn-filter-all');
+  const btnConvoy = $('btn-filter-convoy');
+  if (btnAll && btnConvoy) {
+    btnAll.textContent = `All Mesh (${state.nodes.length})`;
+    btnConvoy.textContent = `Convoy Only (${cCount})`;
+    btnAll.classList.toggle('active', !state.convoyOnly);
+    btnAll.setAttribute('aria-pressed', !state.convoyOnly ? 'true' : 'false');
+    btnConvoy.classList.toggle('active', state.convoyOnly);
+    btnConvoy.setAttribute('aria-pressed', state.convoyOnly ? 'true' : 'false');
   }
 
+  renderFleetKpi();
+
+  const localId = (state.status && state.status.local_node && state.status.local_node.node_id) || '';
   const visibleNodes = getFilteredNodes(state.convoyOnly);
   if (!visibleNodes.length) {
-    wrap.innerHTML = state.convoyOnly
-      ? '<div class="panel text-muted">No bound convoy nodes heard yet. Click <strong>Convoy Only</strong> to show all mesh nodes.</div>'
-      : '<div class="panel text-muted">No nodes heard yet. Connect a radio or start <strong>Demo Sim</strong> in the top bar.</div>';
-    return;
+    if (state.convoyOnly && state.nodes.length > 0) {
+      wrap.innerHTML = `
+        <div class="panel empty-state">
+          <div class="text-muted">No bound convoy nodes heard yet (${state.nodes.length} other mesh node(s) visible).</div>
+          <button type="button" class="btn btn-sm" id="btn-empty-show-all">Show All Mesh</button>
+        </div>`;
+      const b = $('btn-empty-show-all');
+      if (b) b.addEventListener('click', () => { state.convoyOnly = false; renderMonitor(); });
+    } else if (!isConnected()) {
+      wrap.innerHTML = `
+        <div class="panel empty-state">
+          <div class="text-muted">Connect a radio over USB/TCP/BLE or start the built-in <strong>Demo Sim</strong> to stream live convoy telemetry.</div>
+          <button type="button" class="btn btn-primary btn-sm" data-start-demo>Start Demo Simulator</button>
+        </div>`;
+      wrap.querySelectorAll('[data-start-demo]').forEach((b) => b.addEventListener('click', startDemoQuick));
+    } else {
+      wrap.innerHTML = '<div class="panel empty-state"><div class="text-muted">Connected — waiting for first radio packets and NodeInfo broadcasts…</div></div>';
+    }
+  } else {
+    const boundMap = getConvoyProfilesByNodeId();
+    const regInfo = getActiveRegionInfo();
+    const dutyLimit = regInfo.duty_cycle_pct || null;
+    wrap.innerHTML = visibleNodes.map((n) => {
+      const isLocal = Boolean(localId && n.node_id === localId);
+      const stale = isStaleNode(n.last_heard);
+      const batNum = n.battery_level != null ? Number(n.battery_level) : null;
+      const bat = batNum != null ? `${Math.round(batNum)}%` : '—';
+      const batCls = batNum == null ? '' : (batNum < 25 ? 'low-bat' : (batNum < 45 ? 'warn-bat' : ''));
+      const volt = n.voltage != null ? `${Number(n.voltage).toFixed(2)}V` : '';
+      const snr = n.snr != null ? `${Number(n.snr).toFixed(1)} dB` : 'LOCAL';
+      const rssi = n.rssi != null ? `${Math.round(n.rssi)} dBm` : '';
+      const hasPos = n.lat != null && n.lon != null && !(Math.abs(n.lat) < 1e-6 && Math.abs(n.lon) < 1e-6);
+      const sats = n.sats != null ? `${n.sats} sat` : (hasPos ? 'fixed' : 'no fix');
+      const spd = n.speed != null ? `${Number(n.speed).toFixed(0)} km/h` : '—';
+      const airTx = Number(n.air_util_tx || 0);
+      const chUtil = Number(n.ch_util || 0);
+      const barMax = dutyLimit || 25;
+      const dutyPct = Math.min(100, (airTx / barMax) * 100);
+      const dutyCls = dutyLimit
+        ? (airTx >= dutyLimit * 0.85 ? 'err' : (airTx >= dutyLimit * 0.65 ? 'warn' : ''))
+        : (airTx >= 15 ? 'warn' : '');
+      const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'ROUTER_LATE' ? 'warn' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok'));
+
+      const alerts = [];
+      if (stale) alerts.push('<span class="badge warn">Stale &gt;30m</span>');
+      if (batNum != null && batNum < 25) alerts.push('<span class="badge err">Low Battery</span>');
+      if (dutyLimit) {
+        if (airTx >= dutyLimit * 0.85) alerts.push(`<span class="badge err">Near ${dutyLimit}% Lockout</span>`);
+        else if (airTx >= dutyLimit * 0.65) alerts.push('<span class="badge warn">High AirTX</span>');
+      } else if (airTx >= 15) {
+        alerts.push('<span class="badge warn">High AirTX</span>');
+      }
+      const prof = boundMap.get(n.node_id);
+      if (prof && prof.has_gps && !hasPos) alerts.push('<span class="badge warn">No GPS Fix</span>');
+
+      const snrHist = state.positions
+        .filter((p) => p.node_id === n.node_id && p.snr != null)
+        .slice(-20)
+        .map((p) => Number(p.snr));
+
+      const dutyLbl = dutyLimit ? `Duty TX (${dutyLimit}% cap)` : 'Air TX Util';
+      const dutyVal = dutyLimit
+        ? `${airTx.toFixed(1)}% / ${dutyLimit}% (Ch ${chUtil.toFixed(0)}%)`
+        : `${airTx.toFixed(1)}% (Ch ${chUtil.toFixed(0)}%)`;
+
+      return `
+        <article class="node-card${isLocal ? ' is-local' : ''}${stale ? ' is-stale' : ''}">
+          <div class="node-head">
+            <div style="min-width:0;">
+              <div class="node-name">
+                <span>${esc(n.long_name || n.node_id)}</span>
+                <span class="node-sub">${esc(n.short_name || '')}</span>
+                ${isLocal ? '<span class="badge accent">LOCAL</span>' : ''}
+              </div>
+              <div class="node-sub">${esc(n.hw_model || 'Meshtastic')} • ${esc(n.node_id)} • ${esc(ageText(n.last_heard))}</div>
+            </div>
+            <span class="badge ${roleCls}">${esc(n.role || 'CLIENT')}</span>
+          </div>
+          ${alerts.length ? `<div class="inline-row" style="gap:6px;flex-wrap:wrap;">${alerts.join('')}</div>` : ''}
+          <div class="node-metrics">
+            <div>
+              <div class="metric-lbl">Battery</div>
+              <div class="metric-val ${batCls}">${bat} <span class="node-sub">${volt}</span></div>
+            </div>
+            <div>
+              <div class="metric-lbl">RF Link</div>
+              <div class="metric-val" style="color:${snrColor(n.snr)}">${snr}</div>
+              <div class="node-sub">${esc([rssi, n.snr != null && n.hops_away != null ? `${n.hops_away}h` : (n.snr == null ? 'Direct radio' : '')].filter(Boolean).join(' • '))}</div>
+            </div>
+            <div>
+              <div class="metric-lbl">GNSS / Spd</div>
+              <div class="metric-val">${spd}</div>
+              <div class="node-sub">${sats}</div>
+            </div>
+          </div>
+          <div class="duty-wrap">
+            <div class="duty-head"><span>${dutyLbl}</span><span>${dutyVal}</span></div>
+            <div class="bar-track"><div class="bar-fill ${dutyCls}" style="width:${dutyPct.toFixed(1)}%"></div></div>
+          </div>
+          ${snrHist.length >= 2 ? buildSparklineSVG(snrHist, snrColor(n.snr), -18, 15) : ''}
+          <div class="node-card-footer">
+            ${hasPos ? `<button type="button" class="btn btn-xs" data-locate-node="${esc(n.node_id)}">Locate on Map</button>` : ''}
+            ${!isLocal ? `<button type="button" class="btn btn-xs" data-trace-node="${esc(n.node_id)}" ${isConnected() ? '' : 'disabled'}>Traceroute</button>` : ''}
+          </div>
+        </article>
+      `;
+    }).join('');
+
+    wrap.querySelectorAll('[data-locate-node]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nid = btn.dataset.locateNode;
+        activateTab('map');
+        setTimeout(() => {
+          convoyMap.invalidate();
+          if (!convoyMap.focusNode(nid)) {
+            const chk = $('chk-convoy-only');
+            if (chk && chk.checked) {
+              chk.checked = false;
+              renderMap();
+              convoyMap.focusNode(nid);
+            }
+          }
+        }, 120);
+      });
+    });
+    wrap.querySelectorAll('[data-trace-node]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nid = btn.dataset.traceNode;
+        await withButtonBusy(btn, 'Tracing…', async () => {
+          try {
+            await api('/api/tools/traceroute', { method: 'POST', body: JSON.stringify({ destination: nid }) });
+            toast(`Traceroute sent to ${nid}`, 'ok');
+            activateTab('tools');
+            await refreshLiveData();
+          } catch (e) { toast(e.message, 'err'); }
+        });
+      });
+    });
   }
 
-  const boundMap = getConvoyProfilesByNodeId();
-  const regInfo = getActiveRegionInfo();
-  const dutyLimit = regInfo.duty_cycle_pct || null;
-  wrap.innerHTML = visibleNodes.map((n) => {
-    const bat = n.battery_level != null ? `${Math.round(n.battery_level)}%` : '—';
-    const volt = n.voltage != null ? `${Number(n.voltage).toFixed(2)}V` : '';
-    const snr = n.snr != null ? `${Number(n.snr).toFixed(1)} dB` : 'LOCAL';
-    const rssi = n.rssi != null ? `${Math.round(n.rssi)} dBm` : '';
-    const sats = n.sats != null ? `${n.sats} sat` : 'no fix';
-    const spd = n.speed != null ? `${Number(n.speed).toFixed(0)} km/h` : '—';
-    const airTx = Number(n.air_util_tx || 0);
-    const chUtil = Number(n.ch_util || 0);
-    const barMax = dutyLimit || 25;
-    const dutyPct = Math.min(100, (airTx / barMax) * 100);
-    const dutyCls = dutyLimit
-      ? (airTx >= dutyLimit * 0.85 ? 'err' : (airTx >= dutyLimit * 0.65 ? 'warn' : ''))
-      : (airTx >= 15 ? 'warn' : '');
-    const roleCls = n.role === 'CLIENT_BASE' ? 'accent' : (n.role === 'ROUTER_LATE' ? 'warn' : (n.role === 'TAK' || n.role === 'TAK_TRACKER' ? 'info' : 'ok'));
-
-    const alerts = [];
-    if (dutyLimit) {
-      if (airTx >= dutyLimit * 0.85) alerts.push(`<span class="badge err">Near ${dutyLimit}% Lockout</span>`);
-      else if (airTx >= dutyLimit * 0.65) alerts.push('<span class="badge warn">High AirTX</span>');
-    } else if (airTx >= 15) {
-      alerts.push('<span class="badge warn">High AirTX</span>');
-    }
-    const prof = boundMap.get(n.node_id);
-    if (prof && prof.has_gps && n.lat == null) alerts.push('<span class="badge warn">No GPS Fix</span>');
-
-    const snrHist = state.positions
-      .filter((p) => p.node_id === n.node_id && p.snr != null)
-      .slice(-20)
-      .map((p) => Number(p.snr));
-
-    const dutyLbl = dutyLimit ? `Duty TX (${dutyLimit}% cap)` : 'Air TX Util';
-    const dutyVal = dutyLimit
-      ? `${airTx.toFixed(1)}% / ${dutyLimit}% (Ch ${chUtil.toFixed(0)}%)`
-      : `${airTx.toFixed(1)}% (Ch ${chUtil.toFixed(0)}%)`;
-
-    return `
-      <article class="node-card">
-        <div class="node-head">
-          <div>
-            <div class="node-name">${esc(n.long_name || n.node_id)} <span class="node-sub">${esc(n.short_name || '')}</span></div>
-            <div class="node-sub">${esc(n.hw_model || 'Meshtastic')} • ${esc(n.node_id)} • ${esc(ageText(n.last_heard))}</div>
-          </div>
-          <span class="badge ${roleCls}">${esc(n.role || 'CLIENT')}</span>
-        </div>
-        ${alerts.length ? `<div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">${alerts.join('')}</div>` : ''}
-        <div class="node-metrics">
-          <div>
-            <div class="metric-lbl">Battery</div>
-            <div class="metric-val">${bat} <span class="node-sub">${volt}</span></div>
-          </div>
-          <div>
-            <div class="metric-lbl">RF Link</div>
-            <div class="metric-val" style="color:${snrColor(n.snr)}">${snr}</div>
-            <div class="node-sub">${rssi} ${n.hops_away != null ? `• ${n.hops_away}h` : ''}</div>
-          </div>
-          <div>
-            <div class="metric-lbl">GNSS / Spd</div>
-            <div class="metric-val">${spd}</div>
-            <div class="node-sub">${sats}</div>
-          </div>
-        </div>
-        <div class="duty-wrap">
-          <div class="duty-head"><span>${dutyLbl}</span><span>${dutyVal}</span></div>
-          <div class="bar-track"><div class="bar-fill ${dutyCls}" style="width:${dutyPct.toFixed(1)}%"></div></div>
-        </div>
-        ${snrHist.length >= 2 ? buildSparklineSVG(snrHist, snrColor(n.snr), -18, 15) : ''}
-      </article>
-    `;
-  }).join('');
-
+  // Always update Matrix & Trends even when visibleNodes is empty so stale data is cleared
   renderNeighborMatrix();
   renderTrendCharts();
 }
 
 function renderNeighborMatrix() {
   const wrap = $('neighbor-matrix-wrap');
-  if (!state.neighbors.length) {
-    wrap.innerHTML = '<div class="text-muted small" style="padding:10px;">Waiting for Neighbor Info packets (4h interval over private Ch 0)…</div>';
+  const badge = $('neighbor-matrix-badge');
+  const convoyIds = getConvoyIdSet();
+  const rows = state.convoyOnly
+    ? state.neighbors.filter((x) => convoyIds.has(x.node_id) && convoyIds.has(x.neighbor_id))
+    : state.neighbors;
+
+  if (badge) {
+    badge.textContent = state.convoyOnly ? 'Convoy Filtered • Ch 0' : 'Private Ch 0';
+  }
+
+  if (!rows.length) {
+    wrap.innerHTML = state.convoyOnly && state.neighbors.length
+      ? '<div class="text-muted small" style="padding:10px;">No neighbor links between bound convoy nodes yet.</div>'
+      : '<div class="text-muted small" style="padding:10px;">Waiting for Neighbor Info packets (4h interval over private Ch 0)…</div>';
     return;
   }
   const names = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id.slice(-4)]));
   const ids = Array.from(new Set([
-    ...state.neighbors.map((x) => x.node_id),
-    ...state.neighbors.map((x) => x.neighbor_id),
+    ...rows.map((x) => x.node_id),
+    ...rows.map((x) => x.neighbor_id),
   ])).sort();
 
   const lookup = new Map();
-  for (const nb of state.neighbors) {
+  for (const nb of rows) {
     lookup.set(`${nb.node_id}|${nb.neighbor_id}`, nb.snr);
   }
 
@@ -610,29 +1200,52 @@ function renderNeighborMatrix() {
 
 function renderTrendCharts() {
   const sel = $('trend-node-select');
-  const prev = sel.value;
-  if (state.nodes.length && sel.options.length !== state.nodes.length) {
-    sel.innerHTML = state.nodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.long_name || n.node_id)}</option>`).join('');
-    if (prev && state.nodes.some((n) => n.node_id === prev)) sel.value = prev;
-  }
-  const nid = sel.value || (state.nodes[0] && state.nodes[0].node_id);
-  if (!nid) return;
-  const rows = state.telemetry.filter((t) => t.node_id === nid).reverse().slice(-30);
   const el = $('trend-charts');
+  const visibleNodes = getFilteredNodes(state.convoyOnly);
+  const prev = sel.value;
+
+  const existingIds = Array.from(sel.options).map((o) => o.value).join(',');
+  const nextIds = visibleNodes.map((n) => n.node_id).join(',');
+  if (existingIds !== nextIds) {
+    sel.innerHTML = visibleNodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.long_name || n.node_id)}</option>`).join('');
+    if (prev && visibleNodes.some((n) => n.node_id === prev)) sel.value = prev;
+  }
+
+  const nid = sel.value || (visibleNodes[0] && visibleNodes[0].node_id);
+  if (!nid) {
+    el.innerHTML = '<div class="text-muted small">Telemetry samples appear automatically as packets arrive.</div>';
+    return;
+  }
+  const rows = state.telemetry.filter((t) => t.node_id === nid).reverse().slice(-30);
   if (!rows.length) {
     el.innerHTML = '<div class="text-muted small">No telemetry samples logged for this node yet.</div>';
     return;
   }
   const bats = rows.filter((r) => r.battery_level != null).map((r) => Number(r.battery_level));
   const airs = rows.filter((r) => r.air_util_tx != null).map((r) => Number(r.air_util_tx));
+  const regInfo = getActiveRegionInfo();
+  const dutyLimit = regInfo.duty_cycle_pct || null;
+  const airMax = dutyLimit || Math.max(25, ...airs, 1);
+  const airLabel = dutyLimit
+    ? `${getActiveRegionCode()} ${dutyLimit}% Duty Cycle TX (%)`
+    : `${getActiveRegionCode()} Air TX Utilization (%)`;
+
+  const statsLine = (arr, unit, decimals) => {
+    if (!arr.length) return '—';
+    const lo = Math.min(...arr).toFixed(decimals);
+    const hi = Math.max(...arr).toFixed(decimals);
+    const cur = arr[arr.length - 1].toFixed(decimals);
+    return `Min ${lo}${unit} • Latest ${cur}${unit} • Max ${hi}${unit}`;
+  };
+
   el.innerHTML = `
     <div>
-      <div class="duty-head mb-2"><span>Battery Level (%)</span><span>Latest: ${bats.length ? bats[bats.length - 1].toFixed(1) + '%' : '—'}</span></div>
+      <div class="duty-head mb-2"><span>Battery Level (%)</span><span>${statsLine(bats, '%', 1)}</span></div>
       ${bats.length >= 2 ? buildSparklineSVG(bats, '#46a36b', 0, 100) : '<div class="small text-muted">Collecting more points…</div>'}
     </div>
     <div>
-      <div class="duty-head mb-2"><span>EU 10% Duty Cycle TX (%)</span><span>Latest: ${airs.length ? airs[airs.length - 1].toFixed(2) + '%' : '—'}</span></div>
-      ${airs.length >= 2 ? buildSparklineSVG(airs, '#d9913b', 0, 10) : '<div class="small text-muted">Collecting more points…</div>'}
+      <div class="duty-head mb-2"><span>${esc(airLabel)}</span><span>${statsLine(airs, '%', 2)}</span></div>
+      ${airs.length >= 2 ? buildSparklineSVG(airs, '#d9913b', 0, airMax) : '<div class="small text-muted">Collecting more points…</div>'}
     </div>
   `;
 }
@@ -657,6 +1270,7 @@ function renderMap() {
     geojson: state.routeGeojsonCache[t.id] || null,
   }));
   convoyMap.renderTrackOverlays(mergedTracks);
+  updateMapHud(null, null, convoyMap.plottedCount);
 }
 
 async function ensureRouteGeojson(trackId) {
@@ -699,7 +1313,7 @@ function renderRoutesList() {
             <span class="route-swatch" style="background:${swatch};"></span>
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</span>
           </label>
-          <button class="btn btn-sm" style="padding:1px 6px;font-size:10px;" data-route-zoom="${esc(t.id)}" ${t.bbox ? '' : 'disabled'}>Zoom</button>
+          <button type="button" class="btn btn-sm" style="padding:1px 6px;font-size:10px;" data-route-zoom="${esc(t.id)}" ${t.bbox ? '' : 'disabled'}>Zoom</button>
         </div>
         <div class="route-row-meta">${meta}</div>
       </div>
@@ -857,7 +1471,7 @@ async function loadDocsList() {
     renderDocsNav();
     if (state.docs.length) {
       const target = state.docs.some((d) => d.slug === state.activeDoc) ? state.activeDoc : state.docs[0].slug;
-      await openDoc(target);
+      await openDoc(target, { scrollToTop: false });
     }
   } catch (err) {
     const nav = $('docs-nav');
@@ -868,10 +1482,19 @@ async function loadDocsList() {
 function renderDocsNav() {
   const nav = $('docs-nav');
   if (!nav) return;
-  nav.innerHTML = state.docs.map((d) => {
+  const q = ($('docs-search') ? $('docs-search').value : '').trim().toLowerCase();
+  const filtered = q
+    ? state.docs.filter((d) => `${d.title} ${d.summary} ${d.slug}`.toLowerCase().includes(q))
+    : state.docs;
+
+  if (!filtered.length) {
+    nav.innerHTML = '<div class="small text-muted">No matching documentation pages.</div>';
+    return;
+  }
+  nav.innerHTML = filtered.map((d) => {
     const sel = d.slug === state.activeDoc ? 'selected' : '';
     return `
-      <div class="doc-item ${sel}" data-doc-slug="${esc(d.slug)}">
+      <div class="doc-item ${sel}" role="button" tabindex="0" data-doc-slug="${esc(d.slug)}">
         <div class="doc-item-title">${esc(d.title)}</div>
         <div class="doc-item-sub">${esc(d.summary)}</div>
       </div>
@@ -879,10 +1502,37 @@ function renderDocsNav() {
   }).join('');
   nav.querySelectorAll('[data-doc-slug]').forEach((el) => {
     el.addEventListener('click', () => openDoc(el.dataset.docSlug));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openDoc(el.dataset.docSlug);
+      }
+    });
   });
 }
 
-async function openDoc(slug) {
+function buildDocsToc(contentEl) {
+  const toc = $('docs-toc');
+  if (!toc || !contentEl) return;
+  const headings = Array.from(contentEl.querySelectorAll('h2, h3')).filter((h) => h.id);
+  if (headings.length < 2) {
+    toc.style.display = 'none';
+    toc.innerHTML = '';
+    return;
+  }
+  toc.style.display = 'flex';
+  toc.innerHTML = '<span class="docs-toc-label">On this page</span>' +
+    headings.slice(0, 14).map((h) => `<a class="docs-toc-link" href="#${esc(h.id)}">${esc(h.textContent.trim())}</a>`).join('');
+  toc.querySelectorAll('a.docs-toc-link').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      const target = document.getElementById(a.getAttribute('href').slice(1));
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+}
+
+async function openDoc(slug, { scrollToTop = true } = {}) {
   state.activeDoc = slug;
   renderDocsNav();
   const content = $('docs-content');
@@ -894,33 +1544,37 @@ async function openDoc(slug) {
       state.docCache[slug] = data;
     }
     content.innerHTML = renderMarkdown(data.markdown);
+    buildDocsToc(content);
     content.querySelectorAll('[data-doc-link]').forEach((a) => {
       a.addEventListener('click', (e) => {
         e.preventDefault();
         openDoc(a.dataset.docLink);
       });
     });
+    content.querySelectorAll('.md-copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const pre = btn.parentElement.querySelector('pre code');
+        if (!pre) return;
+        const ok = await copyText(pre.textContent, 'Code snippet copied.');
+        if (ok) {
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+        }
+      });
+    });
+    if (scrollToTop && state.activeTab === 'docs') {
+      content.parentElement.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
   } catch (err) {
     content.innerHTML = `<p class="text-muted">Failed to load doc <code>${esc(slug)}</code>: ${esc(err.message)}</p>`;
   }
 }
 
 /* ---------- 3-Axis Device x Use-Case x Region Catalog Helpers ---------- */
-function getDevices() {
-  return (state.catalog && state.catalog.devices) || {};
-}
-
-function getUseCases() {
-  return (state.catalog && state.catalog.use_cases) || {};
-}
-
-function getRegions() {
-  return (state.catalog && state.catalog.regions) || {};
-}
-
-function getActiveRegionCode() {
-  return (state.blueprint && state.blueprint.region) || 'EU_868';
-}
+function getDevices() { return (state.catalog && state.catalog.devices) || {}; }
+function getUseCases() { return (state.catalog && state.catalog.use_cases) || {}; }
+function getRegions() { return (state.catalog && state.catalog.regions) || {}; }
+function getActiveRegionCode() { return (state.blueprint && state.blueprint.region) || 'EU_868'; }
 
 function getActiveRegionInfo() {
   const regs = getRegions();
@@ -950,6 +1604,19 @@ function updateRegionUi() {
   if (modeA) {
     modeA.textContent = `Ch 0 Private Convoy (exact GPS) + Ch 1 Public LongFast (precision=0, muted) • Rebroadcast ALL • ${code} Slot ${slot}`;
   }
+}
+
+function updateChatChannelLabels() {
+  const sel = $('chat-channel');
+  if (!sel || sel.options.length < 2) return;
+  const bp = state.blueprint || {};
+  const mode = (state.status && state.status.blueprint_mode) || bp.mode || 'public_convoy';
+  const ch0 = bp.convoy_channel_name || 'Convoy';
+  const ch1 = bp.public_channel_name || 'LongFast';
+  sel.options[0].textContent = `Ch 0: ${ch0}`;
+  sel.options[1].textContent = mode === 'offgrid_secure'
+    ? `Ch 1: ${ch1} (disabled in Mode B)`
+    : `Ch 1: ${ch1}`;
 }
 
 function inferDeviceId(p) {
@@ -1136,7 +1803,7 @@ function renderUseCasePills(containerId, activeKey, onPick) {
   el.innerHTML = order.filter((k) => ucs[k]).map((k) => {
     const u = ucs[k];
     const cls = `role-pill${k === activeKey ? ' selected' : ''}${u.advanced ? ' advanced' : ''}`;
-    return `<button type="button" class="${cls}" data-uc-pill="${esc(k)}" title="${esc(u.summary || '')}">${esc(u.short_label || u.label)}</button>`;
+    return `<button type="button" class="${cls}" data-uc-pill="${esc(k)}" aria-pressed="${k === activeKey ? 'true' : 'false'}" title="${esc(u.summary || '')}">${esc(u.short_label || u.label)}</button>`;
   }).join('');
   el.querySelectorAll('[data-uc-pill]').forEach((btn) => {
     btn.addEventListener('click', () => onPick(btn.dataset.ucPill));
@@ -1187,8 +1854,6 @@ function buildComposedPreviewText(devId, useCase) {
 }
 
 function openAddDeviceModal() {
-  const modal = $('modal-add-device');
-  if (!modal) return;
   populateCatalogSelects();
   const ln = (state.status && state.status.local_node) || {};
   const det = ln.detected_hardware_class || (state.catalog && state.catalog.detected) || null;
@@ -1215,7 +1880,7 @@ function openAddDeviceModal() {
   }
   $('add-dev-label').value = '';
   syncAddDeviceModal();
-  modal.classList.add('open');
+  openModal('modal-add-device', 'add-dev-device');
 }
 
 function syncAddDeviceModal() {
@@ -1258,7 +1923,9 @@ function renderTargetStrip() {
           ? st.last_error
           : 'Connect a radio over USB Serial, Wi-Fi/TCP, BLE, or Demo Sim before provisioning.')}</span>
       </div>
+      <button type="button" class="btn btn-sm btn-primary" data-start-demo>Start Demo Sim</button>
     `;
+    el.querySelectorAll('[data-start-demo]').forEach((b) => b.addEventListener('click', startDemoQuick));
     return;
   }
   const ln = st.local_node || {};
@@ -1268,7 +1935,6 @@ function renderTargetStrip() {
   const detDevId = det.device_id || null;
   const detLabel = det.device_label || (detDevId && getDevices()[detDevId] ? getDevices()[detDevId].label : 'Meshtastic');
 
-  // 1. Exact bound Node ID match always wins
   const boundKey = ln.node_id
     ? Object.keys(profiles).find((k) => profiles[k] && profiles[k].bound_node_id === ln.node_id)
     : null;
@@ -1283,16 +1949,10 @@ function renderTargetStrip() {
       <button id="btn-automatch-profile" type="button" class="btn btn-sm btn-primary" data-match-profile="${esc(boundKey)}">Switch to Bound Profile</button>
     `;
     const btn = $('btn-automatch-profile');
-    if (btn) btn.addEventListener('click', () => {
-      state.selectedProfile = btn.dataset.matchProfile;
-      renderProfilePicker();
-      renderProfileDetail();
-      toast(`Switched profile to ${state.selectedProfile}.`, 'ok');
-    });
+    if (btn) btn.addEventListener('click', () => switchProfile(btn.dataset.matchProfile));
     return;
   }
 
-  // 2. Unbound real radio: offer 1-click Auto-Configure on neutral my_device slot, or match/add
   const selProf = profiles[state.selectedProfile];
   if (!boundKey && st.transport !== 'demo' && ln.node_id) {
     if (state.selectedProfile === 'my_device' && det.detected && detDevId && getDevices()[detDevId]) {
@@ -1322,8 +1982,11 @@ function renderTargetStrip() {
         if (ln.short_name && ln.short_name.length <= 4 && ($('prov-short').value === 'RAD1' || !$('prov-short').value.trim())) {
           $('prov-short').value = ln.short_name;
         }
+        updateByteCounter('prov-long', 'prov-long-count', 24);
+        updateByteCounter('prov-short', 'prov-short-count', 4);
         renderUseCaseInfo(ucKey, detDevId, $('prov-role').value, $('prov-gps-mode').value === 'ENABLED');
         updateTuningSummary();
+        setProfileDirty(true);
         toast(`Applied defaults for ${detLabel} (${ucKey}). Review your callsign and click 3. Provision Profile.`, 'ok');
       });
       return;
@@ -1378,12 +2041,7 @@ function renderTargetStrip() {
         </div>
       `;
       const autoBtn = $('btn-automatch-profile');
-      if (autoBtn) autoBtn.addEventListener('click', () => {
-        state.selectedProfile = autoBtn.dataset.matchProfile;
-        renderProfilePicker();
-        renderProfileDetail();
-        toast(`Switched profile to ${state.selectedProfile}.`, 'ok');
-      });
+      if (autoBtn) autoBtn.addEventListener('click', () => switchProfile(autoBtn.dataset.matchProfile));
       const addBtn = $('btn-add-connected-radio');
       if (addBtn) addBtn.addEventListener('click', openAddDeviceModal);
       return;
@@ -1403,7 +2061,6 @@ function renderTargetStrip() {
     return;
   }
 
-  // 3. Demo mode or bound profile: check device_id compatibility with selected profile
   const mismatch = det.detected && detDevId && selProf && inferDeviceId(selProf) !== detDevId && st.transport === 'demo' && boundKey;
   if (mismatch) {
     el.className = 'target-strip mismatch';
@@ -1441,6 +2098,7 @@ function setWizardBusy(activeBtnId, busyLabel) {
       b.innerHTML = `<span class="spinner"></span>${esc(busyLabel)}`;
     }
   }
+  updateConnectedActionStates();
   state.opsStartMs = Date.now();
   if (!state.opsElapsedTimer) {
     state.opsElapsedTimer = setInterval(() => {
@@ -1458,13 +2116,13 @@ function clearWizardBusy() {
   for (const id of ids) {
     const b = $(id);
     if (!b) continue;
-    b.disabled = false;
     if (state.btnOrigHtml[id]) b.innerHTML = state.btnOrigHtml[id];
   }
   if (state.opsElapsedTimer) {
     clearInterval(state.opsElapsedTimer);
     state.opsElapsedTimer = null;
   }
+  updateConnectedActionStates();
 }
 
 async function refreshOpsStatus() {
@@ -1629,8 +2287,20 @@ function renderBlueprintForm() {
   $('bp-pin').value = bp.fixed_ble_pin;
   $('bp-admin-key').value = bp.admin_public_key || '';
   $('bp-aead').checked = Boolean(bp.use_aead);
+  updateByteCounter('bp-ch0-name', 'bp-ch0-count', 11);
+  updateByteCounter('bp-ch1-name', 'bp-ch1-count', 11);
+  setBlueprintDirty(false);
   updateRegionUi();
+  updateChatChannelLabels();
   syncV4WifiUi();
+}
+
+function buildQrSvg(url, cellSize = 4, margin = 2) {
+  if (!url || typeof window.qrcode !== 'function') return null;
+  const qr = window.qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  return qr.createSvgTag({ cellSize, margin, scalable: true });
 }
 
 function renderChannelQR() {
@@ -1641,14 +2311,42 @@ function renderChannelQR() {
 
   const qrEl = $('channel-qr');
   qrEl.innerHTML = '';
-  if (!url || typeof window.qrcode !== 'function') {
+  const svg = buildQrSvg(url, 4, 2);
+  if (!svg) {
     qrEl.textContent = 'QR unavailable';
     return;
   }
-  const qr = window.qrcode(0, 'M');
-  qr.addData(url);
-  qr.make();
-  qrEl.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  qrEl.innerHTML = svg;
+}
+
+function openLargeQrModal() {
+  const url = state.qrMode === 'secure' ? state.channelUrls.secure : state.channelUrls.public;
+  if (!url) {
+    toast('No channel URL available yet.', 'warn');
+    return;
+  }
+  $('large-qr-title').textContent = state.qrMode === 'secure'
+    ? 'Off-Grid Secure Channel QR (Ch 0 Only)'
+    : 'Public + Convoy Channel QR (Ch 0 + Ch 1)';
+  $('large-qr-svg').innerHTML = buildQrSvg(url, 8, 3) || '<div class="text-muted">QR unavailable</div>';
+  $('large-qr-url').value = url;
+  openModal('modal-qr', 'btn-large-qr-copy');
+}
+
+async function switchProfile(nextKey) {
+  if (nextKey === state.selectedProfile) return;
+  if (state.profileDirty) {
+    const ok = await confirmDialog({
+      title: 'Discard Unsaved Profile Changes?',
+      body: 'You have unsaved edits on the currently selected device profile.',
+      confirmLabel: 'Discard & Switch',
+      confirmKind: 'danger',
+    });
+    if (!ok) return;
+  }
+  state.selectedProfile = nextKey;
+  renderProfilePicker();
+  renderProfileDetail();
 }
 
 function renderProfilePicker() {
@@ -1666,6 +2364,14 @@ function renderProfilePicker() {
   if (keys.length && !bp.profiles[state.selectedProfile]) {
     state.selectedProfile = keys[0];
   }
+  const boundCount = keys.filter((k) => Boolean(bp.profiles[k].bound_node_id)).length;
+  const readyCount = keys.filter((k) => bp.profiles[k].bound_node_id && bp.profiles[k].last_audit_ready === true).length;
+  const fleetBadge = $('fleet-readiness-badge');
+  if (fleetBadge) {
+    fleetBadge.textContent = `${boundCount}/${keys.length} Bound` + (readyCount ? ` • ${readyCount} OK` : '');
+    fleetBadge.className = `badge ${boundCount === keys.length && keys.length > 0 ? 'ok' : (boundCount > 0 ? 'info' : '')}`;
+  }
+
   const canDelete = keys.length > 1;
   const wrap = $('profile-picker');
   wrap.innerHTML = keys.map((k) => {
@@ -1677,10 +2383,10 @@ function renderProfilePicker() {
       ? `<span class="badge ${p.last_audit_ready === false ? 'warn' : 'ok'}">${esc(p.bound_node_id)} • ${p.last_audit_ready === false ? 'CHECK' : 'READY'}</span>`
       : '';
     const delBtn = canDelete
-      ? `<button type="button" class="profile-del-btn" data-profile-del="${esc(k)}" title="Remove device profile">×</button>`
+      ? `<button type="button" class="profile-del-btn" data-profile-del="${esc(k)}" aria-label="Remove ${esc(p.label)}" title="Remove device profile">&times;</button>`
       : '';
     return `
-      <div class="profile-item ${sel}" data-profile="${esc(k)}">
+      <div class="profile-item ${sel}" role="button" tabindex="0" data-profile="${esc(k)}">
         <div class="title">
           <span>${esc(p.label)}</span>
           <span class="profile-item-actions"><span class="badge accent">${esc(p.role)}</span>${delBtn}</span>
@@ -1689,20 +2395,34 @@ function renderProfilePicker() {
       </div>
     `;
   }).join('');
+
   wrap.querySelectorAll('.profile-item').forEach((el) => {
     el.addEventListener('click', (e) => {
       if (e.target.closest('[data-profile-del]')) return;
-      state.selectedProfile = el.dataset.profile;
-      renderProfilePicker();
-      renderProfileDetail();
+      switchProfile(el.dataset.profile);
+    });
+    el.addEventListener('keydown', (e) => {
+      if (e.target.closest('[data-profile-del]')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        switchProfile(el.dataset.profile);
+      }
     });
   });
+
   wrap.querySelectorAll('[data-profile-del]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const k = btn.dataset.profileDel;
       const p = bp.profiles[k];
-      if (!confirm(`Remove "${p ? p.label : k}" from the group blueprint?`)) return;
+      const ok = await confirmDialog({
+        title: 'Remove Device Profile?',
+        body: `Remove "${p ? p.label : k}" from the group blueprint?`,
+        details: p && p.bound_node_id ? `Currently bound to ${p.bound_node_id}. Backups are kept.` : 'This does not modify any radio hardware.',
+        confirmLabel: 'Remove Profile',
+        confirmKind: 'danger',
+      });
+      if (!ok) return;
       try {
         const res = await api(`/api/blueprint/profiles/${encodeURIComponent(k)}`, { method: 'DELETE' });
         state.blueprint = res.blueprint;
@@ -1739,7 +2459,6 @@ function syncFixedCoordsUi() {
 
 function readFixedCoords() {
   const raw = (id) => $(id).value.trim();
-  // A number input reports '' for unparsable text, so check validity before treating it as blank
   if (['prov-fixed-lat', 'prov-fixed-lon', 'prov-fixed-alt'].some((id) => $(id).validity.badInput)) {
     throw new Error('Fixed position coordinates must be numbers.');
   }
@@ -1781,6 +2500,7 @@ function applyUseCaseToTuning(ucKey) {
   applyDefaultsToTuningForm(devId, ucKey);
   renderUseCaseInfo(ucKey, devId, $('prov-role').value, $('prov-gps-mode').value === 'ENABLED');
   updateTuningSummary();
+  setProfileDirty(true);
 }
 
 function renderProfileDetail() {
@@ -1794,8 +2514,16 @@ function renderProfileDetail() {
   $('selected-profile-title').textContent = p.label;
   $('selected-profile-role').textContent = `${p.role} • ${p.fixed_position ? 'FIXED POS' : (p.has_gps ? 'GPS ON' : 'NO GPS')}`;
   $('selected-profile-summary').textContent = `${p.vehicle_role} — ${p.hw_summary}`;
+  const unbindBtn = $('btn-unbind-profile');
+  if (unbindBtn) {
+    unbindBtn.style.display = p.bound_node_id ? '' : 'none';
+    unbindBtn.title = p.bound_node_id ? `Unbind ${p.bound_node_id} from this profile` : '';
+  }
+
   $('prov-long').value = p.long_name;
   $('prov-short').value = p.short_name;
+  updateByteCounter('prov-long', 'prov-long-count', 24);
+  updateByteCounter('prov-short', 'prov-short-count', 4);
 
   populateCatalogSelects();
   if ($('prov-device-id')) $('prov-device-id').value = devId;
@@ -1834,14 +2562,30 @@ function renderProfileDetail() {
     $('prov-v4-wifi-psk').value = p.wifi_psk || (isLegacyPa ? (bp.v4_wifi_psk || '') : '');
   }
   syncV4WifiUi();
+  setProfileDirty(false);
   renderTargetStrip();
 }
 
 function renderAudit(audit) {
+  state.lastAudit = audit;
   const badge = $('audit-summary-badge');
   badge.textContent = `${audit.passed}/${audit.total} PASS` + (audit.warned ? ` • ${audit.warned} WARN` : '') + (audit.failed ? ` • ${audit.failed} FAIL` : '');
   badge.className = `badge ${audit.failed ? 'err' : (audit.warned ? 'warn' : 'ok')}`;
-  $('audit-tbody').innerHTML = (audit.checks || []).map((c) => {
+
+  const issueCount = (audit.checks || []).filter((c) => c.status !== 'pass').length;
+  const toggleBtn = $('btn-audit-issues-only');
+  if (toggleBtn) {
+    toggleBtn.style.display = issueCount > 0 ? '' : 'none';
+    toggleBtn.textContent = state.auditIssuesOnly ? `Show All (${audit.total})` : `Issues Only (${issueCount})`;
+    toggleBtn.setAttribute('aria-pressed', state.auditIssuesOnly ? 'true' : 'false');
+    toggleBtn.className = `btn btn-xs ${state.auditIssuesOnly ? 'btn-primary' : ''}`;
+  }
+
+  const checks = state.auditIssuesOnly
+    ? (audit.checks || []).filter((c) => c.status !== 'pass')
+    : (audit.checks || []);
+
+  $('audit-tbody').innerHTML = checks.length ? checks.map((c) => {
     const cls = c.status === 'pass' ? 'ok' : (c.status === 'warn' ? 'warn' : 'err');
     return `
       <tr>
@@ -1851,10 +2595,10 @@ function renderAudit(audit) {
         <td><span class="badge ${cls}">${esc(c.status.toUpperCase())}</span></td>
       </tr>
     `;
-  }).join('');
+  }).join('') : '<tr><td colspan="4" class="text-muted">All checks passed.</td></tr>';
 }
 
-async function saveBlueprintFromForm() {
+async function saveBlueprintFromForm(triggerBtn = 'btn-save-blueprint') {
   const bp = JSON.parse(JSON.stringify(state.blueprint));
   bp.region = $('bp-region').value;
   bp.channel_num = Number($('bp-slot').value);
@@ -1866,7 +2610,6 @@ async function saveBlueprintFromForm() {
   bp.fixed_ble_pin = Number($('bp-pin').value);
   bp.admin_public_key = $('bp-admin-key').value.trim();
   bp.use_aead = $('bp-aead').checked;
-  // Only save Wi-Fi fields when the selected profile actually exposes the Wi-Fi panel
   const wifiPanel = $('v4-wifi-panel');
   if (wifiPanel && wifiPanel.style.display !== 'none' && bp.profiles && bp.profiles[state.selectedProfile]) {
     const sp = bp.profiles[state.selectedProfile];
@@ -1879,18 +2622,183 @@ async function saveBlueprintFromForm() {
       bp.v4_wifi_psk = sp.wifi_psk;
     }
   }
-  try {
-    const res = await api('/api/blueprint', { method: 'PUT', body: JSON.stringify(bp) });
-    state.blueprint = res.blueprint;
-    state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
-    renderChannelQR();
-    toast('Convoy blueprint saved & QR updated.', 'ok');
-  } catch (err) {
-    toast(`Save failed: ${err.message}`, 'err');
-  }
+  return withButtonBusy(triggerBtn, 'Saving…', async () => {
+    try {
+      const res = await api('/api/blueprint', { method: 'PUT', body: JSON.stringify(bp) });
+      state.blueprint = res.blueprint;
+      state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+      setBlueprintDirty(false);
+      renderBlueprintForm();
+      renderChannelQR();
+      renderFleetKpi();
+      toast('Convoy blueprint saved & QR updated.', 'ok');
+      return true;
+    } catch (err) {
+      toast(`Save failed: ${err.message}`, 'err');
+      return false;
+    }
+  });
+}
+
+async function saveProfileTuningFromForm(triggerBtn = 'btn-save-device-tuning') {
+  const devId = $('prov-device-id').value;
+  const dev = getDevices()[devId];
+  const payload = {
+    device_id: devId,
+    use_case: state.draftUseCase || (dev && dev.default_use_case) || 'phone_client',
+    hardware_class: (dev && dev.hardware_class) || 'gps_handheld',
+    role: $('prov-role') ? $('prov-role').value : undefined,
+    long_name: $('prov-long').value.trim() || null,
+    short_name: $('prov-short').value.trim() || null,
+    tx_power: Number($('prov-tx-power').value || 0),
+    rx_boosted_gain: $('prov-rx-boost').checked,
+    has_gps: $('prov-gps-mode').value === 'ENABLED',
+    fixed_position: $('prov-fixed-pos') ? $('prov-fixed-pos').checked : false,
+    gps_attempt_time: $('prov-gps-attempt') ? Number($('prov-gps-attempt').value || 0) : undefined,
+    cadence: $('prov-cadence').value,
+    rebroadcast_mode: $('prov-rebroadcast').value,
+    store_forward_server: $('prov-sf-server').checked,
+    is_power_saving: $('prov-power-saving') ? $('prov-power-saving').checked : false,
+    on_battery_shutdown_after_secs: $('prov-shutdown-secs') ? Number($('prov-shutdown-secs').value || 0) : 0,
+    screen_on_secs: $('prov-screen-on') ? Number($('prov-screen-on').value || 60) : 60,
+    led_heartbeat_disabled: $('prov-led-off') ? $('prov-led-off').checked : false,
+  };
+  await withButtonBusy(triggerBtn, 'Saving…', async () => {
+    try {
+      Object.assign(payload, readFixedCoords());
+      const res = await api(`/api/blueprint/profiles/${encodeURIComponent(state.selectedProfile)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      state.blueprint = res.blueprint;
+      renderProfilePicker();
+      renderProfileDetail();
+      toast(`Saved tuning for ${res.profile.label}.`, 'ok');
+    } catch (e) {
+      toast(`Save device failed: ${e.message}`, 'err');
+    }
+  });
 }
 
 /* ---------- Tab 4: Backups & Mode Switch ---------- */
+function renderModeSwitchScorecard(res, modeLabel, target) {
+  const el = $('mode-switch-result');
+  if (!el) return;
+  const results = Array.isArray(res.results) ? res.results : [];
+  const confirmed = results.filter((r) => r.ok).length;
+  const total = results.length;
+  const failedIds = Array.isArray(res.failed_node_ids) ? res.failed_node_ids : [];
+  const overallCls = res.ok ? 'ok' : (res.partial ? 'warn' : 'err');
+  const overallTxt = res.ok
+    ? `${confirmed}/${total} CONFIRMED`
+    : `${confirmed}/${total} CONFIRMED • ${failedIds.length} PENDING`;
+
+  const rowsHtml = results.map((r) => {
+    let badgeCls = 'ok';
+    let statusTxt = 'CONFIRMED';
+    if (!r.ok) {
+      if (r.skipped) { badgeCls = 'warn'; statusTxt = 'SKIPPED'; }
+      else if (r.uncertain) { badgeCls = 'warn'; statusTxt = 'UNCERTAIN'; }
+      else { badgeCls = 'err'; statusTxt = 'FAILED'; }
+    } else if (r.verified === false) {
+      badgeCls = 'warn';
+      statusTxt = 'UNVERIFIED';
+    }
+    const detailParts = [];
+    if (r.error) detailParts.push(r.error);
+    if (Array.isArray(r.notes)) detailParts.push(...r.notes);
+    if (!detailParts.length && r.ok) detailParts.push('Applied and verified.');
+    return `
+      <tr>
+        <td class="mono"><strong>${esc(r.node_id || '—')}</strong></td>
+        <td><span class="badge ${badgeCls}">${statusTxt}</span></td>
+        <td class="mono small">${esc(r.preset || '—')} • ${esc(r.mode || '—')}</td>
+        <td class="small">${esc(detailParts.join(' • '))}</td>
+      </tr>
+    `;
+  }).join('');
+
+  const targetLabel = target === 'ota_fleet' ? 'OTA Fleet' : (target === 'local' ? 'Local USB' : target);
+  el.style.display = 'block';
+  el.innerHTML = `
+    <div class="mode-result-head">
+      <div class="inline-row" style="flex-wrap:wrap;">
+        <strong>${esc(targetLabel)} → ${esc(modeLabel)}</strong>
+        <span class="badge ${overallCls}">${esc(overallTxt)}</span>
+        ${res.aead_applied === false ? '<span class="badge warn">AEAD not applied via SDK</span>' : ''}
+      </div>
+      <div class="inline-row">
+        ${(!res.ok && failedIds.length && target === 'ota_fleet') ? `<button type="button" class="btn btn-sm btn-primary" id="btn-mode-retry-failed">Retry ${failedIds.length} Failed</button>` : ''}
+        <button type="button" class="btn btn-xs" id="btn-mode-dismiss">Dismiss</button>
+      </div>
+    </div>
+    <div class="table-wrap" style="max-height:220px;">
+      <table>
+        <thead><tr><th>Node</th><th>Status</th><th>Target</th><th>Details</th></tr></thead>
+        <tbody>${rowsHtml || '<tr><td colspan="4" class="text-muted">No target nodes returned.</td></tr>'}</tbody>
+      </table>
+    </div>
+    <details class="mode-raw-details">
+      <summary>Raw JSON result</summary>
+      <pre class="code-view mt-2" style="max-height:180px;">${esc(JSON.stringify(res.results, null, 2))}</pre>
+    </details>
+  `;
+  const dismissBtn = $('btn-mode-dismiss');
+  if (dismissBtn) dismissBtn.addEventListener('click', () => { el.style.display = 'none'; });
+  const retryBtn = $('btn-mode-retry-failed');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', () => runModeSwitch(res.mode || 'public_convoy', target, failedIds, retryBtn));
+  }
+}
+
+async function runModeSwitch(mode, target, retryNodeIds = null, triggerBtn = null) {
+  const label = mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy';
+  if (target === 'ota_fleet' && !retryNodeIds) {
+    const bp = state.blueprint || {};
+    const preset = mode === 'offgrid_secure' ? bp.secure_preset : bp.public_preset;
+    const ok = await confirmDialog({
+      title: `Switch OTA Fleet → ${label}?`,
+      body: `This sends over-the-air admin config changes to bound fleet nodes using preset ${preset || 'LONG_FAST'}.`,
+      details: bp.use_aead
+        ? 'Note: AEAD must be toggled in the Meshtastic app (not exposed in current Python bindings). Connected radio is held back if any remote node fails.'
+        : 'Connected radio is held back if any remote node fails so you can retry pending nodes.',
+      confirmLabel: `Switch Fleet → ${mode === 'offgrid_secure' ? 'Mode B' : 'Mode A'}`,
+      confirmKind: mode === 'offgrid_secure' ? 'danger' : 'primary',
+    });
+    if (!ok) return;
+  }
+
+  const buttons = document.querySelectorAll('[data-mode-switch]');
+  const prevHtml = triggerBtn ? triggerBtn.innerHTML : null;
+  buttons.forEach((b) => { b.disabled = true; });
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.innerHTML = '<span class="spinner"></span>Switching…';
+  }
+  try {
+    const payload = retryNodeIds ? { target, mode, node_ids: retryNodeIds } : { target, mode };
+    const res = await api('/api/mode-switch', { method: 'POST', body: JSON.stringify(payload) });
+    renderModeSwitchScorecard({ ...res, mode }, label, target);
+    const total = res.results.length;
+    const confirmed = res.results.filter((r) => r.ok).length;
+    const warned = res.aead_applied === false || res.results.some((r) => r.verified === false);
+    if (res.ok && !warned) {
+      toast(`Switched ${target} → ${label} (${confirmed}/${total} confirmed)`, 'ok');
+    } else if (res.ok) {
+      toast(`Switched ${target} → ${label} with warnings — check scorecard.`, 'warn');
+    } else {
+      toast(`${label}: only ${confirmed}/${total} confirmed — fleet mode not changed.`, res.partial ? 'warn' : 'err');
+    }
+    await refreshAllData();
+  } catch (e) {
+    toast(e.message, 'err');
+    await refreshAllData();
+  } finally {
+    if (triggerBtn && prevHtml !== null) triggerBtn.innerHTML = prevHtml;
+    updateConnectedActionStates();
+  }
+}
+
 async function refreshBackups() {
   const res = await api('/api/backups');
   state.backups = res.backups || [];
@@ -1898,23 +2806,40 @@ async function refreshBackups() {
   if (!state.backups.length) {
     tb.innerHTML = '<tr><td colspan="4" class="text-muted">No backups yet. Click <strong>Backup Connected</strong> to snapshot keys + config.</td></tr>';
   } else {
-    tb.innerHTML = state.backups.map((b) => `
-      <tr>
-        <td><strong>${esc(b.short_name || 'NODE')}</strong><div class="mono small text-muted">${esc(b.node_id)}</div></td>
-        <td>${esc(b.label)}<div class="mono small text-muted">${esc(b.created_at)}</div></td>
-        <td class="mono small">${esc(b.public_key_sha256 || '—')}</td>
-        <td>
-          <div class="inline-row">
-            <button class="btn btn-sm" data-bk-view="${esc(b.filename)}">View</button>
-            <button class="btn btn-sm btn-primary" data-bk-restore="${esc(b.filename)}">Restore</button>
-          </div>
-        </td>
-      </tr>
-    `).join('');
+    tb.innerHTML = state.backups.map((b) => {
+      const sel = state.selectedBackupFile === b.filename ? 'selected' : '';
+      return `
+        <tr class="${sel}">
+          <td><strong>${esc(b.short_name || 'NODE')}</strong><div class="mono small text-muted">${esc(b.node_id)}</div></td>
+          <td>${esc(b.label)}<div class="mono small text-muted">${esc(b.created_at)}</div></td>
+          <td class="mono small">${esc(b.public_key_sha256 || '—')}</td>
+          <td>
+            <div class="inline-row">
+              <button type="button" class="btn btn-sm" data-bk-view="${esc(b.filename)}">View</button>
+              <button type="button" class="btn btn-sm btn-primary" data-bk-restore="${esc(b.filename)}">Restore</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
     tb.querySelectorAll('[data-bk-view]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const d = await api(`/api/backups/file/${encodeURIComponent(btn.dataset.bkView)}`);
-        $('backup-viewer').textContent = d.yaml_text;
+        const fname = btn.dataset.bkView;
+        await withButtonBusy(btn, 'Loading…', async () => {
+          try {
+            const d = await api(`/api/backups/file/${encodeURIComponent(fname)}`);
+            state.selectedBackupFile = fname;
+            state.selectedBackupText = d.yaml_text || '';
+            $('backup-viewer').textContent = state.selectedBackupText;
+            $('backup-viewer-title').textContent = `YAML: ${fname}`;
+            $('btn-copy-yaml').style.display = state.selectedBackupText ? '' : 'none';
+            tb.querySelectorAll('tr').forEach((r) => r.classList.remove('selected'));
+            const row = btn.closest('tr');
+            if (row) row.classList.add('selected');
+          } catch (err) {
+            toast(`Failed to load backup: ${err.message}`, 'err');
+          }
+        });
       });
     });
     tb.querySelectorAll('[data-bk-restore]').forEach((btn) => {
@@ -1929,8 +2854,9 @@ async function refreshBackups() {
     if (prev && state.backups.some((b) => b.filename === prev)) sel.value = prev;
   }
   if (state.backups.length >= 2 && $('diff-a').value === $('diff-b').value) {
-    $('diff-b').selectedIndex = 1;
+    $('diff-b').selectedIndex = $('diff-a').selectedIndex === 0 ? 1 : 0;
   }
+  updateConnectedActionStates();
 }
 
 function openRestoreModal(filename) {
@@ -1945,8 +2871,10 @@ function openRestoreModal(filename) {
   $('restore-mode-select').value = 'settings_only';
   $('restore-confirm-overwrite').checked = false;
   $('restore-confirm-wrap').style.display = 'none';
-  $('restore-modal-warning').textContent = '';
-  $('modal-restore').classList.add('open');
+  const warnEl = $('restore-modal-warning');
+  warnEl.textContent = isConnected() ? '' : 'Connect a radio first to restore this snapshot.';
+  openModal('modal-restore', isConnected() ? 'restore-mode-select' : 'btn-restore-cancel');
+  updateConnectedActionStates();
 }
 
 /* ---------- Tab 5: Packet Log, Chat & Tools ---------- */
@@ -1955,19 +2883,73 @@ function renderNodeSelectors() {
   const prev = sel.value;
   sel.innerHTML = state.nodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.long_name || n.node_id)} (${esc(n.node_id)})</option>`).join('');
   if (prev && state.nodes.some((n) => n.node_id === prev)) sel.value = prev;
+  updateConnectedActionStates();
 }
 
-function renderPacketsAndChat() {
+function packetKey(p) {
+  return `${p.id || ''}|${p.ts || ''}|${p.from_id || ''}|${p.portnum || ''}`;
+}
+
+function updatePacketInspector(p) {
+  state.selectedPacketKey = packetKey(p);
+  let decoded = p.payload_json;
+  try { decoded = JSON.stringify(JSON.parse(p.payload_json), null, 2); } catch {}
+  const out = JSON.stringify({
+    ts: p.ts,
+    from: p.from_id,
+    to: p.to_id,
+    channel: p.channel,
+    portnum: p.portnum,
+    snr: p.snr,
+    rssi: p.rssi,
+    hops_away: p.hops_away,
+    distance_m: p.distance_m,
+  }, null, 2) + '\n\n' + decoded;
+  state.selectedPacketText = out;
+  $('packet-inspector').textContent = out;
+  if ($('btn-copy-packet')) $('btn-copy-packet').style.display = '';
+}
+
+function renderPackets() {
   const nameMap = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id]));
   const tb = $('packets-tbody');
+  const portVal = $('pkt-filter-port').value;
+  const searchVal = $('pkt-filter-search').value.trim();
+  const hasFilter = Boolean(portVal || searchVal);
+
+  if ($('btn-pkt-clear')) $('btn-pkt-clear').style.display = hasFilter ? '' : 'none';
+  if ($('pkt-count-badge')) {
+    const noun = state.packets.length === 1 ? 'row' : 'rows';
+    $('pkt-count-badge').textContent = state.packetsPaused
+      ? `${state.packets.length} ${noun} (PAUSED)`
+      : `${state.packets.length} ${noun}`;
+    $('pkt-count-badge').className = `badge ${state.packetsPaused ? 'warn' : ''}`;
+  }
+
+  if (!state.packets.length) {
+    tb.innerHTML = hasFilter
+      ? '<tr><td colspan="7" class="text-muted">No packets match current filters. <button type="button" class="btn btn-xs" id="btn-pkt-empty-clear">Clear Filters</button></td></tr>'
+      : '<tr><td colspan="7" class="text-muted">No packets logged yet.</td></tr>';
+    const b = $('btn-pkt-empty-clear');
+    if (b) {
+      b.addEventListener('click', () => {
+        $('pkt-filter-port').value = '';
+        $('pkt-filter-search').value = '';
+        refreshLiveData({ forcePackets: true });
+      });
+    }
+    return;
+  }
+
   tb.innerHTML = state.packets.map((p, idx) => {
     const t = (p.ts || '').slice(11, 19);
     const frm = nameMap.get(p.from_id) || p.from_id;
     const snr = p.snr != null ? `${Number(p.snr).toFixed(1)}` : '—';
     const rssi = p.rssi != null ? `/${Math.round(p.rssi)}` : '';
     const hops = p.hops_away != null ? `${p.hops_away}` : '—';
+    const sel = state.selectedPacketKey && packetKey(p) === state.selectedPacketKey ? ' selected' : '';
     return `
-      <tr class="clickable" data-pidx="${idx}">
+      <tr class="clickable${sel}" tabindex="0" data-pidx="${idx}">
         <td class="mono">${esc(t)}</td>
         <td class="mono">${esc(frm)}</td>
         <td class="mono">${p.channel}</td>
@@ -1978,34 +2960,40 @@ function renderPacketsAndChat() {
       </tr>
     `;
   }).join('');
+
   tb.querySelectorAll('tr.clickable').forEach((tr) => {
-    tr.addEventListener('click', () => {
+    const pick = () => {
       const p = state.packets[Number(tr.dataset.pidx)];
-      let decoded = p.payload_json;
-      try { decoded = JSON.stringify(JSON.parse(p.payload_json), null, 2); } catch {}
-      $('packet-inspector').textContent = JSON.stringify({
-        ts: p.ts,
-        from: p.from_id,
-        to: p.to_id,
-        channel: p.channel,
-        portnum: p.portnum,
-        snr: p.snr,
-        rssi: p.rssi,
-        hops_away: p.hops_away,
-        distance_m: p.distance_m,
-      }, null, 2) + '\n\n' + decoded;
+      if (!p) return;
+      tb.querySelectorAll('tr.selected').forEach((r) => r.classList.remove('selected'));
+      tr.classList.add('selected');
+      updatePacketInspector(p);
+    };
+    tr.addEventListener('click', pick);
+    tr.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        pick();
+      }
     });
   });
+}
 
-  const texts = state.packets.filter((p) => p.portnum === 'TEXT_MESSAGE_APP').slice(0, 30).reverse();
+function renderChat({ forceScroll = false } = {}) {
+  const nameMap = new Map(state.nodes.map((n) => [n.node_id, n.short_name || n.node_id]));
   const feedEl = $('chat-feed');
+  if (!feedEl) return;
+  const wasNearBottom = (feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight) < 36;
+  const texts = state.chatMessages.slice(0, 40).reverse();
   feedEl.innerHTML = texts.length ? texts.map((m) => `
     <div class="chat-msg">
       <div class="chat-meta">${esc(nameMap.get(m.from_id) || m.from_id)} • Ch ${m.channel} • ${esc((m.ts || '').slice(11, 19))}</div>
       <div>${esc(m.summary)}</div>
     </div>
   `).join('') : '<div class="small text-muted">No messages yet.</div>';
-  feedEl.scrollTop = feedEl.scrollHeight;
+  if (forceScroll || wasNearBottom) {
+    feedEl.scrollTop = feedEl.scrollHeight;
+  }
 }
 
 function renderTraceroutes() {
@@ -2033,16 +3021,16 @@ function wireEvents() {
   $('conn-transport').addEventListener('change', updateTransportInputs);
   $('btn-refresh-ports').addEventListener('click', scanPorts);
   $('btn-connect').addEventListener('click', handleConnectToggle);
-  $('btn-convoy-filter').addEventListener('click', () => {
-    state.convoyOnly = !state.convoyOnly;
-    renderMonitor();
-  });
+
+  $('btn-filter-all').addEventListener('click', () => { state.convoyOnly = false; renderMonitor(); });
+  $('btn-filter-convoy').addEventListener('click', () => { state.convoyOnly = true; renderMonitor(); });
+
   $('btn-run-exercise').addEventListener('click', async () => {
     const btn = $('btn-run-exercise');
     const panel = $('exercise-result');
     btn.disabled = true;
     panel.style.display = 'block';
-    panel.innerHTML = '<div class="small text-muted">Running Convoy RF Exercise (local_stats + Ch 0 DM ACKs + telemetry polls)…</div>';
+    panel.innerHTML = '<div class="small text-muted"><span class="spinner" style="margin-right:6px;vertical-align:middle;"></span>Running Convoy RF Exercise (local_stats + Ch 0 DM ACKs + telemetry polls)…</div>';
     try {
       const res = await api('/api/tools/convoy-exercise', { method: 'POST', body: JSON.stringify({}) });
       const rows = (res.targets || []).map((t) => {
@@ -2056,25 +3044,38 @@ function wireEvents() {
         return `<tr><td class="mono"><strong>${esc(t.short_name)}</strong> <span class="text-muted">${esc(t.node_id)}</span></td><td>${ackBadge}</td><td class="mono">${snr}</td><td class="mono">${bat}</td><td class="mono">${air}</td><td>${gps}</td></tr>`;
       }).join('');
       panel.innerHTML = `
-        <div class="panel-title"><span>Convoy RF Exercise Scorecard</span><span class="badge info">${esc(res.summary || '')}</span></div>
+        <div class="panel-title">
+          <span>Convoy RF Exercise Scorecard</span>
+          <div class="inline-row">
+            <span class="badge info">${esc(res.summary || '')}</span>
+            <button type="button" class="btn btn-xs" id="btn-exercise-close" aria-label="Close scorecard">&times;</button>
+          </div>
+        </div>
         <div class="table-wrap"><table><thead><tr><th>Node</th><th>ACK</th><th>SNR</th><th>Bat</th><th>AirTX</th><th>GPS</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="text-muted">No bound remote convoy nodes yet.</td></tr>'}</tbody></table></div>
       `;
+      const clsBtn = $('btn-exercise-close');
+      if (clsBtn) clsBtn.addEventListener('click', () => { panel.style.display = 'none'; });
       toast(`Convoy RF check: ${res.summary}`, 'ok');
       await refreshLiveData();
     } catch (e) {
-      panel.innerHTML = `<div class="small" style="color:var(--err);">Exercise failed: ${esc(e.message)}</div>`;
+      panel.innerHTML = `<div class="inline-row" style="justify-content:space-between;"><div class="small" style="color:var(--err);">Exercise failed: ${esc(e.message)}</div><button type="button" class="btn btn-xs" id="btn-exercise-close">&times;</button></div>`;
+      const clsBtn = $('btn-exercise-close');
+      if (clsBtn) clsBtn.addEventListener('click', () => { panel.style.display = 'none'; });
       toast(e.message, 'err');
     } finally {
-      btn.disabled = false;
+      updateConnectedActionStates();
       await refreshOpsStatus();
     }
   });
-  $('btn-poll-all').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/tools/telemetry-poll', { method: 'POST', body: JSON.stringify({ destination: '^local', telemetry_type: 'local_stats' }) });
-      toast(res.message, 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-  });
+
+  $('btn-poll-all').addEventListener('click', () =>
+    withButtonBusy('btn-poll-all', 'Polling…', async () => {
+      try {
+        const res = await api('/api/tools/telemetry-poll', { method: 'POST', body: JSON.stringify({ destination: '^local', telemetry_type: 'local_stats' }) });
+        toast(res.message, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
   $('trend-node-select').addEventListener('change', renderTrendCharts);
 
   // Map controls
@@ -2088,35 +3089,42 @@ function wireEvents() {
     if (el) el.addEventListener('change', renderMap);
   });
   $('btn-fit-fleet').addEventListener('click', () => {
-    const pts = state.nodes.filter((n) => n.lat != null && n.lon != null).map((n) => [n.lat, n.lon]);
-    convoyMap.fitBounds(pts);
+    const mapConvoyOnly = Boolean($('chk-convoy-only') && $('chk-convoy-only').checked);
+    const pts = getFilteredNodes(mapConvoyOnly)
+      .filter((n) => n.lat != null && n.lon != null && !(Math.abs(n.lat) < 1e-6 && Math.abs(n.lon) < 1e-6))
+      .map((n) => [n.lat, n.lon]);
+    if (!convoyMap.fitBounds(pts)) {
+      toast('No nodes with valid GPS coordinates to fit.', 'warn');
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.activeTab === 'map') convoyMap.invalidate();
   });
 
   // Morocco 2027 route sync
-  $('btn-sync-morocco').addEventListener('click', async () => {
-    const btn = $('btn-sync-morocco');
-    btn.disabled = true;
-    try {
-      const res = await api('/api/tracks/sync-morocco', { method: 'POST' });
-      state.routeGeojsonCache = {};
-      const trkRes = await api('/api/tracks');
-      state.tracks = trkRes.tracks || [];
-      for (const t of state.tracks) {
-        if (state.routeVisible[t.id] === undefined) {
-          state.routeVisible[t.id] = Boolean(t.default_visible);
+  $('btn-sync-morocco').addEventListener('click', () =>
+    withButtonBusy('btn-sync-morocco', 'Syncing…', async () => {
+      try {
+        const res = await api('/api/tracks/sync-morocco', { method: 'POST' });
+        state.routeGeojsonCache = {};
+        const trkRes = await api('/api/tracks');
+        state.tracks = trkRes.tracks || [];
+        for (const t of state.tracks) {
+          if (state.routeVisible[t.id] === undefined) {
+            state.routeVisible[t.id] = Boolean(t.default_visible);
+          }
         }
+        renderRoutesList();
+        await loadVisibleRouteGeojsons();
+        renderMap();
+        await updateOtmEstimate();
+        toast(`Synced ${res.count} routes from gavin2n/morocco-2027.`, 'ok');
+      } catch (e) {
+        toast(`Route sync failed: ${e.message}`, 'err');
       }
-      renderRoutesList();
-      await loadVisibleRouteGeojsons();
-      renderMap();
-      await updateOtmEstimate();
-      toast(`Synced ${res.count} routes from gavin2n/morocco-2027.`, 'ok');
-    } catch (e) {
-      toast(`Route sync failed: ${e.message}`, 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  });
+    })
+  );
 
   // Offline OpenTopoMap pack controls
   $('otm-scope').addEventListener('change', updateOtmEstimate);
@@ -2144,10 +3152,16 @@ function wireEvents() {
     }
   });
 
-  // Track drag & drop
+  // Track drag & drop + keyboard
   const dz = $('track-dropzone');
   const fi = $('track-file-input');
   dz.addEventListener('click', () => fi.click());
+  dz.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fi.click();
+    }
+  });
   dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
   dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
   dz.addEventListener('drop', async (e) => {
@@ -2157,15 +3171,42 @@ function wireEvents() {
   });
   fi.addEventListener('change', async () => {
     if (fi.files.length) await uploadTrack(fi.files[0]);
+    fi.value = '';
   });
 
-  // Blueprint & Setup
-  $('btn-save-blueprint').addEventListener('click', saveBlueprintFromForm);
+  // Blueprint dirty tracking & byte counters
+  [
+    'bp-region', 'bp-slot', 'bp-ch0-name', 'bp-ch1-name', 'bp-pub-preset',
+    'bp-sec-preset', 'bp-psk', 'bp-pin', 'bp-admin-key', 'bp-aead',
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const evt = (el.tagName === 'SELECT' || el.type === 'checkbox') ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      setBlueprintDirty(true);
+      if (id === 'bp-ch0-name') updateByteCounter('bp-ch0-name', 'bp-ch0-count', 11);
+      if (id === 'bp-ch1-name') updateByteCounter('bp-ch1-name', 'bp-ch1-count', 11);
+    });
+  });
+
+  $('btn-save-blueprint').addEventListener('click', () => saveBlueprintFromForm('btn-save-blueprint'));
+  $('btn-save-blueprint-inline').addEventListener('click', () => saveBlueprintFromForm('btn-save-blueprint-inline'));
+  $('btn-bp-revert').addEventListener('click', () => {
+    renderBlueprintForm();
+    toast('Reverted blueprint form to saved state.', 'info');
+  });
+
   if ($('btn-load-starter')) {
     $('btn-load-starter').addEventListener('click', async () => {
       const pack = ($('starter-pack-select') && $('starter-pack-select').value) || 'generic';
       const label = pack === 'sahara' ? 'Sahara 5-Radio Starter Pack' : 'Generic 5-Use-Case Starter Fleet';
-      if (!confirm(`Replace current device profiles with the ${label}? (Convoy PSK, BLE PIN, region, and slot will be kept.)`)) return;
+      const ok = await confirmDialog({
+        title: `Load ${label}?`,
+        body: `Replace current device profiles with the ${label}?`,
+        details: 'Your Convoy PSK, Fixed BLE PIN, region, and frequency slot will be preserved.',
+        confirmLabel: 'Load Pack',
+      });
+      if (!ok) return;
       try {
         const res = await api(`/api/blueprint/load-starter/${encodeURIComponent(pack)}?keep_secrets=true`, { method: 'POST' });
         state.blueprint = res.blueprint;
@@ -2183,6 +3224,7 @@ function wireEvents() {
       }
     });
   }
+
   if ($('bp-region')) {
     $('bp-region').addEventListener('change', () => {
       const code = $('bp-region').value;
@@ -2193,8 +3235,9 @@ function wireEvents() {
       }
     });
   }
+
   $('btn-open-add-device').addEventListener('click', openAddDeviceModal);
-  $('btn-add-device-cancel').addEventListener('click', () => $('modal-add-device').classList.remove('open'));
+  $('btn-add-device-cancel').addEventListener('click', () => closeModal('modal-add-device'));
   $('add-dev-device').addEventListener('change', () => {
     const dev = getDevices()[$('add-dev-device').value];
     if (dev && dev.default_use_case) state.addDevUseCase = dev.default_use_case;
@@ -2211,17 +3254,56 @@ function wireEvents() {
       long_name: $('add-dev-long').value.trim() || null,
       short_name: $('add-dev-short').value.trim() || null,
     };
+    await withButtonBusy('btn-add-device-confirm', 'Adding…', async () => {
+      try {
+        const res = await api('/api/blueprint/profiles', { method: 'POST', body: JSON.stringify(payload) });
+        state.blueprint = res.blueprint;
+        state.selectedProfile = res.profile_key;
+        renderProfilePicker();
+        renderProfileDetail();
+        closeModal('modal-add-device');
+        toast(`Added ${res.profile.label} to group.`, 'ok');
+      } catch (e) {
+        toast(`Add device failed: ${e.message}`, 'err');
+      }
+    });
+  });
+
+  // Profile Unbind
+  $('btn-unbind-profile').addEventListener('click', async () => {
+    const p = state.blueprint && state.blueprint.profiles && state.blueprint.profiles[state.selectedProfile];
+    if (!p || !p.bound_node_id) return;
+    const ok = await confirmDialog({
+      title: 'Unbind Radio from Profile?',
+      body: `Detach node ${p.bound_node_id} from "${p.label}"?`,
+      details: 'The radio itself is not changed. You can bind it again anytime or by provisioning.',
+      confirmLabel: 'Unbind',
+      confirmKind: 'danger',
+    });
+    if (!ok) return;
     try {
-      const res = await api('/api/blueprint/profiles', { method: 'POST', body: JSON.stringify(payload) });
+      const res = await api('/api/blueprint/bind-node', {
+        method: 'POST',
+        body: JSON.stringify({ profile_key: state.selectedProfile, node_id: '' }),
+      });
       state.blueprint = res.blueprint;
-      state.selectedProfile = res.profile_key;
       renderProfilePicker();
       renderProfileDetail();
-      $('modal-add-device').classList.remove('open');
-      toast(`Added ${res.profile.label} to group.`, 'ok');
+      toast(`Unbound ${p.bound_node_id} from ${p.label}.`, 'info');
     } catch (e) {
-      toast(`Add device failed: ${e.message}`, 'err');
+      toast(`Unbind failed: ${e.message}`, 'err');
     }
+  });
+
+  // Profile dirty tracking & byte counters
+  ['prov-long', 'prov-short', 'prov-fixed-lat', 'prov-fixed-lon', 'prov-fixed-alt'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('input', () => {
+      setProfileDirty(true);
+      if (id === 'prov-long') updateByteCounter('prov-long', 'prov-long-count', 24);
+      if (id === 'prov-short') updateByteCounter('prov-short', 'prov-short-count', 4);
+    });
   });
 
   // RF tuning drawer listeners
@@ -2255,85 +3337,73 @@ function wireEvents() {
         const hasGps = $('prov-gps-mode') ? ($('prov-gps-mode').value === 'ENABLED') : false;
         $('selected-profile-role').textContent = `${roleVal} • ${el.checked ? 'FIXED POS' : (hasGps ? 'GPS ON' : 'NO GPS')}`;
       }
+      setProfileDirty(true);
       updateTuningSummary();
     });
   });
 
-  $('btn-save-device-tuning').addEventListener('click', async () => {
-    const devId = $('prov-device-id').value;
-    const dev = getDevices()[devId];
-    const payload = {
-      device_id: devId,
-      use_case: state.draftUseCase || (dev && dev.default_use_case) || 'phone_client',
-      hardware_class: (dev && dev.hardware_class) || 'gps_handheld',
-      role: $('prov-role') ? $('prov-role').value : undefined,
-      long_name: $('prov-long').value.trim() || null,
-      short_name: $('prov-short').value.trim() || null,
-      tx_power: Number($('prov-tx-power').value || 0),
-      rx_boosted_gain: $('prov-rx-boost').checked,
-      has_gps: $('prov-gps-mode').value === 'ENABLED',
-      fixed_position: $('prov-fixed-pos') ? $('prov-fixed-pos').checked : false,
-      gps_attempt_time: $('prov-gps-attempt') ? Number($('prov-gps-attempt').value || 0) : undefined,
-      cadence: $('prov-cadence').value,
-      rebroadcast_mode: $('prov-rebroadcast').value,
-      store_forward_server: $('prov-sf-server').checked,
-      is_power_saving: $('prov-power-saving') ? $('prov-power-saving').checked : false,
-      on_battery_shutdown_after_secs: $('prov-shutdown-secs') ? Number($('prov-shutdown-secs').value || 0) : 0,
-      screen_on_secs: $('prov-screen-on') ? Number($('prov-screen-on').value || 60) : 60,
-      led_heartbeat_disabled: $('prov-led-off') ? $('prov-led-off').checked : false,
-    };
-    try {
-      Object.assign(payload, readFixedCoords());
-      const res = await api(`/api/blueprint/profiles/${encodeURIComponent(state.selectedProfile)}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      state.blueprint = res.blueprint;
-      renderProfilePicker();
-      renderProfileDetail();
-      toast(`Saved tuning for ${res.profile.label}.`, 'ok');
-    } catch (e) {
-      toast(`Save device failed: ${e.message}`, 'err');
-    }
+  $('btn-save-device-tuning').addEventListener('click', () => saveProfileTuningFromForm('btn-save-device-tuning'));
+  $('btn-save-profile-inline').addEventListener('click', () => saveProfileTuningFromForm('btn-save-profile-inline'));
+  $('btn-profile-revert').addEventListener('click', () => {
+    renderProfileDetail();
+    toast('Reverted profile edits.', 'info');
   });
 
   if ($('btn-import-invite-setup')) {
     $('btn-import-invite-setup').addEventListener('click', () => {
       $('secrets-file-input').value = '';
       $('secrets-json-input').value = '';
-      $('modal-import-secrets').classList.add('open');
+      openModal('modal-import-secrets', 'secrets-file-input');
     });
   }
 
+  $('btn-copy-psk').addEventListener('click', () => copyText($('bp-psk').value, 'Ch 0 AES-256 PSK copied.'));
   $('btn-gen-psk').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/blueprint/generate-psk', { method: 'POST' });
-      state.blueprint.convoy_psk = res.convoy_psk;
-      state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
-      $('bp-psk').value = res.convoy_psk;
-      renderChannelQR();
-      toast('Generated new random AES-256 convoy PSK.', 'ok');
-    } catch (e) { toast(e.message, 'err'); }
+    const ok = await confirmDialog({
+      title: 'Rotate Fleet Ch 0 PSK?',
+      body: 'Generating a new AES-256 key invalidates the previous key for any radio not yet re-provisioned.',
+      details: 'The old blueprint is automatically backed up beside the live file. Share the new Group Invite / QR with every member.',
+      confirmLabel: 'Generate New Key',
+      confirmKind: 'danger',
+    });
+    if (!ok) return;
+    await withButtonBusy('btn-gen-psk', 'Generating…', async () => {
+      try {
+        const res = await api('/api/blueprint/generate-psk', { method: 'POST' });
+        state.blueprint.convoy_psk = res.convoy_psk;
+        state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+        $('bp-psk').value = res.convoy_psk;
+        renderChannelQR();
+        toast('Generated new random AES-256 convoy PSK.', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
   });
-  $('btn-gen-pin').addEventListener('click', async () => {
-    const res = await api('/api/blueprint/generate-pin', { method: 'POST' });
-    state.blueprint.fixed_ble_pin = res.fixed_ble_pin;
-    $('bp-pin').value = res.fixed_ble_pin;
-    toast(`Generated Fixed BLE PIN: ${res.fixed_ble_pin}`, 'ok');
-  });
-  $('btn-grab-admin').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/blueprint/grab-admin-key', { method: 'POST' });
-      state.blueprint.admin_public_key = res.admin_public_key;
-      $('bp-admin-key').value = res.admin_public_key;
-      toast('Admin public key grabbed from connected radio.', 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-  });
+  $('btn-gen-pin').addEventListener('click', () =>
+    withButtonBusy('btn-gen-pin', 'Rolling…', async () => {
+      try {
+        const res = await api('/api/blueprint/generate-pin', { method: 'POST' });
+        state.blueprint.fixed_ble_pin = res.fixed_ble_pin;
+        $('bp-pin').value = res.fixed_ble_pin;
+        toast(`Generated Fixed BLE PIN: ${res.fixed_ble_pin}`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-grab-admin').addEventListener('click', () =>
+    withButtonBusy('btn-grab-admin', 'Reading…', async () => {
+      try {
+        const res = await api('/api/blueprint/grab-admin-key', { method: 'POST' });
+        state.blueprint.admin_public_key = res.admin_public_key;
+        $('bp-admin-key').value = res.admin_public_key;
+        toast('Admin public key grabbed from connected radio.', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+
   $('btn-qr-public').addEventListener('click', () => { state.qrMode = 'public'; renderChannelQR(); });
   $('btn-qr-secure').addEventListener('click', () => { state.qrMode = 'secure'; renderChannelQR(); });
-  $('btn-copy-url').addEventListener('click', () => {
-    navigator.clipboard.writeText($('channel-url-text').value).then(() => toast('Channel URL copied.', 'ok')).catch(() => {});
-  });
+  $('btn-copy-url').addEventListener('click', () => copyText($('channel-url-text').value, 'Channel URL copied.'));
+  $('btn-expand-qr').addEventListener('click', openLargeQrModal);
+  $('btn-large-qr-copy').addEventListener('click', () => copyText($('large-qr-url').value, 'Channel URL copied.'));
 
   // Wi-Fi / TCP panel controls
   $('prov-v4-wifi-enabled').addEventListener('change', syncV4WifiUi);
@@ -2358,12 +3428,28 @@ function wireEvents() {
       await refreshOpsStatus();
     }
   });
+
   $('btn-step-reset').addEventListener('click', () => {
     $('reset-phrase').value = '';
     $('reset-wipe-keys').checked = false;
-    $('modal-reset').classList.add('open');
+    $('btn-reset-confirm').disabled = true;
+    $('reset-phrase-hint').textContent = '';
+    openModal('modal-reset', 'reset-phrase');
   });
+
   $('btn-step-provision').addEventListener('click', async () => {
+    if (state.blueprintDirty) {
+      const saveFirst = await confirmDialog({
+        title: 'Save Blueprint Changes First?',
+        body: 'You have unsaved changes in Shared Convoy Blueprint (region, slot, channel name, PSK, or PIN).',
+        details: 'Save them before provisioning so the radio receives the latest shared convoy settings.',
+        confirmLabel: 'Save & Provision',
+      });
+      if (!saveFirst) return;
+      const saved = await saveBlueprintFromForm('btn-save-blueprint');
+      if (!saved) return;
+    }
+
     setWizardBusy('btn-step-provision', 'Provisioning…');
     try {
       const selProf = state.blueprint && state.blueprint.profiles && state.blueprint.profiles[state.selectedProfile];
@@ -2405,10 +3491,7 @@ function wireEvents() {
         payload.v4_wifi_psk = $('prov-v4-wifi-psk').value;
       }
       Object.assign(payload, readFixedCoords());
-      const res = await api('/api/provision', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
+      const res = await api('/api/provision', { method: 'POST', body: JSON.stringify(payload) });
       if (res.blueprint) {
         state.blueprint = res.blueprint;
         renderProfilePicker();
@@ -2432,6 +3515,7 @@ function wireEvents() {
       await refreshOpsStatus();
     }
   });
+
   $('btn-step-audit').addEventListener('click', async () => {
     setWizardBusy('btn-step-audit', 'Auditing…');
     try {
@@ -2453,6 +3537,11 @@ function wireEvents() {
     }
   });
 
+  $('btn-audit-issues-only').addEventListener('click', () => {
+    state.auditIssuesOnly = !state.auditIssuesOnly;
+    if (state.lastAudit) renderAudit(state.lastAudit);
+  });
+
   // Flasher Debug Console toolbar
   $('chk-ops-verbose').addEventListener('change', renderOpsConsole);
   $('btn-ops-copy').addEventListener('click', async () => {
@@ -2461,12 +3550,7 @@ function wireEvents() {
       toast('No log lines to copy.', 'warn');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(txt);
-      toast('Copied debug log to clipboard.', 'ok');
-    } catch {
-      toast('Clipboard unavailable — use Download .log instead.', 'warn');
-    }
+    await copyText(txt, 'Copied debug log to clipboard.');
   });
   $('btn-ops-clear').addEventListener('click', async () => {
     try {
@@ -2481,156 +3565,145 @@ function wireEvents() {
 
   // Backups & Mode Switch
   $('btn-refresh-backups').addEventListener('click', refreshBackups);
-  $('btn-create-backup').addEventListener('click', async () => {
-    try {
-      const label = $('backup-label-input').value.trim() || 'manual';
-      const res = await api('/api/backups/create', { method: 'POST', body: JSON.stringify({ label }) });
-      toast(`Saved ${res.backup.filename}`, 'ok');
-      await refreshBackups();
-    } catch (e) { toast(e.message, 'err'); }
+  $('btn-copy-yaml').addEventListener('click', () => {
+    if (state.selectedBackupText) copyText(state.selectedBackupText, 'YAML snapshot copied.');
   });
-  $('btn-run-diff').addEventListener('click', async () => {
-    const a = $('diff-a').value, b = $('diff-b').value;
-    if (!a || !b) return;
-    try {
-      const res = await api('/api/backups/diff', { method: 'POST', body: JSON.stringify({ file_a: a, file_b: b }) });
-      if (!res.has_changes) {
-        $('backup-viewer').textContent = 'No differences between selected snapshots (ignoring timestamp).';
-        return;
-      }
-      $('backup-viewer').innerHTML = res.diff.split('\n').map((ln) => {
-        if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@')) return `<span class="diff-hdr">${esc(ln)}</span>`;
-        if (ln.startsWith('+')) return `<span class="diff-add">${esc(ln)}</span>`;
-        if (ln.startsWith('-')) return `<span class="diff-del">${esc(ln)}</span>`;
-        return esc(ln);
-      }).join('\n');
-    } catch (e) { toast(e.message, 'err'); }
+  $('diff-a').addEventListener('change', updateConnectedActionStates);
+  $('diff-b').addEventListener('change', updateConnectedActionStates);
+  const createBackupAction = async () => {
+    await withButtonBusy('btn-create-backup', 'Backing up…', async () => {
+      try {
+        const label = $('backup-label-input').value.trim() || 'manual';
+        const res = await api('/api/backups/create', { method: 'POST', body: JSON.stringify({ label }) });
+        toast(`Saved ${res.backup.filename}`, 'ok');
+        $('backup-label-input').value = '';
+        await refreshBackups();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  };
+  $('btn-create-backup').addEventListener('click', createBackupAction);
+  $('backup-label-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !$('btn-create-backup').disabled) createBackupAction();
   });
+
+  $('btn-run-diff').addEventListener('click', () =>
+    withButtonBusy('btn-run-diff', 'Diffing…', async () => {
+      const a = $('diff-a').value, b = $('diff-b').value;
+      if (!a || !b) return;
+      try {
+        const res = await api('/api/backups/diff', { method: 'POST', body: JSON.stringify({ file_a: a, file_b: b }) });
+        state.selectedBackupFile = null;
+        $('backup-viewer-title').textContent = `Diff: ${a} ↔ ${b}`;
+        if (!res.has_changes) {
+          state.selectedBackupText = '';
+          $('btn-copy-yaml').style.display = 'none';
+          $('backup-viewer').textContent = 'No differences between selected snapshots (ignoring timestamp).';
+          return;
+        }
+        state.selectedBackupText = res.diff;
+        $('btn-copy-yaml').style.display = '';
+        $('backup-viewer').innerHTML = res.diff.split('\n').map((ln) => {
+          if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@')) return `<span class="diff-hdr">${esc(ln)}</span>`;
+          if (ln.startsWith('+')) return `<span class="diff-add">${esc(ln)}</span>`;
+          if (ln.startsWith('-')) return `<span class="diff-del">${esc(ln)}</span>`;
+          return esc(ln);
+        }).join('\n');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
 
   document.querySelectorAll('[data-mode-switch]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const mode = btn.dataset.modeSwitch;
-      const target = btn.dataset.target;
-      const label = mode === 'offgrid_secure' ? 'Off-Grid Secure' : 'Public + Convoy';
-      const buttons = document.querySelectorAll('[data-mode-switch]');
-      let nodeIds = null;
-      let retry = true;
-      while (retry) {
-        retry = false;
-        buttons.forEach((b) => { b.disabled = true; });
-        try {
-          const res = await api('/api/mode-switch', {
-            method: 'POST',
-            body: JSON.stringify(nodeIds ? { target, mode, node_ids: nodeIds } : { target, mode }),
-          });
-          const resEl = $('mode-switch-result');
-          resEl.textContent = JSON.stringify(res.results, null, 2);
-          resEl.style.display = 'block';
-          const total = res.results.length;
-          const confirmed = res.results.filter((r) => r.ok).length;
-          const warned = res.aead_applied === false || res.results.some((r) => r.verified === false);
-          if (res.ok && !warned) {
-            toast(`Switched ${target} → ${label} (${confirmed}/${total} confirmed)`, 'ok');
-          } else if (res.ok) {
-            toast(`Switched ${target} → ${label} with warnings (AEAD not applied or write unverified) — see results`, 'warn');
-          } else {
-            toast(`${label}: only ${confirmed}/${total} confirmed — fleet mode not changed`, res.partial ? 'warn' : 'err');
-          }
-          await refreshAllData();
-          if (!res.ok && target === 'ota_fleet'
-              && confirm(`${confirmed}/${total} node(s) confirmed. Retry the ${res.failed_node_ids.length} pending node(s)?`)) {
-            nodeIds = res.failed_node_ids;
-            retry = true;
-          }
-        } catch (e) {
-          toast(e.message, 'err');
-          await refreshAllData();
-        } finally {
-          buttons.forEach((b) => { b.disabled = false; });
-        }
-      }
-    });
+    btn.addEventListener('click', () => runModeSwitch(btn.dataset.modeSwitch, btn.dataset.target, null, btn));
   });
 
-  // Secrets Bundle (1Password single-file JSON export/import)
+  // Secrets Bundle
   $('btn-copy-secrets').addEventListener('click', async () => {
     try {
       const res = await api('/api/secrets/export');
-      await navigator.clipboard.writeText(JSON.stringify(res, null, 2));
-      const bCount = Object.keys(res.backups || {}).length;
-      toast(`Copied full secrets JSON (blueprint + ${bCount} backup(s)) — paste into 1Password.`, 'ok');
+      await copyText(JSON.stringify(res, null, 2), `Copied full secrets JSON (blueprint + ${Object.keys(res.backups || {}).length} backup(s)) — paste into 1Password.`);
     } catch (e) { toast(`Copy failed: ${e.message}`, 'err'); }
   });
   $('btn-import-secrets').addEventListener('click', () => {
     $('secrets-file-input').value = '';
     $('secrets-json-input').value = '';
-    $('modal-import-secrets').classList.add('open');
+    openModal('modal-import-secrets', 'secrets-file-input');
   });
   $('secrets-file-input').addEventListener('change', async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     $('secrets-json-input').value = await file.text();
   });
-  $('btn-secrets-cancel').addEventListener('click', () => $('modal-import-secrets').classList.remove('open'));
+  $('btn-secrets-cancel').addEventListener('click', () => closeModal('modal-import-secrets'));
   $('btn-secrets-apply').addEventListener('click', async () => {
     const raw = $('secrets-json-input').value.trim();
     if (!raw) { toast('Paste JSON or choose a .json file first.', 'warn'); return; }
     let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (e) {
-      toast(`Invalid JSON: ${e.message}`, 'err');
-      return;
-    }
-    try {
-      const res = await api('/api/secrets/import', { method: 'POST', body: JSON.stringify(parsed) });
-      state.blueprint = res.blueprint;
-      state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
-      renderBlueprintForm();
-      renderChannelQR();
-      renderProfilePicker();
-      renderProfileDetail();
-      await refreshBackups();
-      renderMonitor();
-      $('modal-import-secrets').classList.remove('open');
-      const kept = res.previous_blueprint_file ? ` Previous blueprint kept as ${res.previous_blueprint_file}.` : '';
-      toast(`Imported blueprint + ${res.backups_imported} YAML backup(s).${kept}`, 'ok');
-      if (parsed.bundle_type === 'guest_invite' && parsed.blueprint && parsed.blueprint.admin_public_key) {
-        toast("This invite has a remote-admin key: provisioning with 'Write Admin Key' ticked lets its owner change your radio remotely.", 'warn');
-      }
-    } catch (e) { toast(`Import failed: ${e.message}`, 'err'); }
+    try { parsed = JSON.parse(raw); } catch (e) { toast(`Invalid JSON: ${e.message}`, 'err'); return; }
+    await withButtonBusy('btn-secrets-apply', 'Importing…', async () => {
+      try {
+        const res = await api('/api/secrets/import', { method: 'POST', body: JSON.stringify(parsed) });
+        state.blueprint = res.blueprint;
+        state.channelUrls = { public: res.channel_url_public, secure: res.channel_url_secure };
+        renderBlueprintForm();
+        renderChannelQR();
+        renderProfilePicker();
+        renderProfileDetail();
+        await refreshBackups();
+        renderMonitor();
+        closeModal('modal-import-secrets');
+        const kept = res.previous_blueprint_file ? ` Previous blueprint kept as ${res.previous_blueprint_file}.` : '';
+        toast(`Imported blueprint + ${res.backups_imported} YAML backup(s).${kept}`, 'ok');
+        if (parsed.bundle_type === 'guest_invite' && parsed.blueprint && parsed.blueprint.admin_public_key) {
+          toast("This invite has a remote-admin key: provisioning with 'Write Admin Key' ticked lets its owner change your radio remotely.", 'warn');
+        }
+      } catch (e) { toast(`Import failed: ${e.message}`, 'err'); }
+    });
   });
 
   // Restore Modal
   $('restore-mode-select').addEventListener('change', (e) => {
     $('restore-confirm-wrap').style.display = e.target.value === 'full_with_keys' ? 'flex' : 'none';
   });
-  $('btn-restore-cancel').addEventListener('click', () => $('modal-restore').classList.remove('open'));
-  $('btn-restore-apply').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/backups/restore', {
-        method: 'POST',
-        body: JSON.stringify({
-          filename: state.pendingRestoreFile,
-          mode: $('restore-mode-select').value,
-          confirm_key_overwrite: $('restore-confirm-overwrite').checked,
-        }),
-      });
-      if (res.blocked) {
-        $('restore-modal-warning').textContent = res.message;
-        $('restore-confirm-wrap').style.display = 'flex';
-        toast('Key-Guard blocked identity overwrite.', 'warn');
-        return;
-      }
-      $('modal-restore').classList.remove('open');
-      toast(res.message, res.verified === false ? 'warn' : 'ok');
-      (res.notes || []).forEach((n) => toast(n, 'warn'));
-      await refreshLiveData();
-    } catch (e) { toast(e.message, 'err'); }
-  });
+  $('btn-restore-cancel').addEventListener('click', () => closeModal('modal-restore'));
+  $('btn-restore-apply').addEventListener('click', () =>
+    withButtonBusy('btn-restore-apply', 'Restoring…', async () => {
+      try {
+        const res = await api('/api/backups/restore', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename: state.pendingRestoreFile,
+            mode: $('restore-mode-select').value,
+            confirm_key_overwrite: $('restore-confirm-overwrite').checked,
+          }),
+        });
+        if (res.blocked) {
+          $('restore-modal-warning').textContent = res.message;
+          $('restore-confirm-wrap').style.display = 'flex';
+          toast('Key-Guard blocked identity overwrite.', 'warn');
+          return;
+        }
+        closeModal('modal-restore');
+        toast(res.message, res.verified === false ? 'warn' : 'ok');
+        (res.notes || []).forEach((n) => toast(n, 'warn'));
+        await refreshLiveData();
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
 
-  // Reset Modal
-  $('btn-reset-cancel').addEventListener('click', () => $('modal-reset').classList.remove('open'));
+  // Reset Modal with live confirmation gate
+  const validateResetPhrase = () => {
+    const val = $('reset-phrase').value.trim().toUpperCase();
+    const match = val === 'RESET';
+    $('btn-reset-confirm').disabled = !match;
+    $('reset-phrase-hint').textContent = !val ? '' : (match ? 'Ready to execute factory reset.' : 'Type RESET in uppercase (or lowercase) to unlock.');
+  };
+  $('reset-phrase').addEventListener('input', validateResetPhrase);
+  $('reset-phrase').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !$('btn-reset-confirm').disabled) {
+      $('btn-reset-confirm').click();
+    }
+  });
+  $('btn-reset-cancel').addEventListener('click', () => closeModal('modal-reset'));
   $('btn-reset-confirm').addEventListener('click', async () => {
     setWizardBusy('btn-step-reset', 'Resetting…');
     try {
@@ -2641,7 +3714,7 @@ function wireEvents() {
           wipe_keys: $('reset-wipe-keys').checked,
         }),
       });
-      $('modal-reset').classList.remove('open');
+      closeModal('modal-reset');
       toast(res.message, res.ok ? 'ok' : 'err');
       await refreshLiveData();
     } catch (e) {
@@ -2653,69 +3726,120 @@ function wireEvents() {
   });
 
   // Chat & Field Tools
+  $('chat-input').addEventListener('input', () => {
+    const n = byteLen($('chat-input').value);
+    const cnt = $('chat-char-count');
+    if (cnt) {
+      cnt.textContent = `${n}/220`;
+      cnt.style.color = n > 220 ? 'var(--err)' : (n >= 190 ? 'var(--warn)' : '');
+    }
+  });
   $('btn-send-chat').addEventListener('click', sendChat);
   $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
-  $('btn-req-nodeinfo').addEventListener('click', async () => {
-    const dest = $('tr-dest').value;
-    if (!dest) return;
-    try {
-      await api('/api/tools/request-nodeinfo', { method: 'POST', body: JSON.stringify({ destination: dest }) });
-      toast(`NodeInfo requested from ${dest}`, 'ok');
-    } catch (e) { toast(e.message, 'err'); }
+
+  $('btn-req-nodeinfo').addEventListener('click', () =>
+    withButtonBusy('btn-req-nodeinfo', 'Requesting…', async () => {
+      const dest = $('tr-dest').value;
+      if (!dest) return;
+      try {
+        await api('/api/tools/request-nodeinfo', { method: 'POST', body: JSON.stringify({ destination: dest }) });
+        toast(`NodeInfo requested from ${dest}`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-run-tr').addEventListener('click', () =>
+    withButtonBusy('btn-run-tr', 'Tracing…', async () => {
+      const dest = $('tr-dest').value;
+      if (!dest) return;
+      try {
+        await api('/api/tools/traceroute', { method: 'POST', body: JSON.stringify({ destination: dest }) });
+        toast(`Traceroute sent to ${dest}`, 'ok');
+        await refreshLiveData();
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-pull-v4').addEventListener('click', () =>
+    withButtonBusy('btn-pull-v4', 'Pulling…', async () => {
+      try {
+        const res = await api('/api/tools/pull-v4-csv', { method: 'POST', body: JSON.stringify({ host: $('v4-host').value.trim() }) });
+        const skipped = res.skipped ? `, skipped ${res.skipped} unreadable row(s)` : '';
+        toast(`Imported ${res.imported} range points${skipped} (${res.saved_file})`, res.skipped ? 'warn' : 'ok');
+        await refreshLiveData();
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-rt-on').addEventListener('click', () =>
+    withButtonBusy('btn-rt-on', 'Enabling…', async () => {
+      try {
+        await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: true, save: true, sender_interval: 0 }) });
+        toast('RangeTest RX + Flash Save enabled (ESP32).', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-rt-off').addEventListener('click', () =>
+    withButtonBusy('btn-rt-off', 'Disabling…', async () => {
+      try {
+        await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: false, save: false, sender_interval: 0 }) });
+        toast('RangeTest disabled.', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+  $('btn-sf-sync').addEventListener('click', () =>
+    withButtonBusy('btn-sf-sync', 'Syncing…', async () => {
+      try {
+        const res = await api('/api/tools/store-forward', { method: 'POST', body: JSON.stringify({ window_mins: 240 }) });
+        toast(res.message, 'ok');
+        await refreshLiveData();
+      } catch (e) { toast(e.message, 'err'); }
+    })
+  );
+
+  // Packet logger controls
+  $('pkt-filter-port').addEventListener('change', () => refreshLiveData({ forcePackets: true }));
+  $('pkt-filter-search').addEventListener('input', () => scheduleRefresh());
+  $('btn-pkt-clear').addEventListener('click', () => {
+    $('pkt-filter-port').value = '';
+    $('pkt-filter-search').value = '';
+    refreshLiveData({ forcePackets: true });
   });
-  $('btn-run-tr').addEventListener('click', async () => {
-    const dest = $('tr-dest').value;
-    if (!dest) return;
-    try {
-      await api('/api/tools/traceroute', { method: 'POST', body: JSON.stringify({ destination: dest }) });
-      toast(`Traceroute sent to ${dest}`, 'ok');
-      await refreshLiveData();
-    } catch (e) { toast(e.message, 'err'); }
+  $('btn-pkt-pause').addEventListener('click', () => {
+    state.packetsPaused = !state.packetsPaused;
+    const btn = $('btn-pkt-pause');
+    btn.textContent = state.packetsPaused ? 'Resume' : 'Pause';
+    btn.setAttribute('aria-pressed', state.packetsPaused ? 'true' : 'false');
+    btn.className = `btn btn-sm ${state.packetsPaused ? 'btn-primary' : ''}`;
+    renderPackets();
+    if (!state.packetsPaused) refreshLiveData({ forcePackets: true });
   });
-  $('btn-pull-v4').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/tools/pull-v4-csv', { method: 'POST', body: JSON.stringify({ host: $('v4-host').value.trim() }) });
-      const skipped = res.skipped ? `, skipped ${res.skipped} unreadable row(s)` : '';
-      toast(`Imported ${res.imported} range points${skipped} (${res.saved_file})`, res.skipped ? 'warn' : 'ok');
-      await refreshLiveData();
-    } catch (e) { toast(e.message, 'err'); }
-  });
-  $('btn-rt-on').addEventListener('click', async () => {
-    try {
-      await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: true, save: true, sender_interval: 0 }) });
-      toast('RangeTest RX + Flash Save enabled (ESP32).', 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-  });
-  $('btn-rt-off').addEventListener('click', async () => {
-    try {
-      await api('/api/tools/range-test', { method: 'POST', body: JSON.stringify({ enabled: false, save: false, sender_interval: 0 }) });
-      toast('RangeTest disabled.', 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-  });
-  $('btn-sf-sync').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/tools/store-forward', { method: 'POST', body: JSON.stringify({ window_mins: 240 }) });
-      toast(res.message, 'ok');
-      await refreshLiveData();
-    } catch (e) { toast(e.message, 'err'); }
+  $('btn-refresh-pkts').addEventListener('click', () => refreshLiveData({ forcePackets: true }));
+  $('btn-copy-packet').addEventListener('click', () => {
+    if (state.selectedPacketText) copyText(state.selectedPacketText, 'Decoded packet JSON copied.');
   });
 
-  $('pkt-filter-port').addEventListener('change', refreshLiveData);
-  $('pkt-filter-search').addEventListener('input', () => scheduleRefresh());
-  $('btn-refresh-pkts').addEventListener('click', refreshLiveData);
+  // Field Docs filter
+  $('docs-search').addEventListener('input', renderDocsNav);
 }
 
 async function sendChat() {
-  const text = $('chat-input').value.trim();
+  const inp = $('chat-input');
+  const btn = $('btn-send-chat');
+  const text = inp.value.trim();
   if (!text) return;
-  try {
-    await api('/api/messages/send', {
-      method: 'POST',
-      body: JSON.stringify({ text, channel: Number($('chat-channel').value) }),
-    });
-    $('chat-input').value = '';
-    await refreshLiveData();
-  } catch (e) { toast(e.message, 'err'); }
+  inp.disabled = true;
+  await withButtonBusy(btn, 'Sending…', async () => {
+    try {
+      await api('/api/messages/send', {
+        method: 'POST',
+        body: JSON.stringify({ text, channel: Number($('chat-channel').value) }),
+      });
+      inp.value = '';
+      if ($('chat-char-count')) $('chat-char-count').textContent = '0/220';
+      await refreshLiveData();
+      renderChat({ forceScroll: true });
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  inp.disabled = false;
+  inp.focus();
 }
 
 async function uploadTrack(file) {
@@ -2744,6 +3868,7 @@ async function uploadTrack(file) {
 
 /* ---------- Boot ---------- */
 async function boot() {
+  initModals();
   initThemeAndTabs();
   wireEvents();
   updateTransportInputs();
